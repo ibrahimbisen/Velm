@@ -38,19 +38,23 @@ pub struct Frame<'a> {
 }
 
 pub struct Surface {
-    /// Held because the surface borrows the window for as long as it exists, and
-    /// because presenting wants `pre_present_notify`.
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
+    // Drop order is load-bearing on Linux Wayland + Vulkan: GPU pipelines, offscreen
+    // textures, swapchain surface, queue and device must all be destroyed *before*
+    // `window` drops its `wl_surface`, otherwise `vkDestroySurfaceKHR` dereferences a
+    // destroyed Wayland surface and crashes with SIGSEGV on exit.
     renderer: Renderer,
     /// The offscreen the board is drawn into, so the glass has something to blur.
     compositor: Compositor,
+    surface: wgpu::Surface<'static>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    config: wgpu::SurfaceConfiguration,
     adapter_info: wgpu::AdapterInfo,
     /// What the last frame's glass cost. Reported by the HUD.
     glass_stats: GlassStats,
+    /// Held because the surface borrows the window for as long as it exists, and
+    /// because presenting wants `pre_present_notify`. Declared last so it drops last.
+    window: Arc<Window>,
 }
 
 impl Surface {
@@ -424,16 +428,27 @@ impl Surface {
 
 /// Chooses the surface format.
 ///
-/// A non-sRGB `Unorm` format is preferred so a colour written as `0xFFF79E / 255`
-/// reaches the display as `#fff79e`. Miro stores colours as sRGB hex and blends in
-/// sRGB, as browsers do; matching that keeps an imported board looking like the
-/// original instead of subtly lighter. Falls back to whatever the surface offers
-/// first when no linear format is available.
+/// An 8-bit non-sRGB `Unorm` format (`Bgra8Unorm` or `Rgba8Unorm`) is preferred so a
+/// colour written as `0xFFF79E / 255` reaches the display as `#fff79e`, and so GPU
+/// readback in `crate::capture` (thumbnails, PNG exports, `--screenshot`) unpacks
+/// 8-bit RGBA channels without scrambling packed HDR formats such as `Rgb10a2Unorm`
+/// that Linux Vulkan Wayland surfaces advertise first.
+///
+/// Miro stores colours as sRGB hex and blends in sRGB, as browsers do; matching that
+/// keeps an imported board looking like the original instead of subtly lighter. Falls
+/// back to 8-bit sRGB, then any linear format, then whatever the surface offers first.
 fn preferred_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
+    const LINEAR_8BIT: [wgpu::TextureFormat; 2] =
+        [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm];
+    const SRGB_8BIT: [wgpu::TextureFormat; 2] =
+        [wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Rgba8UnormSrgb];
+
     caps.formats
         .iter()
         .copied()
-        .find(|f| !f.is_srgb())
+        .find(|f| LINEAR_8BIT.contains(f))
+        .or_else(|| caps.formats.iter().copied().find(|f| SRGB_8BIT.contains(f)))
+        .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
         .or_else(|| caps.formats.first().copied())
         .unwrap_or(wgpu::TextureFormat::Bgra8Unorm)
 }
@@ -459,6 +474,23 @@ mod tests {
                 wgpu::TextureFormat::Bgra8Unorm,
             ])),
             wgpu::TextureFormat::Bgra8Unorm
+        );
+        // Linux Vulkan Wayland adapters commonly advertise `Rgb10a2Unorm` first;
+        // picking it scrambles 8-bit capture readback and reduces alpha to 2 bits.
+        assert_eq!(
+            preferred_format(&caps(vec![
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ])),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+        assert_eq!(
+            preferred_format(&caps(vec![
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ])),
+            wgpu::TextureFormat::Rgba8Unorm
         );
         // An adapter that offers only sRGB still has to render something.
         assert_eq!(

@@ -41,7 +41,7 @@ winit.workspace = true
 # and needs a target-action bridge for every custom item — and none of that can be
 # photographed by `--screenshot` or driven from a test. Three small crates against a
 # few hundred lines of `unsafe` that could only be verified by hand.
-muda.workspace = true
+# Scoped to macOS below because `menubar.rs` is `#![cfg(target_os = "macos")]`.
 
 # The chrome. `vellum-ui` builds the menus, toolbar, panels and library as pure
 # egui widgets; this crate is the only place that owns a GPU, so it is also the
@@ -141,6 +141,16 @@ wry = { version = "0.56", optional = true }
 # ⚠ The Agent Canvas is archived — see `archive/`. `voice` and `browser` were its features
 # and forward to a crate that is no longer a workspace member, so they are gone with it. The
 # flags stay documented in `archive/vellum-agent` for whoever brings the layer back.
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Native Wayland/X11 file dialog via XDG Desktop Portal (KDE/GNOME) without pulling in GTK3.
+rfd = { workspace = true, features = ["xdg-portal", "async-std"] }
+# Native Wayland clipboard support (`zwlr_data_control_manager_v1`) so HTML and image pastes
+# from Wayland browsers work without depending on XWayland clipboard bridging.
+arboard = { workspace = true, features = ["wayland-data-control"] }
 
 [dev-dependencies]
 tempfile.workspace = true
