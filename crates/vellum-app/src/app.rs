@@ -163,8 +163,13 @@ pub(crate) struct AccountStatus {
 }
 
 pub(crate) struct ActiveState {
-    pub(crate) window: Arc<Window>,
+    /// The translucent material behind the floating chrome. Declared before `surface`
+    /// and `window` so GPU resources drop before the device and Wayland surface.
+    pub(crate) glass: GlassRenderer,
+    /// egui's triangles on the GPU.
+    pub(crate) chrome: ChromePass,
     pub(crate) surface: crate::surface::Surface,
+    pub(crate) window: Arc<Window>,
     /// The board on screen. *Hot*, in `crate::session`'s vocabulary: the boards behind
     /// the other tabs are parked in [`ActiveState::session`] and swapped through here.
     pub(crate) editor: Editor,
@@ -237,10 +242,6 @@ pub(crate) struct ActiveState {
     /// rather than a reload. See `crate::session` for why the hot board is hoisted out
     /// of it rather than held in it.
     pub(crate) session: crate::session::Session,
-    /// The translucent material behind the floating chrome.
-    pub(crate) glass: GlassRenderer,
-    /// egui's triangles on the GPU.
-    pub(crate) chrome: ChromePass,
     /// Per-frame scratch, owned so a steady-state frame allocates nothing.
     pub(crate) list: DrawList,
     hud_quads: Vec<QuadInstance>,
@@ -1077,6 +1078,13 @@ impl ApplicationHandler for Vellum {
         // frame rate.
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         state.window.request_redraw();
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Drop GPU surfaces and the window while winit's display connection is still
+        // alive. On Linux Wayland + Vulkan, letting `Vellum` drop after `run_app`
+        // returns destroys `VkSurfaceKHR` against a closed `wl_display` (SIGSEGV).
+        self.state = None;
     }
 }
 

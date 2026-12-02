@@ -38,19 +38,23 @@ pub struct Frame<'a> {
 }
 
 pub struct Surface {
-    /// Held because the surface borrows the window for as long as it exists, and
-    /// because presenting wants `pre_present_notify`.
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
+    // Drop order is load-bearing on Linux Wayland + Vulkan: GPU pipelines, offscreen
+    // textures, swapchain surface, queue and device must all be destroyed *before*
+    // `window` drops its `wl_surface`, otherwise `vkDestroySurfaceKHR` dereferences a
+    // destroyed Wayland surface and crashes with SIGSEGV on exit.
     renderer: Renderer,
     /// The offscreen the board is drawn into, so the glass has something to blur.
     compositor: Compositor,
+    surface: wgpu::Surface<'static>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    config: wgpu::SurfaceConfiguration,
     adapter_info: wgpu::AdapterInfo,
     /// What the last frame's glass cost. Reported by the HUD.
     glass_stats: GlassStats,
+    /// Held because the surface borrows the window for as long as it exists, and
+    /// because presenting wants `pre_present_notify`. Declared last so it drops last.
+    window: Arc<Window>,
 }
 
 impl Surface {
