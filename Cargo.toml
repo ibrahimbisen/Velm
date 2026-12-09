@@ -37,11 +37,14 @@ thiserror = "2"
 # unreviewed bump is a file-format change.
 blake3 = "1.8"
 loro = "=1.13.7"
-# `rusqlite` is held at 0.39 rather than 0.40: 0.40 requires libsqlite3-sys 0.38,
-# whose build script uses the still-unstable `cfg_select!` macro and therefore does
-# not compile on stable Rust (1.94 as of writing). `bundled` compiles SQLite from
-# source so a Vellum install never depends on a system SQLite.
-rusqlite = { version = "0.39", features = ["bundled"] }
+# `rusqlite` 0.43 (libsqlite3-sys 0.40). It was held at 0.39 while 0.40's
+# libsqlite3-sys 0.38 used the then-unstable `cfg_select!` in its build script; that
+# no longer applies on the toolchain this builds with (rustc 1.97), and 0.43 is the
+# version Open Bot Code links, so `velmd` and that app can share one
+# `libsqlite3-sys` — two versions of it cannot be linked into one binary (`links`).
+# `bundled` compiles SQLite from source so a Velm install never depends on a system
+# SQLite. The board file format is SQLite's own and is unchanged by the bump.
+rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3"
 
 # Rendering + windowing. `winit` is pinned to the 0.30 line rather than the 0.31
@@ -172,6 +175,7 @@ vellum-link = { path = "crates/vellum-link", default-features = false }
 vellum-import = { path = "crates/vellum-import" }
 vellum-ink = { path = "crates/vellum-ink" }
 vellum-mindmap = { path = "crates/vellum-mindmap" }
+vellum-paint = { path = "crates/vellum-paint" }
 vellum-project = { path = "crates/vellum-project" }
 vellum-render = { path = "crates/vellum-render" }
 vellum-scene = { path = "crates/vellum-scene" }
@@ -182,6 +186,7 @@ vellum-store = { path = "crates/vellum-store" }
 vellum-table = { path = "crates/vellum-table" }
 vellum-text = { path = "crates/vellum-text" }
 vellum-ui = { path = "crates/vellum-ui" }
+vellum-words = { path = "crates/vellum-words" }
 
 # Release profile tuned for the size/speed goals in docs/01-architecture.md.
 # Tuned for the machine this is built on, not for a CI box.
