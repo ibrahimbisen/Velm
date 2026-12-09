@@ -1,4 +1,5 @@
-<!-- Dark-mode cut, retained and unreachable — the app ships light only.
+<!-- Dark-mode cut. The native app ships light only; dark ships in the Open Bot Code tab,
+     on Open Bot Code's dark neutrals; the ink stays #F5F5F6, pinned to Palette::DARK.text.
      It is frozen at the original arrangement, where xr-red was the primary accent
      and deepened across the modes (#E65B58 -> #C8102E) so it held against a dark
      ground instead of glowing. The shipped light mark has since moved its accent to

@@ -1,0 +1,243 @@
+# velmd as a sidecar
+
+How another program, Open Bot Code (OBC), runs `velmd` as its child process and talks to it.
+Owner: stream VB (`crates/velmd`). The page side of the embed (iframe, `postMessage`) is in
+`docs/embed/protocol.md`. OBC's supervisor is `crates/velm-host` in the OBC repo, and its status
+file is `docs/rust-migration/status/velm-host.md`.
+
+API generation: **2** (`api` in the ready line and on `/api/v1/health`).
+
+## Start
+
+```text
+VELMD_TOKEN=<secret> velmd serve --sidecar --data-dir <DIR>
+    [--port <N>] [--app-origin <ORIGIN>]... [--parent-pid <PID>] [--no-stdin-watch] [--web <DIR>]
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `--sidecar` | Sidecar mode. It binds `127.0.0.1` only, the token is required for every API route, accounts are off and the stdout protocol below is on. `--addr` and `--behind-https` are refused (exit 64). |
+| `--data-dir <DIR>` | Where everything lives. velmd creates `<DIR>/boards` and `<DIR>/blobs` if they are missing. It refuses (exit 64) a folder inside the native app's own data folder (`Application Support/Vellum`, `AppData/Roaming/Vellum`, `.local/share/Vellum`, compared without case). |
+| `--port <N>` | `0` (the default in sidecar mode) means any free port. The port that was actually bound is in the ready line. A port that is taken gives the error line `port-unavailable` and exit 1, so the host can try again with `0`. |
+| `--app-origin <O>` | An origin that may call velmd across origins (CORS). The flag can be repeated, and one value may also be a comma-separated list. It must be exactly `scheme://host[:port]` in lower case, with no path and no trailing slash. `null` and `*` are refused (exit 64). |
+| `--parent-pid <PID>` | velmd stops when this process ends (see Stop). |
+| `--no-stdin-watch` | Do not stop on stdin EOF. This is for manual runs from a terminal. It is only accepted with `--sidecar`. |
+| `--web <DIR>` | Optional. velmd also serves the static web bundle from `<DIR>`. It is not needed when the host serves the bundle itself, as OBC does. |
+
+**Token.** It comes from the environment variable `VELMD_TOKEN` only, never from an argument,
+because arguments are visible in `ps`. It must be at least 32 characters of printable ASCII with
+no spaces. A missing or weak token is exit 64. OBC sends 64 random hex characters.
+
+**App origins: what to pass.** velmd accepts any valid origin. These are the ones OBC uses
+(chosen in `velm-host`):
+
+| Host | Origin |
+| --- | --- |
+| Electron, packaged | `codebot-app://app` |
+| Electron, development | the origin of `ELECTRON_RENDERER_URL` (for example `http://localhost:5173`) |
+| Tauri on macOS (WKWebView) | `tauri://localhost` |
+| Tauri on Windows (WebView2) | `http://tauri.localhost`, or `https://tauri.localhost` if the app turns on `useHttpsScheme` |
+| Tauri, development | `http://localhost:5199` |
+
+These were not checked in a real Electron or Tauri build here. Two notes for the host:
+
+- Electron's renderer CSP must allow `connect-src http://127.0.0.1:*`.
+- A Chromium that applies Private Network Access sends `Access-Control-Request-Private-Network:
+  true` in the preflight. velmd answers `Access-Control-Allow-Private-Network: true`, but only to a
+  listed origin.
+
+## Files in the data folder
+
+| Path | What | Written by |
+| --- | --- | --- |
+| `<DIR>/boards/*.vellum` | the boards (SQLite, Loro CRDT, history and restore points inside) | board routes |
+| `<DIR>/blobs/` | pictures and Miro backups, content-addressed (BLAKE3) | blob, import, archive and link-preview routes |
+| `<DIR>/boards/velmd.lock` | the one-writer lock | velmd while it runs |
+| `<DIR>/boards/library.json` | filing: folders, stars, Recently deleted | `POST /api/v1/library`, duplicate |
+| `<DIR>/boards/purged.log` | ids of boards deleted for good (hidden, file kept) | purge, empty-trash (append only) |
+| `<DIR>/boards/archives.json` | which blobs are Miro backups, and what is in them | `POST /api/v1/archives` |
+
+velmd never removes or renames a file (RULE ZERO, held by `crates/velmd/tests/rule_zero.rs`).
+
+## stdout: one JSON object per line
+
+In sidecar mode stdout carries only these lines, each flushed at once. Everything else (the
+banner and the log) goes to stderr, which is for people.
+
+```text
+{"velmd":"ready","port":53122,"pid":4242,"version":"1.1.0","sha":"<git sha>","url":"http://127.0.0.1:53122","api":2}
+{"velmd":"error","code":"usage"|"data-locked"|"startup"|"port-unavailable","message":"..."}
+{"velmd":"stopped","reason":"stdin-eof"|"parent-exit"|"signal"|"shutdown-route"}
+```
+
+- **ready** is printed after the listener exists, so a connection made as soon as the line is read
+  is never refused.
+- **error** replaces the ready line when the start fails, and the exit code follows it.
+- **stopped** is the last line of a clean stop.
+
+**A closed stdout or stderr is not an error.** When the app dies, the pipes it held close with
+it. Every write velmd makes to stdout or stderr drops a failed write instead of panicking, so the
+stop that follows is still clean. Tests: `it_stops_cleanly_when_nobody_reads_its_output_any_more`,
+`when_its_parent_dies_it_exits_zero_with_nobody_reading_its_output` and
+`when_the_app_is_killed_velmd_stops_and_frees_its_folder`.
+
+## Exit codes
+
+| Code | Meaning | Retry? |
+| --- | --- | --- |
+| 0 | stopped cleanly (any reason above) | - |
+| 64 | usage: bad arguments, a missing or weak token, a refused folder | no |
+| 75 | `data-locked`: another velmd holds this data folder | later |
+| 1 | `startup` or `port-unavailable`: cannot bind, cannot create a folder | yes (`port-unavailable`: at once with port 0) |
+
+## One writer per folder
+
+velmd takes an exclusive OS lock on `<DIR>/boards/velmd.lock`: `flock` on Unix, `LockFileEx` on
+Windows (`std::fs::File::try_lock`). A second velmd on the same folder exits 75. The lock
+belongs to the process, so a crash or `kill -9` releases it, and the file left behind locks
+nothing. The native app never opens OBC's folder: it syncs with velmd over HTTP.
+
+## Stop
+
+Every way of stopping leads to the same orderly stop:
+
+1. stdin reaches EOF (the host closes the pipe, or dies). This is on by default.
+2. The process named by `--parent-pid` ends.
+   - Windows: a wait on a process handle opened at start, so a reused pid cannot fool it.
+   - Unix: checked every 0.5 s. Without `--parent-pid`, Unix also stops when velmd is
+     re-parented.
+3. A signal: SIGTERM, SIGINT or SIGHUP on Unix; Ctrl-C, Ctrl-Break, close, log-off or shut-down
+   on Windows.
+4. `POST /api/v1/shutdown` with the token. The answer is 202 `{"stopping":true}`. This is the
+   stop to use on Windows, which has no SIGTERM.
+
+What happens then:
+
+- New connections are refused.
+- Running requests get 5 s to finish.
+- Then the board, records and accounts locks are taken and held while the process ends, so no
+  board write is cut in half.
+- The stopped line is printed, and the exit code is 0.
+
+velmd keeps no unsaved board state in memory: every request that changes a board commits one
+SQLite transaction (`synchronous=FULL`) before it answers. So "flushing all boards" means that
+no transaction is left half done. Unsent edits in a tab are the page's to push first
+(`velm:flush` in `protocol.md`).
+
+## Security
+
+- **Token.** Send `Authorization: Bearer <token>`. A `?token=` query parameter is also accepted,
+  for the standalone web pages, but the embed never builds one (`protocol.md`). Without the
+  token every `/api/v1/*` route answers 401, with no loopback exemption. Only `/api/v1/health`,
+  the CORS preflight and the static bundle are open.
+- **Host guard.** The `Host` header must be `127.0.0.1:P`, `localhost:P` or `[::1]:P` (P = the
+  bound port). Anything else gets 421 before any other check. This guards against DNS
+  rebinding, so keep that Host if you proxy.
+- **CORS.** Only a listed origin is echoed in `Access-Control-Allow-Origin` (never `*`), with
+  `Vary: Origin`. The preflight is answered before the token check, with `Max-Age: 600`.
+  - Allowed headers: `authorization, content-type, if-match`.
+  - Allowed methods: `GET, POST, DELETE, OPTIONS`.
+  - Exposed headers: `etag, x-velm-import`.
+- **Accounts are off.** `GET /api/v1/whoami` answers 401 with a signed-out body, so the client
+  draws no account UI. Sessions, accounts, invites and sharing answer 403.
+- **JSON-only writes.** Writes that take a small JSON body refuse a form-encodable
+  content type, so a page elsewhere cannot forge them.
+
+## Routes
+
+All need the token except where marked open. `{id}` is a board id (its file stem,
+percent-encoded in the URL). Sizes are request-body limits.
+
+**Server**
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `GET /api/v1/health` (open) | - | `{"velmd":"<version>","sha","ok":true,"pid","mode":"sidecar","api":2}` |
+| `POST /api/v1/shutdown` | - | 202 `{"stopping":true}` (404 on a server that is not a sidecar) |
+
+**Boards**
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `GET /api/v1/boards` | - | `[{"id","title","items","modified"}]`, most recently changed first |
+| `POST /api/v1/boards` | the name, text, at most 1 KiB | `{"id","title"}` |
+| `POST /api/v1/boards/{id}/rename` | the new name, text | `{"id","title"}` (the title changes, the file keeps its name) |
+| `POST /api/v1/boards/{id}/duplicate` | `{}` JSON | `{"id","title"}`: a full copy with history and restore points, titled "… copy" and filed beside the original |
+| `GET /api/v1/boards/{id}/snapshot` | - | the Loro snapshot, octet-stream |
+| `POST /api/v1/boards/{id}/sync` | `[u32 LE vv length][vv][delta]`, at most 8 MiB | `[u32 LE vv length][vv][update]` |
+
+**History** (restore points)
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `GET /api/v1/boards/{id}/history` | - | `{"points":[{"id","created","label","automatic","title","items","bytes"}]}`, newest first, `created` in ms |
+| `GET /api/v1/boards/{id}/history/{point}` | - | that point's snapshot, octet-stream |
+| `POST /api/v1/boards/{id}/history` | `{"label":"…"}` (1-120 characters) | `{"id","label"}` |
+
+There is no restore route. The tab restores with `LoroDoc::revert_to` and `/sync`, so a restore
+is an ordinary, undoable edit. `/sync` takes automatic points on the desktop's schedule: at most
+one per 5 minutes of changes, and the newest 20 are kept. Labelled points are never pruned.
+
+**Library** (folders, stars, Recently deleted)
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `GET /api/v1/library` | - | `{"revision","boards":[{"id","title","items","modified","starred","space","trashed","thumbnail"}],"spaces":[{"name","pinned","boards"}]}` and `ETag` |
+| `POST /api/v1/library` | the filing, JSON, at most 256 KiB; optional `If-Match: <revision>` | 204 and `ETag`; 409 if the revision changed |
+| `POST /api/v1/boards/{id}/purge` | `{}` | 200 and the library; 409 unless the board is in Recently deleted |
+| `POST /api/v1/library/empty-trash` | `{}` | 200 and the library |
+
+Purge **hides** a board for good: it leaves every list, the library and search, and can no
+longer be opened, synced or copied. Its file stays on disk.
+
+**Search**
+
+| Method and path | Answer |
+| --- | --- |
+| `GET /api/v1/search?q=<text>&limit=<1..200, default 50>` | `{"results":[{"board","title","item","kind","where","excerpt","frame","x","y","w","h"}],"searched","partial"}` |
+
+`q` takes `%20` or `+` for a space. It is the web find bar's own search over every board, with
+trashed and purged boards left out.
+
+**Pictures**
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `GET /api/v1/blobs/{hash}` | - | the bytes |
+| `POST /api/v1/blobs/{hash}` | `application/octet-stream`, at most 64 MiB | `{"hash"}` (the bytes must hash to `{hash}`) |
+| `POST /api/v1/blobs/missing` | JSON array of hashes, at most 8,000 | the ones not stored yet |
+
+**Miro**
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `POST /api/v1/archives` | one `.rtb`, octet-stream, at most 1 GiB | `{"id","boards":[{"name","id"}],"bytes"}` |
+| `GET /api/v1/archives` | - | `{"archives":[{"id","boards","bytes","added"}]}` |
+| `POST /api/v1/import[?title=<name>]` | the clipboard HTML, at most 8 MiB | `{"id","title","items","degraded","assets_recovered","missing_assets","source_board_id","archive_matched"}` |
+| `POST /api/v1/import/convert` | the clipboard HTML | the board's snapshot bytes, with the summary in the `X-Velm-Import` header; no board is created |
+| `POST /api/v1/import/peek` | the clipboard HTML | `{"miro":true,"board_id","name","widgets"}` or `{"miro":false}`; writes nothing |
+
+Imports find pictures through every held backup.
+
+**Link cards** (sidecar only)
+
+| Method and path | Answer |
+| --- | --- |
+| `GET /api/v1/link-preview?url=<percent-encoded http(s) URL>[&image=1]` | `{"url","title","description","provider","thumbnail","favicon"}` |
+
+`thumbnail` and `favicon` are blob hashes. A page that cannot be fetched answers the offline
+card. A server that is not a sidecar answers 404, because the route fetches whatever address it
+is given.
+
+Not built: board export (`GET /api/v1/boards/{id}/export`, asked for by VE). It waits on a
+decision about `vellum-project`'s wgpu dependency (`docs/embed/vb.md`).
+
+## Platforms
+
+- **macOS:** built, and every test runs here against the real binary.
+- **Windows:** `cargo clippy --target x86_64-pc-windows-msvc -p velmd -p vellum-store
+  --all-targets` passes with no warnings. Because there is no MSVC toolchain here, it ran with a
+  stub C compiler and archiver: the C in `ring` and in bundled SQLite was not compiled, and
+  nothing was linked. Not run on Windows: the tests, the console-event handler, the process-handle
+  parent watch, `LockFileEx`, and the closed-pipe behaviour.
+- **Linux:** the Unix code paths are shared with macOS, but nothing was built or run on Linux.

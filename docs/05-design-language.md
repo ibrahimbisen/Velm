@@ -13,7 +13,7 @@ own request, both recorded below rather than overwritten.
 |---|---|---|---|
 | `bone` | `#FCFDFE` | `#F4F5F6` | Lightest surface — panels, menus, popovers |
 | `milk` | `#F7F9FA` | `#EFF1F2` | Default app background |
-| `paper` | `#F5F7F8` | — | **The board.** Split from `pearl` — see below |
+| `paper` | `#F2F2F2` | — | **The board** — Miro's, measured. Split from `pearl` — see below |
 | `pearl` | `#EBEEF0` | `#E3E6E8` | A raised chrome surface, the step above `bone`'s panels |
 | `frost` | `#E5EAED` | `#DDE2E5` | Borders, dividers, inset wells, disabled fills |
 | `signal-teal` | `#00A38C` | — | **Primary accent** — selection, active tool, primary buttons |
@@ -48,14 +48,16 @@ section above forbids, and the way out was to notice that **one token was doing 
 
 `pearl` was the board *and* `raised`, a chrome surface that sits on `milk` and has to be
 distinguishable from it. Whitening the shared value would have put `raised` within 2/255 of its
-own backdrop. So the board took its own token, `paper` `#F5F7F8`, and `pearl` kept the chrome:
-the ramp is uncompressed, every panel edge is where it was, and only the board moved.
+own backdrop. So the board took its own token, `paper`, and `pearl` kept the chrome: the ramp is
+uncompressed, every panel edge is where it was, and only the board moved.
 
-**How far it can go.** `paper` leaves 7/255 to `bone`, close to Miro's own board-to-card
-separation. A card is told apart from the board by its `frost` border — now **16/255** from the
-board rather than 6, so *more* legible than before — and by that 7/255 of fill. Past this the
-fill difference stops carrying any of it. **If the board still reads grey, the next lever is a
-soft shadow under cards, not a whiter canvas.**
+**The value is `#F2F2F2`, Miro's board measured** — a true neutral where `pearl` is blue-grey.
+(The split first landed at `#F5F7F8`; the measured value replaced it in code, and this section
+said the old one until the Open Bot Code pass. `theme.rs`, `vellum-project`'s canvas token and
+`web/tokens.css`'s `--velm-board` all read `#F2F2F2`.) It leaves 10–12/255 to `bone`; a card is
+told apart from the board by that fill step and by its `frost` border (13/255 on red, 5–8 on the
+others). **If the board still reads grey, the next lever is a soft shadow under cards, not a
+whiter canvas.**
 
 **And the grid came down, reversing feedback 11 on purpose.** The delta is **14/12/11**, not
 27/24/22. Feedback 11's figure fixed *"the dots are invisible"*; the user has since asked for
@@ -92,15 +94,17 @@ followed — see below.
 #### It is a setting now: Preferences ▸ Accent colour
 
 *"in the settings i want you to have an option to the previous red and also blue."* Three
-rows — `signal-teal`, `xr-red`, cobalt `#1B62E8` — each with a swatch drawn in the colour it
-names, persisted in the library sidecar as a string.
+rows — `signal-teal`, `xr-red`, blue `#006BD4` — each with a swatch drawn in the colour it
+names, persisted in the library sidecar as a string. The blue is Open Bot Code's accent
+`#007CF7` taken 14% toward black, the fill its tab gives a primary button, so it carries white
+at 5.2:1 (it was the cobalt `#1B62E8` until Velm became an Open Bot Code tab).
 
 **Three values and not a colour picker**, because each one has to clear 4.5:1 twice: the ink
 on the accent, and the ink on the accent's own tint. An arbitrary hue cannot promise that —
 a picker offers pale yellow, which fails both, and the interface silently stops being legible
 in the two places that say *you are here*. `Palette::with_accent` moves all four tokens
 together for the same reason, and derives `on_accent` rather than fixing it: charcoal reads
-on the teal and white reads on the cobalt, and a single constant fails AA on one of them.
+on the teal and white reads on the blue, and a single constant fails AA on one of them.
 
 Choosing `xr-red` restores the arrangement above **in full**, including delete and selected
 being one colour. That is what "the previous red" means. The logo does not follow the
@@ -116,10 +120,16 @@ Not supplied; derived to sit in the same cool family rather than pure black, whi
 | `ink-muted` | `#5C656B` | Secondary text, labels |
 | `ink-faint` | `#8B959B` | Placeholders, disabled text |
 
-### ⚠ LIGHT MODE ONLY — dark is not shipped
+### ⚠ LIGHT MODE ONLY in the native app — dark ships in the Open Bot Code tab
+
+**Superseded for the web client (2026-12-09).** Velm now runs as a tab inside Open Bot Code,
+and the user decided that *the theme follows Open Bot Code, dark and light*. The web client
+(board and chrome) takes the host's theme; its palette is `web/tokens.css`, the one file in
+`web/` that names a colour. The native app is unchanged by that decision and is still light
+only — the rest of this section describes it.
 
 The user has since said plainly: *"i want only light mode."* That supersedes the earlier
-request for a dark mode, and it is the current instruction.
+request for a dark mode, and it is the current instruction **for the native app**.
 
 The app is **always light**. No `--dark` flag, no follow-system, no toggle. `appearance.rs`
 must not read the OS dark setting — though it must still honour *reduce transparency*.
@@ -128,24 +138,33 @@ The dark scale below is **retained but unreachable**. Keeping the tokens costs n
 the values are the owner's and would be tedious to recover, and a preference like this
 can reverse. Nothing may select them at runtime.
 
-### Dark mode *(retained, not shipped)*
+### Dark mode *(ships in the Open Bot Code tab)*
 
-Also the user's own, from a second swatch card in the same system. Use these, not derived values.
+Dark is drawn where it ships — inside Open Bot Code — so its neutrals are **Open Bot Code's
+dark, to the byte**: a board in a dark tab sits in OBC's own `#1A1A1A` window, and any other
+value is a seam at the tab's edge. The board (`vellum-project` `Theme::DARK`), the web chrome
+(`web/tokens.css`) and the native chrome's unreachable dark cut (`vellum-ui` `swatch::dark`)
+carry the same values, pinned to each other by a test.
 
 | Token | Hex | Role |
 |---|---|---|
-| `void` | `#0B0D10` | Deepest recess — input wells, inset fields, dropdown backdrops |
-| `pearl` | `#1C1F23` | Canvas backdrop; the working field |
-| `bone` | `#2B2F34` | Panels, menus, popovers — floating *above* the canvas, so lighter |
-| `frost` | `#3A4048` | Borders, dividers *(derived: `bone` lifted toward `A7ACB3`)* |
-| `ink` | `#F5F5F6` | Primary text |
-| `ink-muted` | `#A7ACB3` | Secondary text, labels |
-| `xr-red` | `#C8102E` | Primary accent — selection, active tool |
-| `monitor-cyan` | `#57E5FF` | Secondary accent — snap guides, hover, focus |
+| `void` | `#101010` | Deepest recess — input wells, inset fields, dropdown backdrops |
+| `pearl` | `#1A1A1A` | Canvas backdrop; the working field (OBC's canvas) |
+| `bone` | `#242424` | Panels, menus, popovers — floating *above* the canvas, so lighter |
+| `frost` | `#3A3A3A` | Borders, dividers |
+| `ink` | `#F5F5F6` | Primary text — the user's, a hair under OBC's white so *Increase Contrast* can still lift it |
+| `ink-muted` | `#979797` | Secondary text, labels — 5.3:1 on `bone` |
+| accent | `#007CF7` | Selection on the board when the host sends no accent (OBC's) |
+| `xr-red` | `#C8102E` | The native dark cut's base accent and destructive colour |
+| `monitor-cyan` | `#57E5FF` | Secondary accent — snap guides, hover |
+
+The user's original dark card, kept so it is not lost: `void #0B0D10`, `pearl #1C1F23`, `bone
+#2B2F34`, `frost #3A4048`, `ink #F5F5F6` (still in use), `ink-muted #A7ACB3`, `xr-red #C8102E`,
+`monitor-cyan #57E5FF`.
 
 Two things to preserve when implementing:
 
-1. **The user asked for "not too dark".** `#0B0D10` is near-black and is therefore *not* the background — it is reserved for recessed wells. The app sits on `#1C1F23`, with panels a step lighter at `#2B2F34`. The result reads as charcoal, not void.
+1. **The user asked for "not too dark".** `void` is near-black and is therefore *not* the background — it is reserved for recessed wells. The app sits on charcoal `#1A1A1A`, with panels a step lighter at `#242424`. The result reads as charcoal, not void.
 2. **Depth inverts between modes.** In light, panels are lighter than the canvas and the canvas recedes. In dark, panels are *also* lighter than the canvas. Panels always float; the canvas always recedes. Do not mirror the ramp mechanically.
 
 The accents shift deliberately across modes rather than being reused: red deepens (`#E65B58` → `#C8102E`) so it holds against dark without glowing, and cyan brightens (`#6FD6E6` → `#57E5FF`) so it stays legible. Same intent, different value — which is exactly why every colour must resolve through a token and no widget may contain a hex literal.
