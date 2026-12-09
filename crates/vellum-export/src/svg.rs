@@ -389,7 +389,7 @@ fn write_body(w: &mut Writer, scene: &Scene, placed: &Placed, options: &SvgOptio
                     "<text class=\"frame-title\" x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\" fill=\"#1a1d1f\">{}</text>",
                     num(bounds.x, w.precision),
                     num(bounds.y - font.size * CAPTION_BASELINE, w.precision),
-                    escape_attr(&font.family),
+                    font_family(&font.family),
                     num(font.size, w.precision),
                     escape_text(name)
                 ));
@@ -637,7 +637,7 @@ fn write_text(w: &mut Writer, placed: &Placed) {
 fn font_attrs(span: &Span, precision: u8) -> String {
     let mut out = format!(
         " font-family=\"{}\" font-size=\"{}\" fill=\"{}\"",
-        escape_attr(&span.font.family),
+        font_family(&span.font.family),
         num(span.font.size, precision),
         span.color.to_hex()
     );
@@ -660,6 +660,28 @@ fn font_attrs(span: &Span, precision: u8) -> String {
 // ---------------------------------------------------------------------------
 // Attribute helpers
 // ---------------------------------------------------------------------------
+
+/// What follows a run's own family in `font-family`: the interface's stack (`web/tokens.css`
+/// `--velm-font-sans`), ending in the generic `sans-serif`.
+///
+/// ⚠ **Without it, the text of an exported SVG is drawn in Times wherever the named face is
+/// not installed** — any browser (an SVG shown through `<img>` can use the machine's fonts
+/// but never a page's web fonts), Illustrator, a colleague's machine. A family named alone
+/// falls back to the renderer's default, and that default is a serif. The browser client
+/// fixed its own copies after the fact (`vellum_io::fonts::with_font_fallback`, which leaves a
+/// family that already holds a comma alone, so the two never double up); writing it here
+/// fixes every SVG at its source: the desktop's export, the browser's and the server's.
+///
+/// In single quotes, so it sits inside the double-quoted attribute as it is.
+pub const FONT_FALLBACK: &str =
+    ", 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif";
+
+/// A `font-family` value: the family, escaped, then [`FONT_FALLBACK`] — unless the family
+/// already names a fallback of its own (it holds a comma), which is left as it was given.
+fn font_family(family: &str) -> String {
+    let named = escape_attr(family);
+    if family.contains(',') { named } else { format!("{named}{FONT_FALLBACK}") }
+}
 
 fn rect_attrs(rect: Rect, corner_radius: f64, precision: u8) -> String {
     let mut out = format!(
@@ -1066,8 +1088,52 @@ mod tests {
         ]);
         assert_eq!(svg.matches("<text ").count(), 2, "{svg}");
         assert!(svg.contains("text-anchor=\"middle\""), "{svg}");
-        assert!(svg.contains("font-family=\"Noto Sans\""), "{svg}");
+        assert!(svg.contains(&format!("font-family=\"Noto Sans{FONT_FALLBACK}\"")), "{svg}");
         assert!(svg.contains(">one</text>"), "{svg}");
+    }
+
+    /// Every family the writer names is followed by the interface stack, ending in the
+    /// generic `sans-serif`, so an SVG opened where the face is not installed is drawn in the
+    /// system's sans rather than in Times. Runs and frame titles both; bold and italic runs
+    /// too. A family that already carries a stack is not given a second one. A/B: before,
+    /// every `font-family` here named one face and nothing after it.
+    #[test]
+    fn every_font_family_falls_back_to_sans_serif_not_times() {
+        let mut bold = FontSpec::new("Inter", 14.0);
+        bold.weight = 700;
+        bold.italic = true;
+        let block = TextBlock::plain("plain", FontSpec::new("Inter", 14.0), Color::BLACK);
+        let heavy = TextBlock::plain("heavy", bold, Color::BLACK);
+        let stacked = TextBlock::plain(
+            "stacked",
+            FontSpec::new("Georgia, serif", 14.0),
+            Color::BLACK,
+        );
+        let frame = Item::new(4, Kind::frame(0), Geometry::rect(Rect::new(0.0, 0.0, 800.0, 600.0)))
+            .with_name("Release plan");
+        let svg = render(vec![
+            frame,
+            Item::new(1, Kind::Text, Geometry::rect(Rect::new(0.0, 0.0, 200.0, 100.0)))
+                .with_text(block),
+            Item::new(2, Kind::Text, Geometry::rect(Rect::new(0.0, 200.0, 200.0, 100.0)))
+                .with_text(heavy),
+            Item::new(3, Kind::Text, Geometry::rect(Rect::new(0.0, 400.0, 200.0, 100.0)))
+                .with_text(stacked),
+        ]);
+        assert!(FONT_FALLBACK.ends_with(", sans-serif"));
+        let families: Vec<&str> = svg
+            .split("font-family=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(families.len(), 4, "a frame title and three runs: {svg}");
+        for family in &families {
+            assert!(family.ends_with("sans-serif") || *family == "Georgia, serif", "{family}");
+        }
+        let inter = format!("Inter{FONT_FALLBACK}");
+        assert_eq!(families.iter().filter(|f| **f == inter).count(), 3, "{families:?}");
+        assert!(families.contains(&"Georgia, serif"), "a given stack is kept as it is");
+        assert!(svg.contains("class=\"frame-title\""), "{svg}");
     }
 
     #[test]

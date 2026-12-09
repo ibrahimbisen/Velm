@@ -11,3 +11,7 @@ thiserror.workspace = true
 # Miro stores sticky and text content as rich-text HTML, so importing it faithfully
 # needs a real HTML parser rather than regex.
 tl.workspace = true
+# The line breaker cosmic-text forms its words with, at the version it already uses:
+# `autofit::cuts_a_word` asks it where a word may break, so auto-fit can tell a wrap between
+# words from a word cut in two. Adds no code: cosmic-text links it already.
+unicode-linebreak = "0.1.5"

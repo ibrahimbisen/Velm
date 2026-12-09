@@ -597,7 +597,8 @@ impl Vellum {
         fit_content(&mut camera, editor.projection());
         if let Some(zoom) = self.options.zoom {
             let centre = ScreenPoint::new(f64::from(width) / 2.0, f64::from(height) / 2.0);
-            camera.set_zoom_about(zoom, centre);
+            // `--zoom PERCENT` is the percentage the readout shows, not device pixels.
+            camera.set_zoom_about(camera_zoom(zoom, window.scale_factor() as f32), centre);
         }
 
         let mut input = Input::new(InputConfig {
@@ -1560,7 +1561,8 @@ impl ActiveState {
             dirty: !self.editor.is_durable(),
             can_undo: self.editor.board().can_undo(),
             can_redo: self.editor.board().can_redo(),
-            zoom: self.camera.zoom() as f32,
+            // The zoom a person reads, not the camera's device-pixel one: see `readable_zoom`.
+            zoom: readable_zoom(self.camera.zoom(), self.shell.pixels_per_point()) as f32,
             // Optimistic on purpose. Reading the system clipboard costs a round trip
             // to the window server, and doing it sixty times a second to decide
             // whether a menu row is grey is not a trade worth making — the app's own
@@ -1956,10 +1958,26 @@ impl ActiveState {
     }
 
     /// Frames the whole board in the visible canvas — `Shift+1`.
+    ///
+    /// An **empty** board has nothing to frame, so it is shown at its origin at 100% as a
+    /// person reads it (`readable_zoom`). Leaving the camera alone, as this used to, opened a
+    /// new board wherever and however far out the board before it had been — and on a Retina
+    /// display a fresh window's camera is at device zoom 1.0, which reads as 50%.
     pub(crate) fn fit_board(&mut self) {
-        if let Some(content) = self.editor.projection().content_bounds() {
-            let canvas = self.canvas_pixels();
-            fit_rect_in_canvas(&mut self.camera, content, canvas);
+        match self.editor.projection().content_bounds() {
+            Some(content) => {
+                let canvas = self.canvas_pixels();
+                fit_rect_in_canvas(&mut self.camera, content, canvas);
+            }
+            None => {
+                self.camera.set_center(WorldPoint::new(0.0, 0.0));
+                let zoom = camera_zoom(1.0, self.shell.pixels_per_point());
+                let viewport = self.camera.viewport();
+                self.camera.set_zoom_about(
+                    zoom,
+                    ScreenPoint::new(viewport.width / 2.0, viewport.height / 2.0),
+                );
+            }
         }
     }
 
@@ -2298,6 +2316,33 @@ const HUD_ACCENT: Rgba = Rgba::new(0.400, 0.749, 1.000, 1.0);
 ///
 /// An empty board has no extent to fit, so the camera is left where it is rather
 /// than zoomed to its limit on a degenerate rectangle.
+/// The zoom a person reads, from the camera's.
+///
+/// ⚠ **The camera's zoom is device pixels per world unit** (trap 4: screen coordinates are
+/// physical everywhere), so on a Retina display a camera at 1.0 shows a 200-unit sticky 100
+/// points wide: half the size Miro shows it at its 100%, where one board unit is one CSS
+/// pixel, which is a point. The readout said "100%" there, so 100% on a Mac was half of
+/// Miro's, and the browser (which VA fixed the same way, `camera_report`'s fourth field)
+/// disagreed with the Mac by the display's scale.
+///
+/// So the readout, its presets, *Actual size* (`0`), `--zoom` and the search's 150% cap
+/// speak in points per world unit; the camera, the HUD and the stored start view stay in
+/// device pixels, which is what they measure.
+pub fn readable_zoom(camera_zoom: f64, pixels_per_point: f32) -> f64 {
+    camera_zoom / points_scale(pixels_per_point)
+}
+
+/// The camera zoom that reads as `readable` (1.0 = 100%): [`readable_zoom`]'s inverse.
+pub fn camera_zoom(readable: f64, pixels_per_point: f32) -> f64 {
+    readable * points_scale(pixels_per_point)
+}
+
+/// Device pixels per point, with a nonsense scale (zero, negative, NaN) read as 1×.
+fn points_scale(pixels_per_point: f32) -> f64 {
+    let scale = f64::from(pixels_per_point);
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
 pub fn fit_content(camera: &mut Camera, projection: &Projection) {
     if let Some(content) = projection.content_bounds() {
         camera.fit_to_rect(content, FIT_MARGIN);
@@ -2374,6 +2419,32 @@ mod tests {
         fit_content(&mut camera, &projection);
 
         assert_eq!(projection.scene().query_viewport(&camera).count(), 3);
+    }
+
+    /// The readout counts points, not device pixels: on a 2× display the camera's 2.0 is
+    /// what Miro and the browser call 100%, and *Actual size* puts the camera there. A/B:
+    /// before, the readout was `camera.zoom()` itself, and 100% on a Retina Mac was half of
+    /// Miro's.
+    #[test]
+    fn the_readable_zoom_is_points_per_world_unit() {
+        assert_eq!(readable_zoom(2.0, 2.0), 1.0);
+        assert_eq!(readable_zoom(1.0, 2.0), 0.5, "a fresh camera on a Retina display");
+        assert_eq!(readable_zoom(1.0, 1.0), 1.0, "a 1× display is unchanged");
+        assert_eq!(camera_zoom(1.0, 2.0), 2.0);
+        assert_eq!(camera_zoom(1.5, 1.5), 2.25);
+        for scale in [1.0, 1.25, 2.0, 3.0] {
+            for readable in [0.1, 1.0, 4.0] {
+                let back = readable_zoom(camera_zoom(readable, scale), scale);
+                assert!((back - readable).abs() < 1e-12, "{readable} at {scale}x came back {back}");
+            }
+        }
+        // A scale that cannot be right is read as 1×, never a division by zero.
+        for nonsense in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(readable_zoom(3.0, nonsense), 3.0);
+            assert_eq!(camera_zoom(3.0, nonsense), 3.0);
+        }
+        // What the readout prints, end to end.
+        assert_eq!(vellum_ui::status::zoom_label(readable_zoom(2.0, 2.0) as f32), "100%");
     }
 
     /// An empty board must not drive the camera to a zoom limit trying to fit a

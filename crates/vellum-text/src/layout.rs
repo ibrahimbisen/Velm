@@ -32,7 +32,7 @@ use crate::error::{Result, TextError};
 use crate::span::{Rgb, SpanStyle, StyledText};
 use cosmic_text::{
     Align, Attrs, Buffer, CacheKey, CacheKeyFlags, Color, Family, FontSystem, Metrics, Shaping,
-    Style, SwashCache, Weight, Wrap, fontdb,
+    Stretch, Style, SwashCache, Weight, Wrap, fontdb,
 };
 use std::ops::Range;
 
@@ -362,7 +362,7 @@ pub struct SelectionBox {
 /// splits on and therefore what [`LaidOutLine::paragraph`] counts. Always at least one
 /// entry, because the empty string is one empty paragraph — and a caret has to be able to
 /// sit in it.
-fn paragraph_starts(text: &str) -> Vec<usize> {
+pub(crate) fn paragraph_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0];
     starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
     starts
@@ -628,7 +628,7 @@ pub const BUNDLED_FAMILY: &str = "Inter";
 /// `font_family: None` — which is every item on every board that did not name one —
 /// resolves through fontdb's `sans-serif` alias, and on this machine that reached **Noto
 /// Sans, regular weight only**. cosmic-text has no synthetic bold, so
-/// [`TextEngine::family_has_bold`] correctly refused to ask for a weight the family had not
+/// [`TextEngine::family_bold_weight`] correctly refused to ask for a weight the family had not
 /// got, and **every bold span in the application silently shaped at regular weight** — link
 /// card titles included, which is why Miro's cards read from a distance and Velm's did not.
 /// The user asked for the titles to be legible the way Miro's are and chose bundling over
@@ -685,11 +685,26 @@ impl TextEngine {
     /// # Errors
     /// [`TextError::NoFontsAvailable`] when none of the data parses as a font.
     pub fn with_fonts(fonts: impl IntoIterator<Item = Vec<u8>>) -> Result<Self> {
-        let sources = fonts
-            .into_iter()
-            .map(|data| fontdb::Source::Binary(std::sync::Arc::new(data)))
-            .collect::<Vec<_>>();
-        let mut engine = Self::from_font_system(FontSystem::new_with_fonts(sources))?;
+        // ⚠ **Not `FontSystem::new_with_fonts`: that *adds* the supplied faces to a system
+        // scan** (its `load_fonts` calls `load_system_fonts` first) wherever a scan can run.
+        // In a tab the scan finds nothing, so the browser's engine held the bundle alone,
+        // while the same call on a Mac held every installed face — and every native test of
+        // "the browser's engine" was testing a different one. An italic run is what that
+        // hid: no italic face anywhere in a tab, a system italic on a Mac (see
+        // `span_attrs`). The database is therefore built here, from the supplied faces
+        // only, with the three generic aliases `new_with_fonts` would have set.
+        let mut db = fontdb::Database::new();
+        for data in fonts {
+            db.load_font_data(data);
+        }
+        db.set_monospace_family("Noto Sans Mono");
+        db.set_sans_serif_family("Open Sans");
+        db.set_serif_family("DejaVu Serif");
+        // A fixed locale, because the point of this engine is metrics that do not depend on
+        // the machine. cosmic-text reads the locale only to order its per-script fallback
+        // families (which CJK face to try first); none of those are loaded here.
+        let mut engine =
+            Self::from_font_system(FontSystem::new_with_locale_and_db("en-US".to_owned(), db))?;
         // ⚠ **The same line [`Self::new`] calls, and for the same reason — it was missing
         // here, and the browser is what found it.**
         //
@@ -717,6 +732,15 @@ impl TextEngine {
     fn from_font_system(fonts: FontSystem) -> Result<Self> {
         if fonts.db().is_empty() {
             return Err(TextError::NoFontsAvailable);
+        }
+        // Every run this engine shapes asks for an upright face of normal width unless the
+        // family is known to have the slanted one (see `span_attrs`), and cosmic-text panics
+        // when *no* face in the database matches a request's style and width. So an engine
+        // without one upright, normal-width face would panic on the first plain word; it is
+        // refused here instead, which is what makes shaping panic-free by construction.
+        if !fonts.db().faces().any(|face| face.style == Style::Normal && face.stretch == Stretch::Normal)
+        {
+            return Err(TextError::NoUprightFont);
         }
         Ok(Self { fonts, glyphs: SwashCache::new() })
     }
@@ -847,7 +871,23 @@ impl TextEngine {
         extent
     }
 
-    /// Whether a bold face exists in the family a request would resolve to.
+    /// `None` means "whatever sans-serif resolves to", which is a real family name that
+    /// has to be looked up before its faces can be counted.
+    fn resolved_family(&self, family: Option<&str>) -> String {
+        match family {
+            Some(name) => name.to_owned(),
+            None => self.fonts.db().family_name(&Family::SansSerif).to_owned(),
+        }
+    }
+
+    /// Whether `face` is one of `family`'s.
+    fn in_family(face: &fontdb::FaceInfo, family: &str) -> bool {
+        face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))
+    }
+
+    /// The weight a bold span asks for: the family's upright, normal-width face nearest
+    /// 700 among those of 600 and over (the heavier on a tie), or `None` when the family a
+    /// request would resolve to has no bold face.
     ///
     /// **Asking cosmic-text for a weight the family has not got does not fall back to
     /// that family's regular face — it falls back to another family entirely, and on
@@ -864,22 +904,60 @@ impl TextEngine {
     /// so there is no third option.
     ///
     /// Weight 600 is the bar rather than 700, so a family shipping only SemiBold still
-    /// counts — the request is for emphasis, not for a number.
+    /// counts — the request is for emphasis, not for a number. **The request then names
+    /// the weight the family really has**: cosmic-text keeps the requested family only for
+    /// a face whose weight matches *exactly* (`default_font_match_key` filters on a weight
+    /// difference of zero), so asking a SemiBold-only family for 700 left it just as surely
+    /// as asking Noto Sans did.
     ///
     /// The existing test for this path only asserted `bold.width >= regular.width`,
     /// which a monospace fallback satisfies comfortably; that is why it was green.
-    fn family_has_bold(&mut self, family: Option<&str>) -> bool {
+    fn family_bold_weight(&self, family: Option<&str>) -> Option<Weight> {
+        let resolved = self.resolved_family(family);
+        self.fonts
+            .db()
+            .faces()
+            .filter(|face| {
+                face.weight.0 >= 600
+                    && face.style == Style::Normal
+                    && face.stretch == Stretch::Normal
+                    && Self::in_family(face, &resolved)
+            })
+            .map(|face| face.weight)
+            .min_by_key(|weight| (weight.0.abs_diff(Weight::BOLD.0), std::cmp::Reverse(weight.0)))
+    }
+
+    /// Whether the family has a bold at all: the question the tests ask. Production asks
+    /// [`Self::family_bold_weight`], which also says which weight to request.
+    #[cfg(test)]
+    fn family_has_bold(&self, family: Option<&str>) -> bool {
+        self.family_bold_weight(family).is_some()
+    }
+
+    /// The slanted style `family` has at exactly `weight` and normal width — its italic,
+    /// else its oblique — or `None` when it has neither, in which case the run is drawn
+    /// upright and sheared. See [`span_attrs`] for why a style the family has not got
+    /// must never be asked for.
+    fn family_slant(&self, family: Option<&str>, weight: Weight) -> Option<Style> {
+        let resolved = self.resolved_family(family);
         let db = self.fonts.db();
-        // `None` means "whatever sans-serif resolves to", which is a real family name
-        // that has to be looked up before its faces can be counted.
-        let resolved = match family {
-            Some(name) => name.to_owned(),
-            None => db.family_name(&Family::SansSerif).to_owned(),
-        };
-        db.faces().any(|face| {
-            face.weight.0 >= 600
-                && face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(&resolved))
+        [Style::Italic, Style::Oblique].into_iter().find(|&style| {
+            db.faces().any(|face| {
+                face.style == style
+                    && face.weight == weight
+                    && face.stretch == Stretch::Normal
+                    && Self::in_family(face, &resolved)
+            })
         })
+    }
+
+    /// What the family a block is set in can draw, asked once per shaping pass. The
+    /// slants are only looked up when some span is italic, since every lookup walks the
+    /// whole font database and auto-fit shapes a block about a dozen times.
+    fn family_faces(&self, family: Option<&str>, any_italic: bool) -> FamilyFaces {
+        let bold = self.family_bold_weight(family);
+        let slant = |weight| if any_italic { self.family_slant(family, weight) } else { None };
+        FamilyFaces { bold, italic: slant(Weight::NORMAL), bold_italic: bold.and_then(slant) }
     }
 
     fn shape(&mut self, text: &StyledText, params: &LayoutParams) -> Buffer {
@@ -895,15 +973,18 @@ impl TextEngine {
         buffer.set_size(&mut self.fonts, params.wrap_width(), None);
 
         let defaults = base_attrs(params);
-        // Asking for a weight the family has not got is worse than not asking. See
-        // [`Self::family_has_bold`].
-        let bold = self.family_has_bold(params.font_family.as_deref());
+        // Asking for a weight or a slant the family has not got is worse than not asking.
+        // See [`Self::family_bold_weight`] and [`span_attrs`].
+        let faces = self.family_faces(
+            params.font_family.as_deref(),
+            text.spans().iter().any(|span| span.style.italic),
+        );
         let mut spans: Vec<_> = text
             .spans()
             .iter()
             .enumerate()
             .map(|(index, span)| {
-                (span.text.as_str(), span_attrs(&defaults, index, &span.style, bold))
+                (span.text.as_str(), span_attrs(&defaults, index, &span.style, &faces))
             })
             .collect();
 
@@ -945,18 +1026,57 @@ fn base_attrs(params: &LayoutParams) -> Attrs<'_> {
     }
 }
 
+/// The faces a block's family really has, so no span asks the shaper for one it has not.
+#[derive(Debug, Clone, Copy)]
+struct FamilyFaces {
+    /// The weight a bold span asks for; `None` when the family has no bold.
+    bold: Option<Weight>,
+    /// The family's slanted style at the regular weight, if it has one.
+    italic: Option<Style>,
+    /// The family's slanted style at [`Self::bold`], if it has one.
+    bold_italic: Option<Style>,
+}
+
+/// One span's request to the shaper.
+///
+/// # Italic: the family's own, or the upright face sheared — never `Style::Italic` blind
+///
+/// cosmic-text filters the font database by *style and width* before it looks at the
+/// family (`Attrs::matches`), and keeps the requested family only for a face of exactly
+/// the requested weight. Asking for `Style::Italic` where the family has no italic face
+/// therefore did one of two things, both bad:
+///
+/// - **In a browser it crashed.** The tab's engine holds Inter Regular and Bold, both
+///   upright, so *no* face matched, `shape.rs` hit `expect("no default font found")`, and
+///   under `panic = "abort"` the module died on the next frame — on open, for a board that
+///   already held italic words.
+/// - **On a Mac it left the family** (trap 10, again): the run was set in whatever italic
+///   the fallback lists reached first (the system UI face here), with its metrics.
+///
+/// So a span asks for the family's slant only when [`TextEngine::family_slant`] found
+/// one at the very weight it asks for, and otherwise stays upright with
+/// `CacheKeyFlags::FAKE_ITALIC`, which cosmic-text draws as a 14° shear of the upright
+/// glyph. The shear moves ink, never an advance, so wrapping, auto-fit and the caret are
+/// the upright run's. And because every request is either upright or a slant a face was
+/// found for, and an engine with no upright face is refused when it is built, shaping
+/// cannot reach that `expect` at all.
 fn span_attrs<'a>(
     defaults: &Attrs<'a>,
     index: usize,
     style: &SpanStyle,
-    bold_available: bool,
+    faces: &FamilyFaces,
 ) -> Attrs<'a> {
     let mut attrs = defaults.clone().metadata(index);
-    if style.bold && bold_available {
-        attrs = attrs.weight(Weight::BOLD);
+    let weight = if style.bold { faces.bold } else { None };
+    if let Some(weight) = weight {
+        attrs = attrs.weight(weight);
     }
     if style.italic {
-        attrs = attrs.style(Style::Italic);
+        let slant = if weight.is_some() { faces.bold_italic } else { faces.italic };
+        attrs = match slant {
+            Some(slant) => attrs.style(slant),
+            None => attrs.cache_key_flags(CacheKeyFlags::FAKE_ITALIC),
+        };
     }
     if let Some(rgb) = style.color {
         attrs = attrs.color(Color::rgb(rgb.r, rgb.g, rgb.b));
@@ -1479,6 +1599,291 @@ pub(crate) mod tests {
                 "{family:?} changed proportions from {regular:.2} to {bold:.2} — that is a \
                  different typeface, not a heavier one",
             );
+        }
+    }
+
+    /// The face a glyph was shaped with: its family names, style and weight.
+    fn face_of(engine: &TextEngine, glyph: &PlacedGlyph) -> (Vec<String>, Style, u16) {
+        let face = engine.fonts.db().face(glyph.font).expect("a shaped glyph's face exists");
+        (
+            face.families.iter().map(|(name, _)| name.clone()).collect(),
+            face.style,
+            face.weight.0,
+        )
+    }
+
+    /// The browser's engine: the bundle and nothing else, which is what a tab has.
+    pub(crate) fn bundle_only() -> TextEngine {
+        TextEngine::with_fonts(BUNDLED_FONTS.iter().map(|f| f.to_vec()))
+            .expect("the bundled faces parse")
+    }
+
+    /// ⚠ **`with_fonts` means exactly the supplied fonts, on every platform.**
+    ///
+    /// cosmic-text's `FontSystem::new_with_fonts` *adds* the supplied faces to a system
+    /// scan (its `load_fonts` calls `load_system_fonts` first) wherever a scan can run. So on
+    /// a Mac this engine held every installed face and in a browser it held two — and every
+    /// native test that built "the browser's engine" through it was testing a different
+    /// engine. That is how an italic run could crash every tab (no italic face anywhere, see
+    /// [`an_italic_run_in_the_browsers_engine_shapes_instead_of_crashing`]) while the same
+    /// layout on a Mac found a system italic and passed. A/B: before the fix this engine
+    /// reported every face installed here.
+    #[test]
+    fn an_engine_from_supplied_fonts_holds_only_those_faces() {
+        let engine = bundle_only();
+        assert_eq!(engine.face_count(), BUNDLED_FONTS.len(), "the system scan leaked in");
+        assert_eq!(engine.families(), vec![BUNDLED_FAMILY.to_owned()]);
+        assert_eq!(
+            TextEngine::with_fonts(Vec::<Vec<u8>>::new()).err(),
+            Some(TextError::NoFontsAvailable)
+        );
+    }
+
+    /// An engine whose fonts are all slanted could not shape one plain word: cosmic-text
+    /// panics when no face matches a request's style, and every plain run asks for an
+    /// upright one. It is refused when it is built instead. Needs an italic-only font
+    /// file, so it uses the Mac's own Arial Italic and says so when that is not there.
+    #[test]
+    fn an_engine_with_no_upright_face_is_refused_rather_than_panicking_later() {
+        let path = "/System/Library/Fonts/Supplemental/Arial Italic.ttf";
+        let Ok(italic) = std::fs::read(path) else {
+            eprintln!("skipped: {path} is not on this machine");
+            return;
+        };
+        assert_eq!(TextEngine::with_fonts([italic.clone()]).err(), Some(TextError::NoUprightFont));
+        // …and the same face beside an upright one is an ordinary engine.
+        let mut both = TextEngine::with_fonts([italic, BUNDLED_FONTS[0].to_vec()])
+            .expect("an upright face is present");
+        let laid = both.layout(&StyledText::plain("plain"), &params(18.0));
+        assert_eq!(laid.glyphs().count(), 5);
+    }
+
+    /// The crash VF2 reproduced in Chrome: **an italic run stopped the board.**
+    ///
+    /// The tab's engine holds Inter Regular and Bold, both upright. cosmic-text filters the
+    /// font database by *style* before anything else (`Attrs::matches`), so a request for
+    /// `Style::Italic` matched no face at all and shaping hit `expect("no default font
+    /// found")`; under `panic = "abort"` the wasm module died on the next frame, and a board
+    /// that already held italic words died on open.
+    ///
+    /// Now a family with no italic face draws the run upright and *sheared*
+    /// (`CacheKeyFlags::FAKE_ITALIC`, cosmic-text's synthetic oblique), in its own family.
+    /// Every shape a board produces is covered: italic alone, bold italic, italic beside
+    /// upright in one block, a trailing blank line, a family the engine does not have, and a
+    /// wrap onto several lines. A/B: with `span_attrs` asking for `Style::Italic`
+    /// unconditionally, the first layout here panics with "no default font found".
+    #[test]
+    fn an_italic_run_in_the_browsers_engine_shapes_instead_of_crashing() {
+        let mut engine = bundle_only();
+        let italic = SpanStyle::italic();
+        let bold_italic = SpanStyle { bold: true, italic: true, ..SpanStyle::default() };
+        let blocks = [
+            StyledText::from_spans([TextSpan::new("abc", italic.clone())]),
+            StyledText::from_spans([TextSpan::new("Heavy and slanted", bold_italic.clone())]),
+            StyledText::from_spans([
+                TextSpan::plain("upright "),
+                TextSpan::new("slanted", italic.clone()),
+                TextSpan::plain(" upright"),
+            ]),
+            StyledText::from_spans([TextSpan::new("ends with a blank line\n", italic.clone())]),
+        ];
+        for family in [None, Some("Arial"), Some(BUNDLED_FAMILY)] {
+            for text in &blocks {
+                let params = LayoutParams {
+                    font_family: family.map(str::to_owned),
+                    max_width: Some(60.0),
+                    ..params(18.0)
+                };
+                let laid = engine.layout(text, &params);
+                assert!(laid.glyphs().count() > 0, "{family:?} {text:?} laid out nothing");
+                for glyph in laid.glyphs() {
+                    let (families, style, _) = face_of(&engine, glyph);
+                    assert_eq!(families, vec![BUNDLED_FAMILY.to_owned()]);
+                    assert_eq!(style, Style::Normal);
+                    let slanted = glyph.span.is_some_and(|i| text.spans()[i].style.italic);
+                    assert_eq!(
+                        glyph.flags.contains(CacheKeyFlags::FAKE_ITALIC),
+                        slanted,
+                        "{family:?} {text:?}: the shear must follow the span's italic"
+                    );
+                }
+                // The shear changes the ink, never the advance, so the measured box (and with
+                // it wrapping, auto-fit and the caret) is the upright run's.
+                let upright = StyledText::from_spans(text.spans().iter().map(|span| {
+                    TextSpan::new(span.text.clone(), SpanStyle { italic: false, ..span.style.clone() })
+                }));
+                assert_eq!(engine.measure(text, &params), engine.measure(&upright, &params));
+            }
+        }
+
+        // Bold italic keeps the weight: the sheared glyph is the Bold face's.
+        let weight_of = |engine: &mut TextEngine, style: SpanStyle| {
+            let laid = engine
+                .layout(&StyledText::from_spans([TextSpan::new("n", style)]), &params(18.0));
+            face_of(engine, &laid.lines[0].glyphs[0]).2
+        };
+        assert_eq!(weight_of(&mut engine, bold_italic), weight_of(&mut engine, SpanStyle::bold()));
+        assert_eq!(weight_of(&mut engine, italic), weight_of(&mut engine, SpanStyle::default()));
+    }
+
+    /// The shear is drawn, not just recorded: a synthetic-italic glyph's bitmap leans.
+    ///
+    /// cosmic-text applies `FAKE_ITALIC` as a 14° skew when it rasterises
+    /// (`swash::Render::transform`), so an upright `l` and a sheared one share an advance
+    /// but not a bitmap: the sheared one is wider by about `height × tan 14°`, and its ink
+    /// at the top sits right of its ink at the foot.
+    #[test]
+    fn a_synthetic_italic_glyph_is_drawn_leaning() {
+        let mut engine = bundle_only();
+        let bitmap = |engine: &mut TextEngine, italic: bool| {
+            let text = StyledText::from_spans([TextSpan::new(
+                "l",
+                SpanStyle { italic, ..SpanStyle::default() },
+            )]);
+            let laid = engine.layout(&text, &params(64.0));
+            let key = laid.lines[0].glyphs[0].physical((0.0, 0.0), 1.0).key;
+            engine.rasterise(key).expect("an l has ink")
+        };
+        // Coverage-weighted centre of one row of a bitmap.
+        let centre = |image: &crate::GlyphImage, y: u32| {
+            let (mut sum, mut weight) = (0.0, 0.0);
+            for x in 0..image.width {
+                let alpha = f64::from(image.coverage_at(x, y).unwrap_or(0));
+                sum += alpha * f64::from(x);
+                weight += alpha;
+            }
+            sum / f64::max(weight, 1.0)
+        };
+        let upright = bitmap(&mut engine, false);
+        let leaning = bitmap(&mut engine, true);
+        let shear = f64::from(upright.height) * 14f64.to_radians().tan();
+        assert!(
+            f64::from(leaning.width) >= f64::from(upright.width) + shear * 0.8,
+            "the italic l is {}px wide against {}px upright: no shear was drawn",
+            leaning.width,
+            upright.width
+        );
+        let (top, foot) = (centre(&leaning, 1), centre(&leaning, leaning.height - 2));
+        assert!(
+            top > foot + shear * 0.5,
+            "the top of the italic l ({top:.1}) is not right of its foot ({foot:.1})"
+        );
+        let (top, foot) = (centre(&upright, 1), centre(&upright, upright.height - 2));
+        assert!((top - foot).abs() < 1.0, "the upright l leans: {top:.1} against {foot:.1}");
+    }
+
+    /// Trap 10 again, for italic: **an italic span must never change typeface.**
+    ///
+    /// On a Mac the default family is the bundled Inter, which ships no italic. Asking
+    /// cosmic-text for `Style::Italic` there did not crash (the system has italic faces), it
+    /// *left the family*: the run was set in whatever italic face the fallback lists found
+    /// first, with that face's metrics. Now it stays in Inter and is sheared, and a family
+    /// that has a designed italic still gets it, with no synthetic shear on top.
+    #[test]
+    fn an_italic_span_never_escapes_its_family() {
+        let mut engine = engine();
+        let shaped = |engine: &mut TextEngine, family: Option<&str>, style: SpanStyle| {
+            let params = LayoutParams { font_family: family.map(str::to_owned), ..params(18.0) };
+            let text = StyledText::from_spans([TextSpan::new("Wish you were here", style)]);
+            let laid = engine.layout(&text, &params);
+            laid.glyphs().map(|glyph| (face_of(engine, glyph), glyph.flags)).collect::<Vec<_>>()
+        };
+        let bold_italic = SpanStyle { bold: true, italic: true, ..SpanStyle::default() };
+        for family in [None, Some(BUNDLED_FAMILY)] {
+            for style in [SpanStyle::italic(), bold_italic.clone()] {
+                let glyphs = shaped(&mut engine, family, style.clone());
+                assert!(!glyphs.is_empty());
+                for ((families, face_style, _), flags) in glyphs {
+                    assert!(
+                        families.iter().any(|name| name == BUNDLED_FAMILY),
+                        "{family:?} {style:?} left the family for {families:?}"
+                    );
+                    assert_eq!(face_style, Style::Normal);
+                    assert!(flags.contains(CacheKeyFlags::FAKE_ITALIC));
+                }
+            }
+        }
+
+        // A family with a designed italic at the regular weight uses it, unsheared. Found
+        // rather than named, so the test means the same on any machine that has one.
+        let designed = {
+            let db = engine.fonts.db();
+            let has = |name: &str, style: Style| {
+                db.faces().any(|face| {
+                    face.style == style
+                        && face.stretch == fontdb::Stretch::Normal
+                        && face.weight == Weight::NORMAL
+                        && face.families.iter().any(|(n, _)| n == name)
+                })
+            };
+            let mut names: Vec<String> = db
+                .faces()
+                .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+                .filter(|name| has(name, Style::Italic) && has(name, Style::Normal))
+                .collect();
+            names.sort();
+            names.into_iter().next()
+        };
+        let Some(designed) = designed else {
+            eprintln!("skipped the designed-italic half: no family here ships a regular italic");
+            return;
+        };
+        let glyphs = shaped(&mut engine, Some(&designed), SpanStyle::italic());
+        assert!(!glyphs.is_empty());
+        for ((families, face_style, _), flags) in glyphs {
+            assert!(families.contains(&designed), "{designed} left the family for {families:?}");
+            assert_eq!(face_style, Style::Italic, "{designed}'s own italic was not used");
+            assert!(!flags.contains(CacheKeyFlags::FAKE_ITALIC), "{designed} was sheared twice");
+        }
+    }
+
+    /// A family whose only heavy face is not 700 (a SemiBold, a Black) keeps its bold
+    /// spans. cosmic-text holds the requested family only for a face of exactly the
+    /// requested weight, so a blind request for 700 left such a family for another one's
+    /// Bold. Found rather than named, so it means the same on any machine that has one.
+    #[test]
+    fn a_bold_span_asks_for_the_weight_its_family_has() {
+        let mut engine = engine();
+        let family = {
+            let db = engine.fonts.db();
+            let upright = |name: &str| {
+                db.faces()
+                    .filter(|face| {
+                        face.style == Style::Normal
+                            && face.stretch == Stretch::Normal
+                            && face.families.iter().any(|(n, _)| n == name)
+                    })
+                    .map(|face| face.weight.0)
+                    .collect::<Vec<_>>()
+            };
+            let mut names: Vec<String> = db
+                .faces()
+                .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+                .filter(|name| {
+                    let weights = upright(name);
+                    weights.contains(&400)
+                        && !weights.contains(&700)
+                        && weights.iter().any(|&w| w >= 600)
+                })
+                .collect();
+            names.sort();
+            names.dedup();
+            names.into_iter().next()
+        };
+        let Some(family) = family else {
+            eprintln!("skipped: no family here has a heavy face other than 700");
+            return;
+        };
+        let wanted = engine.family_bold_weight(Some(&family)).expect("it has a heavy face");
+        let params = LayoutParams { font_family: Some(family.clone()), ..params(18.0) };
+        let laid = engine.layout(
+            &StyledText::from_spans([TextSpan::new("Heavy", SpanStyle::bold())]),
+            &params,
+        );
+        for glyph in laid.glyphs() {
+            let (families, style, weight) = face_of(&engine, glyph);
+            assert!(families.contains(&family), "{family}'s bold left it for {families:?}");
+            assert_eq!((style, weight), (Style::Normal, wanted.0), "{family}");
         }
     }
 

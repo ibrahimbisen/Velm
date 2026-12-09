@@ -34,7 +34,7 @@ use std::collections::HashMap;
 
 use vellum_connect::Router;
 use vellum_doc::{Board, Item, ItemId as DocId, ItemKind, Placement};
-use vellum_render::Rgba;
+use vellum_paint::Rgba;
 use vellum_scene::{ItemId as SceneId, Scene, SceneItem, WorldPoint, WorldRect};
 
 use crate::connector;

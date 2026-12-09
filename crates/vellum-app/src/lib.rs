@@ -70,13 +70,12 @@ pub mod sync;
 pub mod session;
 pub mod shapes;
 pub mod shell;
-pub mod snap;
 pub mod surface;
 pub mod table;
 // Re-exported under their old paths so the eight modules that say `crate::project::` are
 // untouched. They live in `vellum-project` now because a browser needs them and does not need
 // the rest of this crate; keeping the paths means there is still one derivation, not two.
-pub use vellum_project::{connector, edit, handle, project, theme};
+pub use vellum_project::{connector, edit, handle, project, snap, theme};
 
 pub mod text;
 pub mod time;

@@ -139,6 +139,47 @@ pub fn free_anchor(own: &Placement, world: (f64, f64)) -> (f64, f64) {
     )
 }
 
+/// One end of a connector moved to `at`: its new two ends and its own box.
+///
+/// What a dragged end grip becomes, after the caller's lookups. `endpoints` are where the two
+/// ends are drawn now. The end that is **not** moving keeps its binding and its position, and
+/// it is what the moving end's anchor faces. Released over an item (`target`), the moving end
+/// binds there at the edge facing the end that stayed (`facing_anchor`); over bare board it
+/// comes free and is pinned to the rewritten box, which is why the box is rewritten at all: a
+/// free end is a *fraction* of it. The arrowhead travels with the end it is on, so a
+/// re-attach never turns an arrow round.
+///
+/// ⚠ **A free end that stays is re-pinned to the rewritten box.** Its anchor is a fraction of
+/// the *old* box, and the old fraction names a different point of the new one whenever the
+/// moved end crosses it: a connector from (0, 0) to (100, 100) whose end is dragged to
+/// (−100, 50) kept its start at fraction (0, 0), which in the new box is (−100, 0), so the end
+/// that was meant to stay put jumped. The desktop did exactly that until this function
+/// replaced its inline copy; the browser's `tools/wire.rs` found and fixed it first. A bound
+/// end is a fraction of its *target's* box and is kept as it is.
+#[must_use]
+pub fn rebound(
+    start: ConnectorEnd,
+    end: ConnectorEnd,
+    endpoints: ((f64, f64), (f64, f64)),
+    is_end: bool,
+    at: (f64, f64),
+    target: Option<(ItemId, Placement)>,
+) -> (ConnectorEnd, ConnectorEnd, Placement) {
+    let (from_at, to_at) = endpoints;
+    let anchored = if is_end { from_at } else { to_at };
+    let own = placement_for(if is_end { from_at } else { at }, if is_end { at } else { to_at });
+    let moved = match target {
+        Some((id, placement)) => ConnectorEnd::bound(id, facing_anchor(&placement, anchored)),
+        None => ConnectorEnd::free(free_anchor(&own, at)),
+    }
+    .with_arrowhead(if is_end { end.arrowhead } else { start.arrowhead });
+    let stays = |kept: ConnectorEnd| match kept.target {
+        Some(_) => kept,
+        None => ConnectorEnd { anchor: free_anchor(&own, anchored), ..kept },
+    };
+    if is_end { (stays(start), moved, own) } else { (moved, stays(end), own) }
+}
+
 /// Where a connector's two ends actually are, in world space.
 ///
 /// `(start, end)`, resolved through [`resolve_end`] exactly as [`route`] does — the same
@@ -413,5 +454,72 @@ mod tests {
         assert!(
             route(&sticky, &Placement::default(), |_| None, &Router::default(), &[]).is_none()
         );
+    }
+
+    /// Two real document ids, so the bindings are the ones a board would hold.
+    fn two_ids() -> (ItemId, ItemId) {
+        let mut board = vellum_doc::Board::new();
+        let mut add = |x: f64| {
+            board
+                .add(vellum_doc::NewItem::new(
+                    ItemKind::Sticky { text: StyledText::plain("n"), background: None },
+                    Placement::new(x, 0.0, 100.0, 100.0),
+                ))
+                .unwrap_or_else(|error| panic!("setting up: {error}"))
+        };
+        (add(0.0), add(400.0))
+    }
+
+    /// Dragging the end onto another item rebinds it there and keeps its arrowhead;
+    /// dragging it to bare board frees it against the rewritten box; the start moving keeps
+    /// the end.
+    #[test]
+    fn an_end_rebinds_or_comes_free() {
+        let (a, b) = two_ids();
+        let start = ConnectorEnd::bound(a, ConnectorEnd::RIGHT);
+        let end = ConnectorEnd::free((1.0, 0.5)).with_arrowhead(ArrowKind::FilledTriangle);
+        let endpoints = ((50.0, 0.0), (200.0, 0.0));
+        let right = Placement::new(400.0, 0.0, 100.0, 100.0);
+
+        let (kept, moved, _) = rebound(start, end, endpoints, true, (400.0, 0.0), Some((b, right)));
+        assert_eq!(kept, start, "the fixed end must not change");
+        assert_eq!(moved.target, Some(b));
+        assert_eq!(moved.anchor, ConnectorEnd::LEFT, "it must face the end that stayed");
+        assert_eq!(moved.arrowhead, ArrowKind::FilledTriangle, "the arrow turned round");
+
+        let (kept, freed, own) = rebound(start, end, endpoints, true, (300.0, 100.0), None);
+        assert_eq!(kept, start);
+        assert_eq!(freed.target, None);
+        assert_eq!(freed.anchor, (1.0, 1.0), "free against the box from (50,0) to (300,100)");
+        assert_eq!((own.width, own.height), (250.0, 100.0));
+
+        let (moved, kept, _) = rebound(start, end, endpoints, false, (0.0, 0.0), None);
+        assert_eq!(kept, end);
+        assert_eq!(moved.target, None);
+        assert_eq!(moved.arrowhead, ArrowKind::None);
+    }
+
+    /// The desktop's jump: a free end that stays where it is must still be drawn there after
+    /// the box is rewritten round the moved end. A/B: with the kept end left at its old
+    /// fraction, the start lands at (−100, 0).
+    #[test]
+    fn a_free_end_that_stays_does_not_jump_when_the_other_crosses_it() {
+        let start = ConnectorEnd::free((0.0, 0.0));
+        let end = ConnectorEnd::free((1.0, 1.0)).with_arrowhead(ArrowKind::FilledTriangle);
+        for (is_end, at) in [(true, (-100.0, 50.0)), (false, (250.0, -40.0))] {
+            let before = ((0.0, 0.0), (100.0, 100.0));
+            let (s, e, own) = rebound(start, end, before, is_end, at, None);
+            let kind = connector(s, e);
+            let drawn = endpoints(&kind, &own, |_| None).expect("a connector");
+            let (stayed, moved) = if is_end { (drawn.0, drawn.1) } else { (drawn.1, drawn.0) };
+            let still = if is_end { (0.0, 0.0) } else { (100.0, 100.0) };
+            assert!(
+                (stayed.0 - still.0).abs() < 1e-9 && (stayed.1 - still.1).abs() < 1e-9,
+                "the end that stayed moved to {stayed:?}"
+            );
+            assert!((moved.0 - at.0).abs() < 1e-9 && (moved.1 - at.1).abs() < 1e-9);
+            assert_eq!(s.arrowhead, ArrowKind::None);
+            assert_eq!(e.arrowhead, ArrowKind::FilledTriangle);
+        }
     }
 }

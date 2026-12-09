@@ -140,7 +140,8 @@ pub struct Options {
     /// Zero opens the board.
     pub bench_items: usize,
     pub seed: u64,
-    /// Initial zoom as a scale factor, or `None` to fit the board's content.
+    /// Initial zoom as a scale factor as the readout prints it (1.0 = 100%, one board unit
+    /// per point — `app::readable_zoom`), or `None` to fit the board's content.
     pub zoom: Option<f64>,
     pub hud: bool,
     pub pan_sensitivity: f64,

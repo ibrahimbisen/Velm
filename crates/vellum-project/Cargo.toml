@@ -16,12 +16,26 @@ description = "Turning a Velm document into a drawable scene: projection, connec
 # the eight files that say `crate::project::` are unchanged and there is still **one**
 # derivation of how a document becomes a scene. A second copy would drift within a week, and
 # the failure would be silent: clicks landing where the paint is not.
+
+[features]
+# The glue to the renderer and to the chrome: the swapchain's clear colour (a `wgpu::Color`)
+# and the chrome's accent choice (`vellum_ui::Accent`), with the tests that join them. Nothing
+# else in this crate names a GPU or a window.
+#
+# On by default, so the desktop, the browser and `vellum-io` build exactly as before. `velmd`
+# turns it off: it exports boards through `export` on servers with no GPU and must link
+# neither wgpu nor egui. ⚠ Cargo unifies features across one build, so a workspace-wide build
+# turns it back on for velmd too; the shipped binary is built alone (`cargo build -p velmd`),
+# and `cargo tree -p velmd -e normal -i wgpu` is the check that it links none.
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:vellum-ui"]
+
 [dependencies]
-# The four structured widgets' own models, so `words` can read a token rather than a second
-# copy of one. All four are pure geometry over serde and cross to wasm untouched, which is
-# what makes this module reachable from the browser at all.
+# Every item's words (`words`, re-exported). Its own crate so `velmd` reads them too.
+vellum-words.workspace = true
+# Three structured widgets' ids, which name the part of a widget the caret is in (`edit`).
+# All three are pure geometry over serde and cross to wasm untouched.
 vellum-table.workspace = true
-vellum-chart.workspace = true
 vellum-mindmap.workspace = true
 vellum-flow.workspace = true
 # `export` turns a projection into the exporter's own document. It is here rather than in
@@ -41,11 +55,12 @@ serde_json.workspace = true
 # crates compile for wasm32, which is exactly what the feature split was for.
 vellum-connect.workspace = true
 vellum-doc.workspace = true
-vellum-render.workspace = true
+# `Rgba` and `UvRect`: the renderer's two paint values, without the renderer (or wgpu).
+vellum-paint.workspace = true
 vellum-scene.workspace = true
 # `runs` converts the document's rich-text spans into the shaping engine's. Pure, and it
 # lives here rather than in either front end because both need it and trap 10 — a bold span
 # silently changing typeface — is a mistake nobody should have the chance to make twice.
 vellum-text.workspace = true
-vellum-ui.workspace = true
-wgpu.workspace = true
+vellum-ui = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }

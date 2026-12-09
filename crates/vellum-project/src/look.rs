@@ -28,7 +28,7 @@
 //! surface — the desktop app's `FRAME_TITLE_MIN_DEVICE` floor stays in `draw.rs` because it
 //! is about a caret and a cache the browser has neither of.
 
-use vellum_render::UvRect;
+use vellum_paint::UvRect;
 
 // ---------------------------------------------------------------------------------------
 // Stickies

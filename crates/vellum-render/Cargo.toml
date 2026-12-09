@@ -10,6 +10,9 @@ bytemuck.workspace = true
 log.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
+# `Rgba` and `UvRect`, moved down so the layers above this crate can name a colour and a crop
+# without linking wgpu. Re-exported from `color` and `texture`, under the paths they had here.
+vellum-paint.workspace = true
 
 # The geometry producers. Every one of them emits plain data — parameters, bitmaps,
 # indexed meshes — and this crate is the single place that turns any of it into GPU

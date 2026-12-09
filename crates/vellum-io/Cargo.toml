@@ -1,0 +1,29 @@
+[package]
+name = "vellum-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Moving a Velm board in and out, and back in time: restore points, the spreadsheet export, paste between boards, export tiling. Pure, so both front ends share it and its tests run."
+
+# Why this crate exists at all.
+#
+# `vellum-web` is `#![cfg(target_arch = "wasm32")]`, so no test in it is ever compiled:
+# `cargo test --workspace` says nothing about it, and `clip.rs`' own header asks for its
+# pure decisions to be moved somewhere their tests run. Everything here is that kind of
+# decision -- what a restore writes, what a spreadsheet row says, where a pasted board
+# lands, how a large PNG is cut into GPU-sized tiles -- and none of it names a window, a
+# socket, a GPU or a database. So it compiles for wasm32 and for the host, and the tests
+# below are the ones the browser client would otherwise have had none of.
+[dependencies]
+vellum-doc.workspace = true
+vellum-project.workspace = true
+vellum-export.workspace = true
+vellum-scene.workspace = true
+vellum-text.workspace = true
+# `restore` reads a restore point's own version, which is a Loro `Frontiers`, and the
+# document's: `vellum-doc` hands its `LoroDoc` out through `Board::crdt` for exactly this
+# kind of caller. Pinned in the workspace table, like every other user of it.
+loro.workspace = true
+log.workspace = true
+
+[dev-dependencies]

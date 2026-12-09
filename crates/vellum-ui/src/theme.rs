@@ -106,15 +106,19 @@ mod swatch {
         /// translating the ramp rather than compressing it. Splitting the token costs one
         /// constant and keeps both jobs.
         ///
-        /// # Why this far and no further
+        /// # Why this value
         ///
-        /// `#F5F7F8` leaves 7/255 to `BONE`, which is close to Miro's own board-to-card
-        /// separation. It cannot go much whiter: this design draws a **hairline where other
-        /// designs draw a shadow**, so a card is told apart from the board by its border
-        /// (`FROST`, now 16/255 from the board rather than 6 — *more* legible than before,
-        /// not less) and by 7/255 of fill. Past this the fill difference stops carrying any
-        /// of it. If the board still reads grey, the next lever is a soft shadow under
-        /// cards, **not** a whiter canvas.
+        /// `#F2F2F2` is **Miro's board, measured** — the comparison the user made — and it
+        /// is a true neutral where `PEARL` is blue-grey. (The split first landed at
+        /// `#F5F7F8`; the measured value replaced it, and this note and `docs/05` §1 now
+        /// say so. `vellum-project`'s canvas token and `web/tokens.css`'s `--velm-board`
+        /// are the same `#F2F2F2`, pinned to this constant by a test in that crate.)
+        ///
+        /// It leaves 10–12/255 to `BONE`, so a card is told apart from the board by that
+        /// fill step and by its `FROST` border (13/255 on the red channel, 5–8 on the
+        /// others). This design draws a **hairline where other designs draw a shadow**; if
+        /// the board ever reads grey, the next lever is a soft shadow under cards, **not**
+        /// a whiter canvas.
         pub const PAPER: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF2);
         /// Borders, dividers, inset wells, disabled fills. Was `#DDE2E5`.
         pub const FROST: Color32 = Color32::from_rgb(0xE5, 0xEA, 0xED);
@@ -147,7 +151,7 @@ mod swatch {
         pub const MONITOR_CYAN: Color32 = Color32::from_rgb(0x6F, 0xD6, 0xE6);
         /// The third option Preferences ▸ Accent offers. Not part of the user's original
         /// card — see [`super::super::Accent::Blue`] for why it is this exact value.
-        pub const COBALT: Color32 = Color32::from_rgb(0x1B, 0x62, 0xE8);
+        pub const COBALT: Color32 = Color32::from_rgb(0x00, 0x6B, 0xD4);
 
         /// Primary text. Not pure black, which reads as harsh against these greys.
         pub const INK: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x1F);
@@ -157,33 +161,43 @@ mod swatch {
         pub const INK_FAINT: Color32 = Color32::from_rgb(0x8B, 0x95, 0x9B);
     }
 
-    /// The second swatch card in the same system.
+    /// The dark cut: **Open Bot Code's dark neutrals**.
     ///
-    /// Two things the user was explicit about, preserved here rather than
-    /// rediscovered later: **"not too dark"** — `VOID` is near-black and is therefore
-    /// *not* the background, it is reserved for recessed wells, so the app reads as
-    /// charcoal rather than as a void — and **depth does not mirror**: panels are
-    /// lighter than the canvas in *both* modes, because panels always float and the
-    /// canvas always recedes.
+    /// Dark ships in one place — the Open Bot Code tab, where the host decides the theme
+    /// (`web/tokens.css`, and `vellum-project`'s `Theme::DARK` for the board). A board
+    /// in a dark tab sits in OBC's own `#1A1A1A` window, so the neutrals are OBC's, to
+    /// the byte; anything else is a visible seam at the tab's edge. The native app still
+    /// resolves light (see [`super::super::ThemePreference::resolve`]); this cut is kept
+    /// equal to the board's so the two cannot disagree the day it is offered.
+    ///
+    /// The user's two rules for a dark cut still hold, and the values were checked
+    /// against them: **"not too dark"** — `VOID` is the near-black, reserved for
+    /// recessed wells, and the app sits on charcoal `#1A1A1A` — and **depth does not
+    /// mirror**: panels are lighter than the canvas in *both* modes. The user's original
+    /// card (`#1C1F23` / `#2B2F34` / `#3A4048`, muted ink `#A7ACB3`) is recorded in
+    /// `docs/05` §1; its ink `#F5F5F6` is kept.
     pub mod dark {
         use egui::Color32;
 
-        /// Deepest recess — input wells, inset fields, dropdown backdrops.
-        pub const VOID: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x10);
-        /// Canvas backdrop; the working field.
-        pub const PEARL: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x23);
+        /// Deepest recess — input wells, inset fields, dropdown backdrops. OBC's inset.
+        pub const VOID: Color32 = Color32::from_rgb(0x10, 0x10, 0x10);
+        /// Canvas backdrop; the working field. OBC's canvas.
+        pub const PEARL: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
         /// The board. Identical to [`PEARL`] here, unlike in light mode, where the two split
-        /// so the canvas could be whitened without taking `raised` with it. The dark cut is
-        /// frozen — nothing can select it (`ThemePreference::resolve` always answers `Light`)
-        /// — so it keeps the arrangement it had rather than inventing a value no one can see.
+        /// so the canvas could be whitened without taking `raised` with it.
         pub const PAPER: Color32 = PEARL;
-        /// Panels, menus, popovers — floating *above* the canvas, so lighter.
-        pub const BONE: Color32 = Color32::from_rgb(0x2B, 0x2F, 0x34);
+        /// Panels, menus, popovers — floating *above* the canvas, so lighter. OBC's raised
+        /// surface, the colour of its own popovers.
+        pub const BONE: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
         /// Borders and dividers. Lighter than `BONE`, which is the inversion: in
         /// dark a hairline is drawn by lifting, not by darkening.
-        pub const FROST: Color32 = Color32::from_rgb(0x3A, 0x40, 0x48);
+        pub const FROST: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
+        /// Primary text: the user's own `#F5F5F6`, kept a hair under OBC's white
+        /// (17.4:1 on `BONE` either way) so *Increase Contrast* still has somewhere to go —
+        /// [`super::super::Palette::high_contrast`] lifts it to pure white.
         pub const INK: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF6);
-        pub const INK_MUTED: Color32 = Color32::from_rgb(0xA7, 0xAC, 0xB3);
+        /// OBC's muted text: 5.3:1 on `BONE`.
+        pub const INK_MUTED: Color32 = Color32::from_rgb(0x97, 0x97, 0x97);
         /// Primary accent — selection, active tool.
         pub const XR_RED: Color32 = Color32::from_rgb(0xC8, 0x10, 0x2E);
         /// Secondary accent — snap guides, hover, focus.
@@ -315,10 +329,14 @@ pub enum Accent {
     /// worth changing: delete and selected go back to being the same colour. That is what
     /// "the previous red" means and it is the user's to choose.
     Red,
-    /// A cobalt, `#1B62E8`. The one choice here that is not already in the colourway, and
-    /// the reason it is this exact value rather than a brighter one: it is the lightest blue
-    /// that still carries **white** at 5.3:1, and a blue light enough to take charcoal
-    /// instead does not read as an accent at all.
+    /// **Open Bot Code's blue**, `#006BD4`: its accent `#007CF7` taken 14% toward black —
+    /// the exact fill `web/tokens.css` gives a primary button (`--velm-accent-fill`), so a
+    /// Velm set to Blue matches the Open Bot Code tab it also runs in. The bare `#007CF7`
+    /// carries neither white (4.0:1) nor charcoal (4.2:1) at AA; this cut carries **white**
+    /// at 5.2:1. A blue light enough to take charcoal does not read as an accent at all.
+    ///
+    /// Was the cobalt `#1B62E8` (white at 5.3:1), the one choice not already in the
+    /// colourway; moved to Open Bot Code's hue when Velm became a tab there.
     Blue,
 }
 
@@ -655,16 +673,15 @@ impl Palette {
         }
     };
 
-    /// The retained dark cut — **deliberately left where it was** when the light one
-    /// was whitened and given a teal accent.
+    /// The dark cut: Open Bot Code's dark neutrals ([`swatch::dark`]) under the user's
+    /// own dark accents.
     ///
-    /// Nothing can select this palette (*"i want only light mode"*), and every value
-    /// in it is a transcription of the second swatch card. Inventing a
-    /// dark teal to keep the two cuts structurally identical would mean inventing a
-    /// colour the user never gave, for a palette nothing can reach, and then
-    /// maintaining it. So this one still has `accent == danger`, which is the
-    /// arrangement `docs/05` §1 specifies; the light cut is where the decision moved,
-    /// because the light cut is the product.
+    /// The native app still resolves light (*"i want only light mode"*); dark ships in the
+    /// Open Bot Code tab, where the board is drawn from `vellum-project`'s `Theme::DARK`
+    /// and the chrome from `web/tokens.css` — both on these same neutrals. The accents are
+    /// left as the user's second card gave them: a chosen accent replaces `accent` through
+    /// [`Self::with_accent`] in either cut, so `accent == danger` here is only the base
+    /// that nothing on screen wears.
     pub const DARK: Self = {
         use swatch::dark as c;
         Self {
@@ -680,12 +697,12 @@ impl Palette {
             muted: c::INK_MUTED,
             faint: c::INK_FAINT,
             accent: c::XR_RED,
-            // `#C8102E` is dark enough that the ink reads on it at 5.2:1, so the same
+            // `#C8102E` is dark enough that the ink reads on it at 5.9:1, so the same
             // rule as the light cut gives the opposite-looking answer.
             on_accent: c::INK,
             accent_soft: mix(c::BONE, c::XR_RED, 30),
-            // Toward the ink again, which in this cut means *lighter*: 5.0:1 on
-            // `accent_soft`, where the red itself is 2.0:1.
+            // Toward the ink again, which in this cut means *lighter*: 6.0:1 on
+            // `accent_soft`, where the red itself is 2.2:1.
             on_accent_soft: mix(c::XR_RED, c::INK, 58),
             info: c::MONITOR_CYAN,
             info_soft: mix(c::BONE, c::MONITOR_CYAN, 26),

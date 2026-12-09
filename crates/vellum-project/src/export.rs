@@ -726,7 +726,9 @@ fn shaped_block(
     #[expect(clippy::cast_possible_truncation, reason = "a font size is screen-scale")]
     let font_size = match style.font_size {
         Some(size) if size.is_finite() && size > 0.0 => size as f32,
-        _ => engine.fit_font_size(&converted, &params, fit, &vellum_text::AutoFit::default()),
+        // The canvas's own rule, so an export breaks lines where the board does: the search,
+        // then whole words (`TextEngine::fit_whole_words`).
+        _ => engine.fit_whole_words(&converted, &params, fit, &vellum_text::AutoFit::default()),
     };
     let params = params.with_font_size(font_size);
     let layout = engine.layout(&converted, &params);
@@ -1190,6 +1192,50 @@ mod tests {
         let block = source.items().next().unwrap().text.expect("a sticky has words");
         let size = block.lines[0].spans[0].font.size;
         assert!(size > DEFAULT_FONT_SIZE * 2.0, "auto-fit resolved to {size}");
+    }
+
+    /// The desktop's SVG export, by the desktop's own path (`actions.rs` `export_vector`:
+    /// shape, collect, `svg::write` with default options): every `font-family` it writes
+    /// names a generic `sans-serif` after the face, so the file opened where Inter is not
+    /// installed (any browser, Illustrator, a colleague's machine) draws its words in the
+    /// system's sans, not in Times. The browser's exports post-process the same writer's
+    /// output with `vellum_io::fonts::with_font_fallback`, which now finds nothing to add.
+    /// A/B: before VG's 17:28 report was fixed in `vellum-export`, each attribute here was
+    /// `font-family="Inter"` alone.
+    #[test]
+    fn the_desktops_svg_export_falls_back_to_sans_serif() {
+        let frame = NewItem::new(
+            ItemKind::Frame {
+                title: StyledText::plain("Release plan"),
+                order: Some(0),
+                speaker_notes: None,
+            },
+            Placement::new(0.0, 0.0, 1200.0, 800.0),
+        );
+        let projection = projection_of([
+            frame,
+            sticky("Ship the beta", Placement::new(0.0, 0.0, 199.0, 228.0)),
+        ]);
+        let mut engine = TextEngine::new().expect("the test machine has fonts");
+        let mut source = BoardExport::plain(&projection, None);
+        source.shape_text(&mut engine);
+        let scene = vellum_export::Scene::collect(&source, &vellum_export::Scope::Board)
+            .expect("a board with words exports");
+        let svg = vellum_export::svg::write(&scene, &vellum_export::svg::SvgOptions::default())
+            .expect("an svg");
+        let families: Vec<&str> = svg
+            .split("font-family=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(families.len() >= 2, "a frame title and a sticky's words: {svg}");
+        for family in families {
+            assert!(
+                family.starts_with(vellum_text::BUNDLED_FAMILY)
+                    && family.ends_with(vellum_export::svg::FONT_FALLBACK),
+                "{family:?} draws in Times wherever Inter is missing"
+            );
+        }
     }
 
     /// ⚠ **The two front ends shape with different font policies, and this is the assertion

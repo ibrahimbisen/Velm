@@ -306,6 +306,28 @@ fn strip_html(html: &str) -> String {
 /// was a click that wobbled and the tool's own default size is what was wanted.
 const DRAG_TO_SIZE: f64 = 8.0;
 
+/// How far the pointer must travel between pressing a connector port (or a selected
+/// connector's end grip) and letting go before the gesture draws (or re-attaches) anything,
+/// in **physical pixels**: the browser's `CONNECTOR_FLOOR_PIXELS`, so the two clients agree.
+///
+/// In screen pixels rather than [`DRAG_TO_SIZE`]'s world units because what it separates is
+/// a click from a drag, which is a fact about the hand and not about the board: 8 world
+/// units are 200 pixels at 4% zoom and a fraction of one at 800%. Larger than `input.rs`'s
+/// `CLICK_SLOP` because a stray connector is worse than a refused one.
+const WIRE_CLICK_FLOOR: f64 = 12.0;
+
+/// What a connector that never got two ends says: `draw_connector_from`'s sentence, and the
+/// browser's `wire::TOO_SHORT`, word for word.
+const CONNECTOR_TOO_SHORT: &str = "a connector needs two ends: drag from one item to another";
+
+/// Whether a press and release on a port or an end grip were a drag rather than a click.
+///
+/// The straight distance from press to release, as the browser measures it: a drag that
+/// wandered off and came back to the dot changed its mind, and is a click.
+fn wire_travelled(press: ScreenPoint, release: ScreenPoint) -> bool {
+    (release.x - press.x).hypot(release.y - press.y) >= WIRE_CLICK_FLOOR
+}
+
 /// The line width a drawn connector gets, in world units.
 ///
 /// Miro's own default, and the same figure the reference board's 18 imported connectors
@@ -520,7 +542,8 @@ impl ActiveState {
                 self.shell.library.set_grid_pattern(grid.pattern);
                 self.shell.library.set_grid_color(grid.color);
             }
-            UiEvent::ZoomTo(zoom) => self.zoom_to(f64::from(zoom)),
+            // The readout's presets are percentages a person reads: see `readable_zoom`.
+            UiEvent::ZoomTo(zoom) => self.zoom_to_readable(f64::from(zoom)),
             UiEvent::OpenLink(url) => self.open_in_browser(&url),
             UiEvent::CopyLink(url) => self.copy_link(&url),
             UiEvent::Library(event) => self.library_event(event),
@@ -2154,7 +2177,7 @@ impl ActiveState {
             Command::ZoomOut => self.zoom_by(1.0 / ZOOM_STEP),
             Command::ZoomToFit => self.fit_board(),
             Command::ZoomToSelection => self.fit_selection(),
-            Command::ZoomActualSize => self.zoom_to(1.0),
+            Command::ZoomActualSize => self.zoom_to_readable(1.0),
             Command::SnapToGrid => {
                 // The chrome reads it back from the library, so the app only remembers it
                 // — the same shape as `ToggleAlignObjects` above, and the reason there is
@@ -4128,6 +4151,21 @@ impl ActiveState {
         let press = self.camera.world_to_screen(at);
         let release = self.camera.world_to_screen(WorldPoint::new(300.0, 0.0));
 
+        // A **click** on the dot first, through the same events: it must draw nothing. It
+        // used to draw a 40-pixel stub from the edge to the dot, with a free end, because the
+        // release point *is* the dot and `PORT_OFFSET` lies between it and the edge. Six
+        // pixels off the dot's centre (still on it), so the drag's press below is not read as
+        // the second half of a double click — `DOUBLE_CLICK_SLOP` is five — which skips ports.
+        self.input.cursor_moved(&mut self.camera, ScreenPoint::new(press.x, press.y - 6.0));
+        let down =
+            self.input.mouse_input(&mut self.camera, MouseButton::Left, ElementState::Pressed);
+        self.act_on(down);
+        let up =
+            self.input.mouse_input(&mut self.camera, MouseButton::Left, ElementState::Released);
+        self.act_on(up);
+        let clicked = self.editor.board().item_ids().len();
+        let disarmed = self.port_arm.is_none();
+
         // Real winit events, the three a pointer produces.
         self.input.cursor_moved(&mut self.camera, press);
         let down = self.input.mouse_input(
@@ -4163,10 +4201,18 @@ impl ActiveState {
             .is_some_and(|(s, e)| s.target == Some(left) && e.target == Some(right));
         let kept_the_dot = drawn.as_ref().is_some_and(|(s, _)| s.anchor == anchor);
 
+        if clicked != 2 || !disarmed {
+            self.gap(&format!(
+                "a click on the port (no drag) left {clicked} items on a board of 2 and the \
+                 port {}: a click must draw nothing",
+                if disarmed { "disarmed" } else { "still armed" }
+            ));
+            return;
+        }
         match (wearing, armed && previewing && before == 2, joined, kept_the_dot) {
             (true, true, true, true) => self.ok(format!(
-                "dragged from the {:?} port onto the next sticky: previewed mid-drag with \
-                 nothing created, then bound {:?} -> {:?}",
+                "a click on the {:?} port drew nothing; a drag from it onto the next sticky \
+                 previewed mid-drag with nothing created, then bound {:?} -> {:?}",
                 anchor_name(anchor),
                 anchor_name(drawn.as_ref().map_or(anchor, |(s, _)| s.anchor)),
                 anchor_name(drawn.as_ref().map_or(anchor, |(_, e)| e.anchor)),
@@ -4253,6 +4299,30 @@ impl ActiveState {
         let press = self.camera.world_to_screen(WorldPoint::new(end_at.0, end_at.1));
         let release = self.camera.world_to_screen(WorldPoint::new(500.0, 0.0));
 
+        // A **click** on the end grip first: it must change nothing. It used to rebind the
+        // end to the click point, which re-anchored it, or freed it when the click fell on
+        // the half of the grip outside the sticky. Pressed six pixels outward, on the grip
+        // but off the sticky, which is the case that used to detach — and outside
+        // `DOUBLE_CLICK_SLOP`, so the drag's press below is not a double click.
+        let untouched = self.editor.board().item(line).ok();
+        let off_the_edge = ScreenPoint::new(press.x - 6.0, press.y);
+        self.input.cursor_moved(&mut self.camera, off_the_edge);
+        let down =
+            self.input.mouse_input(&mut self.camera, MouseButton::Left, ElementState::Pressed);
+        self.act_on(down);
+        let grabbed = self.endpoint_arm == Some((doc, true));
+        let up =
+            self.input.mouse_input(&mut self.camera, MouseButton::Left, ElementState::Released);
+        self.act_on(up);
+        let clicked = self.editor.board().item(line).ok();
+        if !grabbed || clicked != untouched || self.endpoint_arm.is_some() {
+            self.gap(&format!(
+                "a click on the end grip (grabbed: {grabbed}) changed the connector from \
+                 {untouched:?} to {clicked:?}: a click must change nothing"
+            ));
+            return;
+        }
+
         self.input.cursor_moved(&mut self.camera, press);
         let down =
             self.input.mouse_input(&mut self.camera, MouseButton::Left, ElementState::Pressed);
@@ -4280,8 +4350,9 @@ impl ActiveState {
 
         match (armed, previewing, moved_end && made_nothing) {
             (true, true, true) => self.ok(
-                "dragged a selected connector's end off one sticky and onto another; the \
-                 other end stayed put and no second connector was made",
+                "a click on a selected connector's end grip changed nothing; a drag moved \
+                 the end off one sticky and onto another, the other end stayed put and no \
+                 second connector was made",
             ),
             (false, ..) => self.gap("pressing the end grip armed nothing"),
             (_, false, _) => self.gap(
@@ -4783,9 +4854,10 @@ impl ActiveState {
         let sticky = |text: &str, x: f64, y: f64, fill: Color| {
             NewItem::new(
                 ItemKind::Sticky { text: StyledText::plain(text), background: Some(fill) },
-                // 280 rather than 210: auto-fit maximises the type to fill the note, and a
-                // narrow note makes it pick a size at which a single long word no longer
-                // fits the line — so it breaks mid-word. Width is the cheap fix.
+                // 280 rather than 210. It was the cheap fix for a narrow note breaking a long
+                // word mid-word at the size auto-fit picked; auto-fit now shrinks the type
+                // instead (`TextEngine::fit_whole_words`), and the width stays because the
+                // README's picture was taken at it.
                 Placement::new(x, y, 280.0, 210.0),
             )
         };
@@ -5088,6 +5160,9 @@ impl ActiveState {
                 }
             }
             Intent::Place { at, to } => {
+                // Measured on the screen, before either point becomes a world one: see
+                // `wire_travelled`.
+                let travelled = wire_travelled(at, to);
                 let from = self.camera.screen_to_world(at);
                 let to = self.camera.screen_to_world(to);
                 // An armed endpoint drag owns the release. `place` would otherwise be asked
@@ -5097,8 +5172,24 @@ impl ActiveState {
                 if let Some((doc, is_end)) = self.endpoint_arm.take() {
                     let tool = self.shell.tool();
                     self.choose_tool(tool);
-                    self.rebind_connector(doc, is_end, to);
+                    // A click on a grip asked for nothing: it is how a hand selects, or
+                    // misses a drag. Rebinding to the click point re-anchored the end at the
+                    // facing edge, or freed it outright when the click fell on the half of
+                    // the grip that lies outside the item.
+                    if travelled {
+                        self.rebind_connector(doc, is_end, to);
+                    }
                 } else if let Some((doc, anchor)) = self.port_arm.take() {
+                    if !travelled {
+                        // A click on a port is not a drag to the port. The release point is
+                        // the dot, `PORT_OFFSET` outside the edge the line would leave from,
+                        // so `draw_connector_from` measured a 40-pixel "drag" and wrote a
+                        // stub with a free end nobody asked for.
+                        let tool = self.shell.tool();
+                        self.choose_tool(tool);
+                        self.gap(CONNECTOR_TOO_SHORT);
+                        return;
+                    }
                     // A drag that began on one of Miro's blue dots. The palette's tool is
                     // still Select, so `place` would create nothing at all and the line
                     // would simply have been drawn and thrown away — the same trap the
@@ -6895,17 +6986,14 @@ impl ActiveState {
         // connector — `draw_connector_from`'s rule.
         let Ok(item) = self.editor.board().item(doc) else { return };
         let ItemKind::Connector { start, end, .. } = &item.kind else { return };
-        let (mut start, mut end) = (*start, *end);
+        let (start, end) = (*start, *end);
 
         let projection = self.editor.projection();
-        let Some((from_at, to_at)) =
+        let Some(endpoints) =
             crate::connector::endpoints(&item.kind, &item.placement, |id| projection.placement_of(id))
         else {
             return;
         };
-        // The end that is *not* moving keeps its position, and it is what the moving end's
-        // anchor faces.
-        let anchored = if is_end { from_at } else { to_at };
 
         // What the release landed on. A connector cannot attach to another connector, and it
         // cannot attach to itself — both would need a point on a path rather than on a box.
@@ -6918,26 +7006,12 @@ impl ActiveState {
             .filter(|p| !matches!(p.item.kind, ItemKind::Connector { .. }))
             .map(|p| (p.doc_id, p.item.placement));
 
-        let own = crate::connector::placement_for(
-            if is_end { from_at } else { (at.x, at.y) },
-            if is_end { (at.x, at.y) } else { to_at },
-        );
-        let rebound = match target {
-            Some((id, placement)) => {
-                let anchor = crate::connector::facing_anchor(&placement, anchored);
-                ConnectorEnd::bound(id, anchor)
-            }
-            None => ConnectorEnd::free(crate::connector::free_anchor(&own, (at.x, at.y))),
-        };
-        // The arrowhead travels with the end it is on. Dropping it would silently reverse
-        // the direction the line reads as, so a re-attach would turn an arrow round.
-        let rebound =
-            rebound.with_arrowhead(if is_end { end.arrowhead } else { start.arrowhead });
-        if is_end {
-            end = rebound;
-        } else {
-            start = rebound;
-        }
+        // The decision itself is `vellum_project`'s, shared with the browser: the moving end
+        // binds facing the end that stayed (or comes free on the rewritten box), keeps its
+        // arrowhead, and **a free end that stayed is re-pinned** so it does not jump when the
+        // box is rewritten round the moved one — which this function's inline copy did.
+        let (start, end, own) =
+            crate::connector::rebound(start, end, endpoints, is_end, (at.x, at.y), target);
 
         let result = self.editor.edit(|board| {
             let mut item = board.item(doc)?;
@@ -8300,7 +8374,7 @@ impl ActiveState {
         // A tap rather than a drag: two ends in the same place is not a connector, and
         // silently making a one-unit one would leave an invisible item on the board.
         if (to.x - from.x).hypot(to.y - from.y) < DRAG_TO_SIZE {
-            self.gap("a connector needs two ends: drag from one item to another");
+            self.gap(CONNECTOR_TOO_SHORT);
             return;
         }
 
@@ -9707,8 +9781,15 @@ impl ActiveState {
         self.camera.zoom_by(factor, self.viewport_centre());
     }
 
+    /// To a **camera** zoom, in device pixels per world unit: the stored start view and the
+    /// fixtures. Anything a person picked goes through [`Self::zoom_to_readable`].
     fn zoom_to(&mut self, zoom: f64) {
         self.camera.set_zoom_about(zoom, self.viewport_centre());
+    }
+
+    /// To a zoom as the readout prints it (1.0 = 100%, one board unit per point).
+    fn zoom_to_readable(&mut self, readable: f64) {
+        self.zoom_to(crate::app::camera_zoom(readable, self.shell.pixels_per_point()));
     }
 
     fn viewport_centre(&self) -> ScreenPoint {
@@ -9840,9 +9921,10 @@ impl ActiveState {
         self.shell.invalidate_selection();
         self.fit_selection();
         // Fitting one sticky fills the screen with it; back off to something a person
-        // can read in context.
+        // can read in context: 150% as the readout prints it, not in device pixels.
         let centre = self.viewport_centre();
-        let zoom = self.camera.zoom().min(1.5);
+        let cap = crate::app::camera_zoom(1.5, self.shell.pixels_per_point());
+        let zoom = self.camera.zoom().min(cap);
         self.camera.set_zoom_about(zoom, centre);
     }
 
@@ -11497,5 +11579,23 @@ mod tests {
         assert_eq!(format!("1 item{}", plural(1)), "1 item");
         assert_eq!(format!("3 item{}", plural(3)), "3 items");
         assert_eq!(format!("0 item{}", plural(0)), "0 items");
+    }
+
+    /// A press and release on a port or an end grip count as a drag only past
+    /// `WIRE_CLICK_FLOOR` physical pixels of straight-line travel. A click (none at all, or
+    /// a hand's wobble) is not a drag to the dot, which drew a 40-pixel stub, nor a drag of
+    /// the end to where it already was, which re-anchored or freed it. The browser's floor
+    /// (`CONNECTOR_FLOOR_PIXELS`, 12) and its `>=` are the same, so the clients agree.
+    /// `--demo ports` and `--demo connector-ends` drive both clicks through the real input
+    /// layer.
+    #[test]
+    fn a_click_on_a_port_or_an_end_grip_is_not_a_drag() {
+        let at = ScreenPoint::new(300.0, 200.0);
+        let moved = |dx: f64, dy: f64| ScreenPoint::new(at.x + dx, at.y + dy);
+        assert!(!wire_travelled(at, at), "a click");
+        assert!(!wire_travelled(at, moved(5.0, 0.0)), "CLICK_SLOP's wobble");
+        assert!(!wire_travelled(at, moved(8.0, 8.0)), "11.3 pixels, diagonally");
+        assert!(wire_travelled(at, moved(12.0, 0.0)), "the floor itself counts");
+        assert!(wire_travelled(at, moved(0.0, -40.0)), "a drag");
     }
 }

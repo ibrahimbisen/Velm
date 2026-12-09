@@ -62,6 +62,10 @@ use crate::detail::{self, Detail, DetailPolicy};
 use crate::error::RenderError;
 use std::collections::HashMap;
 
+/// A crop of a texture, in normalised coordinates. It lives in `vellum-paint` now, so the
+/// layers above the renderer can name one without linking wgpu; this path still works.
+pub use vellum_paint::UvRect;
+
 /// Opaque handle to a resident texture. Dead once the texture is evicted; a caller
 /// keying on content hashes re-uploads and receives a new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -746,37 +750,6 @@ fn capped_size(width: u32, height: u32, max_dimension: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// A crop of a texture, in normalised coordinates.
-///
-/// The whole point of expressing a crop this way: changing it rewrites four floats in
-/// an instance and uploads nothing, so cropping an image is free at any size.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct UvRect {
-    pub min: [f32; 2],
-    pub max: [f32; 2],
-}
-
-impl UvRect {
-    pub const FULL: Self = Self { min: [0.0, 0.0], max: [1.0, 1.0] };
-
-    pub fn new(min: [f32; 2], max: [f32; 2]) -> Self {
-        Self { min, max }
-    }
-
-    /// From a pixel rect within an image of `size` texels.
-    pub fn from_pixels(x: u32, y: u32, width: u32, height: u32, size: (u32, u32)) -> Self {
-        let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
-        Self {
-            min: [x as f32 / w, y as f32 / h],
-            max: [(x + width) as f32 / w, (y + height) as f32 / h],
-        }
-    }
-
-    pub(crate) fn packed(self) -> [f32; 4] {
-        [self.min[0], self.min[1], self.max[0], self.max[1]]
-    }
-}
-
 /// One texture considered for eviction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Candidate {
@@ -1078,13 +1051,4 @@ mod tests {
         assert_eq!(order.iter().map(|c| c.id.0).collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 
-    #[test]
-    fn a_uv_rect_from_pixels_covers_the_named_region() {
-        let crop = UvRect::from_pixels(50, 25, 50, 25, (100, 50));
-        assert_eq!(crop.min, [0.5, 0.5]);
-        assert_eq!(crop.max, [1.0, 1.0]);
-        assert_eq!(UvRect::FULL.packed(), [0.0, 0.0, 1.0, 1.0]);
-        // A zero-sized image must not divide by zero.
-        assert!(UvRect::from_pixels(0, 0, 1, 1, (0, 0)).max[0].is_finite());
-    }
 }

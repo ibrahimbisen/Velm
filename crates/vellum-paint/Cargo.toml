@@ -1,0 +1,17 @@
+[package]
+name = "vellum-paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The two paint values every layer of Velm shares, with no GPU behind them: a straight RGBA colour and a texture crop."
+
+# Moved out of `vellum-render` so the layers above it can name a colour without linking wgpu.
+#
+# `vellum-project` — the projection, the canvas palette and the exporter's adapter — needs a
+# colour and a crop and nothing else from the renderer, and `velmd` exports boards through it
+# on a server that must not link a graphics stack. Moved rather than copied: `vellum-render`
+# re-exports both under their old paths, so there is still **one** `Rgba` and every
+# `vellum_render::Rgba` in the workspace is this type.
+[dependencies]
+# `Rgba` is a field of every instance struct the renderer uploads, so it stays `Pod`.
+bytemuck.workspace = true

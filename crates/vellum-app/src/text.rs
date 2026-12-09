@@ -241,7 +241,11 @@ impl TextCache {
             return *size;
         }
         self.searches += 1;
-        let size = self.engine.fit_font_size(text, params, area, &AutoFit::default());
+        // Never a word cut across two lines where a smaller size keeps it whole: the largest
+        // size that fits can be one at which a long word no longer fits its line ("reconnec /
+        // t"), and Miro shrinks the type instead. One rule for the Mac, the tab and an
+        // export: `TextEngine::fit_whole_words`.
+        let size = self.engine.fit_whole_words(text, params, area, &AutoFit::default());
         if self.fits.len() >= MAX_FITS {
             self.fits.clear();
         }
@@ -582,6 +586,54 @@ mod tests {
             || convert(&sticky_text()),
         );
         assert_eq!(ordinary, 48.0, "a tight but ordinary fit was restyled");
+    }
+
+    /// VA's defect, on the Mac: auto-fit cut a word across two lines ("reconnec / t edge")
+    /// wherever the largest size that fits the note was one at which a long word no longer
+    /// fit its line. The board's own path — `TextCache::layout`, sticky padding and all —
+    /// now never cuts a word that a smaller size keeps whole, over every sticky shape from
+    /// narrow and tall to wide and short. A/B: with `fitted` calling `fit_font_size` alone,
+    /// every `reproduced` note here is cut.
+    #[test]
+    fn an_auto_fitted_sticky_never_cuts_a_word_a_smaller_size_keeps_whole() {
+        let mut cache = cache();
+        let options = vellum_text::AutoFit::default();
+        let (mut key, mut reproduced) = (0, 0);
+        for text in ["reconnect edge", "onboarding", "Weekly reconnect with the onboarding team"] {
+            let doc = DocText::plain(text);
+            for width in (100..=360).step_by(20).map(f64::from) {
+                for height in [140.0, 228.0, 400.0] {
+                    let fit = sticky_fit(width, height);
+                    let params = params_for(&Style::default(), Some(fit));
+                    let converted = convert(&doc);
+                    let engine = cache.engine_mut();
+                    let searched = engine.fit_font_size(&converted, &params, fit, &options);
+                    let mut cuts = |size: f32| {
+                        let laid = engine.layout(&converted, &params.with_font_size(size));
+                        vellum_text::cuts_a_word(&laid, text)
+                    };
+                    let defect = cuts(searched) && !cuts(options.min_font_size);
+
+                    key += 1;
+                    let (layout, size) = cache.layout(
+                        BlockKey::primary(key),
+                        1,
+                        &Style::default(),
+                        Some(fit),
+                        || convert(&doc),
+                    );
+                    let shape = format!("{text:?} on a {width}x{height} note");
+                    if defect {
+                        reproduced += 1;
+                        assert!(!vellum_text::cuts_a_word(layout, text), "{shape}: cut at {size}");
+                        assert!(size < searched, "{shape}: {size} against {searched}");
+                    } else {
+                        assert!((size - searched).abs() < f32::EPSILON, "{shape}: restyled");
+                    }
+                }
+            }
+        }
+        assert!(reproduced > 0, "no note made the search cut a word, so this proves nothing");
     }
 
     /// The fitted size survives a change that cannot have moved it.

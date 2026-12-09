@@ -1,8 +1,8 @@
 //! Errors this crate can return.
 //!
-//! There is exactly one, and it is deliberate that HTML conversion is not part of
-//! it: `from_miro_html` is total. Everything that *can* fail here is about the
-//! environment — whether any font exists to shape with — not about the content.
+//! It is deliberate that HTML conversion is not part of it: `from_miro_html` is total.
+//! Everything that *can* fail here is about the environment — whether the fonts there
+//! are can shape anything — not about the content.
 
 /// Something in the text pipeline could not be set up.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -15,6 +15,14 @@ pub enum TextError {
     /// be debugged as one.
     #[error("no fonts are available: install a system font or supply one with TextEngine::with_fonts")]
     NoFontsAvailable,
+    /// Fonts were found, but none is an upright face of normal width.
+    ///
+    /// Every plain run asks the shaper for one, and cosmic-text panics (`no default font
+    /// found`) when no face at all matches a request's style and width; under `panic =
+    /// "abort"` that ends the process on the first frame with words in it. An engine that
+    /// would do that is refused when it is built instead.
+    #[error("none of the fonts is an upright face of normal width, so plain text cannot be shaped")]
+    NoUprightFont,
 }
 
 /// Convenience alias for fallible setup in this crate.

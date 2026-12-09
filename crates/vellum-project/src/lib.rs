@@ -17,7 +17,10 @@
 pub mod card;
 /// Every item's words, including the four whose text is inside an opaque JSON token —
 /// so a search in a browser finds what a search on the Mac finds.
-pub mod words;
+///
+/// The crate `vellum-words`, re-exported under the name it always had here: it moved out so
+/// `velmd`'s search can use it without this crate's palette and renderer glue.
+pub use vellum_words as words;
 /// The on-canvas caret: buffer, cursor, grapheme and word motion, and the splice that keeps a
 /// half-bold sticky half bold. Pure — it names no window and no document, only offsets.
 pub mod edit;
@@ -26,6 +29,10 @@ pub mod edit;
 pub mod export;
 /// Resize and rotate geometry, for one item and for a group. Pure arithmetic on rectangles.
 pub mod handle;
+/// Relative snapping (Miro's *Align objects*) and snap to grid: guides, tolerances and the
+/// corrections a move, a resize or a create receives. Pure, and shared so the desktop and the
+/// browser snap with one derivation, the move `handle` and `connector` made before it.
+pub mod snap;
 pub mod connector;
 pub mod frame;
 pub mod look;

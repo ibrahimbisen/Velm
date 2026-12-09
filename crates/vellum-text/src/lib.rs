@@ -67,7 +67,7 @@ pub mod layout;
 pub mod raster;
 pub mod span;
 
-pub use autofit::{AutoFit, FitBox};
+pub use autofit::{AutoFit, FitBox, cuts_a_word};
 pub use error::{Result, TextError};
 pub use html::from_miro_html;
 pub use layout::{BUNDLED_FAMILY, BUNDLED_FONTS, 

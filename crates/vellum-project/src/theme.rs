@@ -9,7 +9,7 @@
 //! document says nothing. Panel and chrome colours belong to `vellum-ui`, which owns
 //! the egui side; duplicating them here would give the two a way to disagree.
 
-use vellum_render::Rgba;
+use vellum_paint::Rgba;
 
 /// One resolved set of canvas colours.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,22 +102,42 @@ impl Theme {
         frame_fill: Rgba::new(1.0, 1.0, 1.0, 1.0),   // #FFFFFF
     };
 
-    /// The dark colourway. `pearl` is the canvas; panels sit *above* it, so the
-    /// surface token is lighter here rather than darker — §1 is explicit that the
-    /// ramp must not be mirrored mechanically.
+    /// The dark colourway: **Open Bot Code's dark**, because that is where dark ships.
+    ///
+    /// Inside Open Bot Code the host decides the theme (`set_theme` in `vellum-web`), and
+    /// the board then sits in OBC's own `#1A1A1A` window under chrome drawn from
+    /// `web/tokens.css`'s dark block — so the canvas, surface, hairline and muted ink here
+    /// are OBC's, to the byte, and any other ground is a seam at the edge of the tab. The
+    /// ink is the user's `#F5F5F6`, a hair under OBC's white. The
+    /// chrome's own dark cut (`vellum_ui::Palette::DARK`) carries the same neutrals, pinned
+    /// by a test below. The user's original dark card is recorded in `docs/05` §1.
+    ///
+    /// `pearl` is still the canvas and panels still sit *above* it, so the surface token
+    /// is lighter here rather than darker — §1 is explicit that the ramp must not be
+    /// mirrored mechanically.
     pub const DARK: Self = Self {
-        canvas: Rgba::new(0.110, 0.122, 0.137, 1.0), // #1C1F23
+        canvas: Rgba::new(0.102, 0.102, 0.102, 1.0), // #1A1A1A — OBC's canvas
+        // The user's own ink, a hair under OBC's white: the chrome keeps it so Increase
+        // Contrast can still lift it, and the board's words match the chrome's.
         text: Rgba::new(0.961, 0.961, 0.965, 1.0),   // #F5F5F6
-        text_muted: Rgba::new(0.655, 0.675, 0.702, 1.0), // #A7ACB3
-        border: Rgba::new(0.227, 0.251, 0.282, 1.0), // #3A4048
-        surface: Rgba::new(0.169, 0.184, 0.204, 1.0), // #2B2F34
-        accent: Rgba::new(0.784, 0.063, 0.180, 1.0), // #C8102E
+        text_muted: Rgba::new(0.592, 0.592, 0.592, 1.0), // #979797 — 6.0:1 on the canvas
+        border: Rgba::new(0.227, 0.227, 0.227, 1.0), // #3A3A3A
+        surface: Rgba::new(0.141, 0.141, 0.141, 1.0), // #242424 — OBC's raised surface
+        // OBC's accent: what the selection ring wears when no host accent was sent. A host
+        // accent (`set_accent`) and the native accent preference both replace it.
+        accent: Rgba::new(0.0, 0.486, 0.969, 1.0), // #007CF7 — 4.3:1 on the canvas
         sticky: Rgba::new(1.0, 0.969, 0.620, 1.0),
         stroke: Rgba::new(0.961, 0.961, 0.965, 1.0),
-        // Dark is retained but unreachable (docs/05). A frame still needs to read as
-        // a distinct region, so it lifts off the canvas rather than going white.
-        grid: Rgba::new(0.180, 0.196, 0.220, 1.0),
-        frame_fill: Rgba::new(0.204, 0.220, 0.243, 1.0),
+        // **White, the light grid's own rule mirrored.** Light's dots are black at the
+        // user's word, after six rounds of guessing a middle the user could not see; every
+        // value from 6/255 to 27/255 was rejected as invisible or wrong. Dark has no such
+        // history, so it takes the same answer rather than reopening it: the ground's
+        // extreme ink, one device pixel. If it reads heavy the levers are the same ones —
+        // `GRID_DOT` and `GRID_MIN_PIXELS` — and this one line.
+        grid: Rgba::new(1.0, 1.0, 1.0, 1.0),
+        // A frame still needs to read as a distinct region, so it lifts off the canvas
+        // rather than going white: OBC's surface, one step under a card's `surface`.
+        frame_fill: Rgba::new(0.129, 0.129, 0.129, 1.0), // #212121
     };
 
     /// The same canvas palette wearing the user's chosen accent.
@@ -128,6 +148,7 @@ impl Theme {
     ///
     /// The two are kept in step by `crate::app::theme_for`, which is the one place the
     /// chrome palette and the canvas palette are chosen together.
+    #[cfg(feature = "gpu")]
     pub const fn with_accent(self, accent: vellum_ui::Accent) -> Self {
         // Spelled out rather than converted from `Accent::swatch`, which answers a
         // `Color32` and cannot be unpacked in a `const fn`. A test asserts the two agree,
@@ -137,11 +158,12 @@ impl Theme {
         let accent = match accent {
             vellum_ui::Accent::Teal => Rgba::new(0.0, 0.639, 0.549, 1.0), // #00A38C
             vellum_ui::Accent::Red => Rgba::new(0.902, 0.357, 0.345, 1.0), // #E65B58
-            vellum_ui::Accent::Blue => Rgba::new(0.106, 0.384, 0.910, 1.0), // #1B62E8
+            vellum_ui::Accent::Blue => Rgba::new(0.0, 0.420, 0.831, 1.0), // #006BD4
         };
         Self { accent, ..self }
     }
     /// The clear colour for the swapchain.
+    #[cfg(feature = "gpu")]
     pub fn clear_color(&self) -> wgpu::Color {
         clear_color(self.canvas)
     }
@@ -157,6 +179,7 @@ impl Theme {
 }
 
 /// A canvas colour as wgpu wants it for the clear value.
+#[cfg(feature = "gpu")]
 pub fn clear_color(color: Rgba) -> wgpu::Color {
     wgpu::Color {
         r: f64::from(color.r),
@@ -207,9 +230,39 @@ mod tests {
         assert_eq!(Theme::LIGHT.surface.pack(), [0xFC, 0xFD, 0xFE, 0xFF]);
         assert_eq!(Theme::LIGHT.accent.pack(), [0x00, 0xA3, 0x8C, 0xFF]);
         assert_eq!(Theme::LIGHT.grid.pack(), [0x00, 0x00, 0x00, 0xFF]);
-        assert_eq!(Theme::DARK.canvas.pack(), [0x1C, 0x1F, 0x23, 0xFF]);
-        assert_eq!(Theme::DARK.surface.pack(), [0x2B, 0x2F, 0x34, 0xFF]);
-        assert_eq!(Theme::DARK.accent.pack(), [0xC8, 0x10, 0x2E, 0xFF]);
+        assert_eq!(Theme::DARK.canvas.pack(), [0x1A, 0x1A, 0x1A, 0xFF]);
+        assert_eq!(Theme::DARK.text.pack(), [0xF5, 0xF5, 0xF6, 0xFF]);
+        assert_eq!(Theme::DARK.text_muted.pack(), [0x97, 0x97, 0x97, 0xFF]);
+        assert_eq!(Theme::DARK.border.pack(), [0x3A, 0x3A, 0x3A, 0xFF]);
+        assert_eq!(Theme::DARK.surface.pack(), [0x24, 0x24, 0x24, 0xFF]);
+        assert_eq!(Theme::DARK.accent.pack(), [0x00, 0x7C, 0xF7, 0xFF]);
+        assert_eq!(Theme::DARK.grid.pack(), [0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(Theme::DARK.frame_fill.pack(), [0x21, 0x21, 0x21, 0xFF]);
+    }
+
+    /// The dark board and the dark chrome are the same neutrals, as the light ones are.
+    ///
+    /// The board's dark cut is what an Open Bot Code tab draws; the chrome's is the native
+    /// app's, unreachable today. Pinned so that offering it later cannot put a `#1C1F23`
+    /// panel over a `#1A1A1A` board.
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn the_dark_canvas_tokens_agree_with_the_dark_chrome() {
+        use vellum_ui::theme::Palette;
+        let ui = Palette::DARK;
+        for (name, canvas, chrome) in [
+            ("canvas", Theme::DARK.canvas, ui.canvas),
+            ("surface", Theme::DARK.surface, ui.surface),
+            ("border", Theme::DARK.border, ui.border),
+            ("text", Theme::DARK.text, ui.text),
+            ("text_muted", Theme::DARK.text_muted, ui.muted),
+        ] {
+            assert_eq!(
+                canvas.pack(),
+                [chrome.r(), chrome.g(), chrome.b(), chrome.a()],
+                "`{name}` disagrees between the dark board and the dark chrome"
+            );
+        }
     }
 
     /// The canvas tokens live in this crate and the chrome tokens live in
@@ -222,6 +275,7 @@ mod tests {
     /// is drawn by wgpu and the panel over it by egui, so a one-byte disagreement
     /// reads as a seam only if you go looking for it.
     #[test]
+    #[cfg(feature = "gpu")]
     fn the_canvas_tokens_agree_with_the_chrome_they_sit_under() {
         use vellum_ui::theme::Palette;
         let ui = Palette::LIGHT;
@@ -246,6 +300,7 @@ mod tests {
     /// crate — the exact shape of the `locked: false` bug this file's neighbours record.
     /// The join is a test or it is nothing.
     #[test]
+    #[cfg(feature = "gpu")]
     fn each_accent_is_the_same_colour_on_the_board_as_in_the_chrome() {
         for accent in vellum_ui::Accent::ALL {
             let chrome = accent.swatch();
@@ -304,6 +359,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
     fn the_clear_colour_is_the_canvas_token() {
         let clear = Theme::LIGHT.clear_color();
         assert!((clear.r - f64::from(Theme::LIGHT.canvas.r)).abs() < 1e-9);
