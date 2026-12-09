@@ -1,0 +1,345 @@
+/* ══════════════════════════════════════════════════════════════════════════════════════
+   Velm web tokens — the only file in web/ that may spell a colour.
+
+   Every page links this first (`<link rel="stylesheet" href="tokens.css">`), and every
+   stylesheet a module injects (`chrome.js`, `tools.js`, `inspect.js`, `find.js`,
+   `pictures.js`, `boards.js`) reads `var(--velm-*)` and nothing else. A colour literal
+   anywhere else in web/ is a colour that is right in one theme and wrong in the other.
+
+   ── where the values come from ─────────────────────────────────────────────────────────
+   Velm now lives inside Open Bot Code (OBC) as a tab, so the chrome wears OBC's palette:
+   packages/brand/src/tokens.css (dark) and tokens-light.css (light), plus the HUD of OBC's
+   own canvas, packages/ui/src/features/workflows/workflows.css. Derived states (hover,
+   pressed, rings) are `color-mix()` of the base tokens the way OBC derives its own, so a
+   host that overrides a base colour moves everything built from it.
+
+   ── the contract with the host (embed.js, VA) ──────────────────────────────────────────
+     <html data-velm-theme="dark|light">   picks the theme. Absent: the OS preference
+                                           (`prefers-color-scheme`), so a page with no
+                                           bridge still follows the machine.
+     style="--velm-accent: …"              the host's accent. Everything accented —
+                                           hover, soft tints, focus ring, accented text —
+                                           is derived from it below.
+     style="--velm-font-sans: …"           the host's interface font, when it has one.
+   Optional, when the host sends its own palette (protocol `theme.colors`): canvas →
+   --velm-bg, surface → --velm-surface and --velm-float, raised → --velm-surface-raised,
+   border → --velm-border, text → --velm-text, muted → --velm-text-muted, accentText →
+   --velm-accent-text, onAccent → --velm-on-accent, danger → --velm-danger. Set inline on
+   <html>, they beat both theme blocks, which is right: the host re-sends on every change.
+
+   ── measured, WCAG 2.x relative luminance ──────────────────────────────────────────────
+   Focus ring, light: #007cf7 on #fff 4.02:1 · on #f5f5f6 3.69:1 · on a hover wash 3.62:1
+   · on the selected tint 3.43:1.  Dark: accent-text #47a1f9 on #242424 5.72:1 · on the
+   board #1a1a1a 6.41:1 · on a hover wash 4.79:1 · on the selected tint 4.70:1.
+   Every one clears the 3:1 a non-text indicator needs (SC 1.4.11 / 2.4.13). The ring it
+   replaces, monitor-cyan #6FD6E6, measured 1.69:1 on white and 1.51:1 on the board.
+   Muted text: light #6b6b70 on #fff 5.30:1, on the page 4.86:1; dark #979797 on an island
+   5.31:1, on the board 5.96:1. Both pass AA for body text. `--velm-text-dim` does not
+   (3.26:1 / 2.87:1) and is for disabled controls and placeholders only, which WCAG exempts.
+   White on the accent is 4.02:1, so it is used for icons and 600-weight labels, and small
+   accented text uses --velm-accent-text on the soft tint instead (4.99:1 light, 4.70 dark).
+   ══════════════════════════════════════════════════════════════════════════════════════ */
+
+/* Inter, variable, as OBC ships it (@fontsource-variable/inter 5.3). The stack below names
+   the platform face first exactly as OBC's does, so a Mac draws SF Pro beside SF Pro, and
+   Windows draws Inter beside OBC's Inter rather than falling to Segoe UI. A face is only
+   fetched when a glyph actually resolves to it, so the Mac never downloads these. OFL 1.1;
+   the licence travels in assets/fonts/Inter-LICENSE.txt. */
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("fonts/inter-latin-ext-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304,
+    U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0,
+    U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("fonts/inter-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215,
+    U+FEFF, U+FFFD;
+}
+
+/* ── Light, and everything that does not change with the theme ───────────────────────── */
+:root {
+  color-scheme: light;
+
+  /* Surfaces. `bg` is the page and the app; `board` is the canvas the wasm paints, kept
+     here only so the page behind it is the same colour before the first frame lands. */
+  --velm-bg: #f5f5f6;
+  --velm-board: #f2f2f2;
+  --velm-surface: #ffffff;           /* a card, the sidebar, a dialog */
+  --velm-surface-raised: #fcfcfc;    /* raised above a surface: a dialog, the chosen segment.
+                                        Open Bot Code's bg-surface-raised, which a host sends */
+  --velm-float: #ffffff;             /* an island floating over the board */
+  /* A well sunk into a surface: a folder tile, a keycap, a code block. Derived, never sent by
+     a host, so a host's near-white "raised" cannot wash it out. */
+  --velm-well: color-mix(in srgb, var(--velm-wash-ink) 6%, var(--velm-surface));
+
+  /* Ink. */
+  --velm-text: #141414;
+  --velm-text-secondary: #3a3a3c;
+  --velm-text-muted: #6b6b70;        /* AA on every surface above */
+  --velm-text-dim: #8e8e93;          /* disabled and placeholder only — see the header */
+
+  /* The accent is the host's. #007cf7 is OBC's, in both themes. */
+  --velm-accent: #007cf7;
+  --velm-on-accent: #ffffff;
+
+  /* Velm's own signature teal (SIGNAL_TEAL), for the pages that are Velm's and nobody
+     else's — the public home page and its hero board. Inside a host, every accented thing
+     is --velm-accent instead; nothing in the app chrome reads these. */
+  --velm-brand: #00a38c;
+  --velm-brand-text: #0c675b;        /* 6.4:1 on the page: accented *text* is this */
+  --velm-brand-soft: #caebe7;
+  --velm-on-brand: #1a1d1f;          /* charcoal on the teal is 5.3:1; white is 3.2:1 */
+
+  /* Status. Text tokens are the AA-on-surface cut; the bare ones are for dots and fills. */
+  --velm-success: #1fa85a;
+  --velm-success-text: #187a41;
+  --velm-warning: #f08a00;
+  --velm-warning-text: #9c5200;
+  --velm-danger: #e8222d;
+  --velm-danger-text: #c0141d;
+
+  /* The ink every wash and hairline is mixed from. Light washes darken, dark ones lift. */
+  --velm-wash-ink: #141414;
+  --velm-shadow-ink: rgb(20 20 20);
+
+  /* ── Derived. Nothing below names a colour of its own ── */
+  --velm-accent-hover: color-mix(in srgb, var(--velm-accent) 86%, #000000);
+  --velm-accent-text: color-mix(in srgb, var(--velm-accent) 80%, #000000);
+  /* A filled button: the accent taken 14% towards black in *both* themes, so white text on
+     it is 5.2:1 (AA) where the bare accent gives 4.0:1. Hover goes one step deeper. */
+  --velm-accent-fill: color-mix(in srgb, var(--velm-accent) 86%, #000000);
+  --velm-accent-fill-hover: color-mix(in srgb, var(--velm-accent) 76%, #000000);
+  --velm-accent-soft: color-mix(in srgb, var(--velm-accent) 12%, transparent);
+  --velm-accent-strong: color-mix(in srgb, var(--velm-accent) 26%, transparent);
+  --velm-success-soft: color-mix(in srgb, var(--velm-success) 12%, transparent);
+  --velm-warning-soft: color-mix(in srgb, var(--velm-warning) 14%, transparent);
+  --velm-danger-soft: color-mix(in srgb, var(--velm-danger) 10%, transparent);
+  --velm-danger-soft-hover: color-mix(in srgb, var(--velm-danger) 16%, transparent);
+
+  --velm-hover: color-mix(in srgb, var(--velm-wash-ink) 5%, transparent);
+  --velm-pressed: color-mix(in srgb, var(--velm-wash-ink) 9%, transparent);
+  --velm-selected: var(--velm-accent-soft);
+  --velm-field: color-mix(in srgb, var(--velm-wash-ink) 4.5%, transparent);
+  --velm-border: color-mix(in srgb, var(--velm-wash-ink) 9%, transparent);
+  --velm-border-strong: color-mix(in srgb, var(--velm-wash-ink) 15%, transparent);
+  /* The 1px ring an island wears — OBC's HUD ring, `text-primary 10%`. */
+  --velm-edge: color-mix(in srgb, var(--velm-wash-ink) 10%, transparent);
+  /* A one-pixel catch of light along an island's top edge. Nothing to catch on white. */
+  --velm-highlight: transparent;
+  --velm-focus: var(--velm-accent);
+  --velm-scrim: color-mix(in srgb, var(--velm-shadow-ink) 14%, transparent);
+
+  /* Shadow only where something floats over the board, and then tight (docs/05 §2). */
+  --velm-shadow-float:
+    0 1px 2px color-mix(in srgb, var(--velm-shadow-ink) 5%, transparent),
+    0 6px 16px -4px color-mix(in srgb, var(--velm-shadow-ink) 10%, transparent);
+  --velm-shadow-menu:
+    0 2px 4px -1px color-mix(in srgb, var(--velm-shadow-ink) 6%, transparent),
+    0 12px 32px -4px color-mix(in srgb, var(--velm-shadow-ink) 16%, transparent);
+  --velm-shadow-card: 0 1px 2px color-mix(in srgb, var(--velm-shadow-ink) 4%, transparent);
+
+  /* ── Type. OBC's stacks; the host may replace the sans. ── */
+  --velm-font-sans: -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI",
+    system-ui, sans-serif;
+  --velm-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas,
+    monospace;
+  --velm-size-caption: 11px;         /* uppercase section labels */
+  --velm-size-meta: 12px;            /* counts, hints, every number */
+  --velm-size-body: 13px;            /* controls, rows, body */
+  --velm-size-emphasis: 14px;        /* the board's name on its island (OBC's HUD title) */
+  --velm-size-title: 15px;           /* a panel's title */
+  --velm-size-heading: 20px;         /* the one heading on a page */
+  --velm-leading: 1.4;
+  --velm-weight-regular: 400;
+  --velm-weight-medium: 500;
+  --velm-weight-semibold: 600;
+  --velm-tracking-tight: -0.01em;
+  --velm-tracking-caps: 0.06em;
+
+  /* ── Shape. 4 / 6 / 8 / 10, and a control sits concentric in its island:
+        island 10 − padding 4 = control 6. Nothing pillowy (docs/05 §2). ── */
+  --velm-radius-xs: 4px;             /* a chip, a key cap, a swatch */
+  --velm-radius-sm: 6px;             /* a button, a field, a row */
+  --velm-radius-md: 8px;             /* a card in a grid, a list, a settings group */
+  --velm-radius-lg: 10px;            /* an island, a menu, a popover, a panel, a dialog */
+  --velm-radius-pill: 999px;         /* a status dot, nothing else */
+
+  /* ── Space, on a 4px grid. ── */
+  --velm-space-1: 4px;
+  --velm-space-2: 8px;
+  --velm-space-3: 12px;
+  --velm-space-4: 16px;
+  --velm-space-5: 20px;
+  --velm-space-6: 24px;
+  --velm-inset: 16px;                /* an island's distance from the window's edge: the
+                                        native app's space::of(4), and OBC's HUD inset */
+  --velm-island-pad: 4px;
+  --velm-island-gap: 2px;
+
+  /* ── Density. A mouse gets 32px controls; a finger gets 44 (below). ── */
+  --velm-control: 32px;
+  --velm-control-sm: 28px;
+  --velm-row: 32px;                  /* a menu row, a list row */
+  --velm-row-sm: 28px;               /* a sidebar row */
+  --velm-icon: 18px;                 /* 20-grid geometry at 18 is a 1.35px line: OBC's 1.33 */
+  --velm-icon-sm: 16px;
+  --velm-icon-stroke: 1.5;
+
+  /* ── Motion. Functional and fast: 120-160ms, ease-out, nothing bounces. ── */
+  --velm-duration-fast: 120ms;
+  --velm-duration: 160ms;
+  --velm-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  /* ── Layers, for the surfaces that must sit above DOM order. ── */
+  --velm-layer-popover: 40;
+  --velm-layer-menu: 50;
+  --velm-layer-toast: 60;
+  --velm-layer-overlay: 80;
+
+  accent-color: var(--velm-accent);
+}
+
+/* ── Dark ───────────────────────────────────────────────────────────────────────────────
+   ⚠ Two copies of one block, and they must stay identical: one for the attribute the host
+   sets, one for a page with no host. CSS has no way to say "this media query, or this
+   selector" in one rule. Depth does not mirror (docs/05 §1): islands are *lighter* than
+   the board in both themes, because panels float and the canvas recedes. */
+:root[data-velm-theme="dark"] {
+  color-scheme: dark;
+  --velm-bg: #1a1a1a;
+  --velm-board: #1a1a1a;
+  --velm-surface: #212121;
+  --velm-surface-raised: #2a2a2a;
+  --velm-float: #242424;
+  --velm-well: color-mix(in srgb, var(--velm-wash-ink) 4%, var(--velm-surface));
+  --velm-text: #ffffff;
+  --velm-text-secondary: #dcdcdc;
+  --velm-text-muted: #979797;
+  --velm-text-dim: #6a6a6a;
+  --velm-success: #31cf76;
+  --velm-success-text: #31cf76;
+  --velm-warning: #ff9412;
+  --velm-warning-text: #ff9412;
+  --velm-danger: #fd2f3b;
+  --velm-danger-text: #ff6069;
+  --velm-wash-ink: #ffffff;
+  --velm-shadow-ink: rgb(0 0 0);
+  --velm-accent-hover: color-mix(in srgb, var(--velm-accent) 88%, #ffffff);
+  --velm-accent-text: color-mix(in srgb, var(--velm-accent) 72%, #ffffff);
+  --velm-accent-soft: color-mix(in srgb, var(--velm-accent) 18%, transparent);
+  --velm-accent-strong: color-mix(in srgb, var(--velm-accent) 34%, transparent);
+  --velm-danger-soft: color-mix(in srgb, var(--velm-danger) 16%, transparent);
+  --velm-danger-soft-hover: color-mix(in srgb, var(--velm-danger) 26%, transparent);
+  --velm-hover: color-mix(in srgb, var(--velm-wash-ink) 6%, transparent);
+  --velm-pressed: color-mix(in srgb, var(--velm-wash-ink) 10%, transparent);
+  --velm-field: color-mix(in srgb, var(--velm-shadow-ink) 22%, transparent);
+  --velm-border: color-mix(in srgb, var(--velm-wash-ink) 8%, transparent);
+  --velm-border-strong: color-mix(in srgb, var(--velm-wash-ink) 14%, transparent);
+  --velm-edge: color-mix(in srgb, var(--velm-wash-ink) 10%, transparent);
+  --velm-highlight: color-mix(in srgb, var(--velm-wash-ink) 5%, transparent);
+  --velm-focus: var(--velm-accent-text);
+  --velm-scrim: color-mix(in srgb, var(--velm-shadow-ink) 45%, transparent);
+  --velm-shadow-float:
+    0 1px 2px color-mix(in srgb, var(--velm-shadow-ink) 30%, transparent),
+    0 8px 24px -6px color-mix(in srgb, var(--velm-shadow-ink) 50%, transparent);
+  --velm-shadow-menu:
+    0 2px 4px -1px color-mix(in srgb, var(--velm-shadow-ink) 40%, transparent),
+    0 16px 40px -8px color-mix(in srgb, var(--velm-shadow-ink) 60%, transparent);
+  /* ⚠ Never `none`: this token ends shadow lists (`0 0 0 1px …, var(--velm-shadow-card)`), and
+     `none` inside a list voids the whole declaration, which took every card's and button's
+     ring away in dark mode. A zero transparent shadow is the list-safe nothing. */
+  --velm-shadow-card: 0 0 0 0 transparent;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-velm-theme="light"]) {
+    color-scheme: dark;
+    --velm-bg: #1a1a1a;
+    --velm-board: #1a1a1a;
+    --velm-surface: #212121;
+    --velm-surface-raised: #2a2a2a;
+    --velm-float: #242424;
+    --velm-well: color-mix(in srgb, var(--velm-wash-ink) 4%, var(--velm-surface));
+    --velm-text: #ffffff;
+    --velm-text-secondary: #dcdcdc;
+    --velm-text-muted: #979797;
+    --velm-text-dim: #6a6a6a;
+    --velm-success: #31cf76;
+    --velm-success-text: #31cf76;
+    --velm-warning: #ff9412;
+    --velm-warning-text: #ff9412;
+    --velm-danger: #fd2f3b;
+    --velm-danger-text: #ff6069;
+    --velm-wash-ink: #ffffff;
+    --velm-shadow-ink: rgb(0 0 0);
+    --velm-accent-hover: color-mix(in srgb, var(--velm-accent) 88%, #ffffff);
+    --velm-accent-text: color-mix(in srgb, var(--velm-accent) 72%, #ffffff);
+    --velm-accent-soft: color-mix(in srgb, var(--velm-accent) 18%, transparent);
+    --velm-accent-strong: color-mix(in srgb, var(--velm-accent) 34%, transparent);
+    --velm-danger-soft: color-mix(in srgb, var(--velm-danger) 16%, transparent);
+    --velm-danger-soft-hover: color-mix(in srgb, var(--velm-danger) 26%, transparent);
+    --velm-hover: color-mix(in srgb, var(--velm-wash-ink) 6%, transparent);
+    --velm-pressed: color-mix(in srgb, var(--velm-wash-ink) 10%, transparent);
+    --velm-field: color-mix(in srgb, var(--velm-shadow-ink) 22%, transparent);
+    --velm-border: color-mix(in srgb, var(--velm-wash-ink) 8%, transparent);
+    --velm-border-strong: color-mix(in srgb, var(--velm-wash-ink) 14%, transparent);
+    --velm-edge: color-mix(in srgb, var(--velm-wash-ink) 10%, transparent);
+    --velm-highlight: color-mix(in srgb, var(--velm-wash-ink) 5%, transparent);
+    --velm-focus: var(--velm-accent-text);
+    --velm-scrim: color-mix(in srgb, var(--velm-shadow-ink) 45%, transparent);
+    --velm-shadow-float:
+      0 1px 2px color-mix(in srgb, var(--velm-shadow-ink) 30%, transparent),
+      0 8px 24px -6px color-mix(in srgb, var(--velm-shadow-ink) 50%, transparent);
+    --velm-shadow-menu:
+      0 2px 4px -1px color-mix(in srgb, var(--velm-shadow-ink) 40%, transparent),
+      0 16px 40px -8px color-mix(in srgb, var(--velm-shadow-ink) 60%, transparent);
+    --velm-shadow-card: 0 0 0 0 transparent;   /* never `none`: see the dark block */
+  }
+}
+
+/* ── A finger, not a mouse: every control and row back to Apple's 44 ─────────────────── */
+@media (pointer: coarse) {
+  :root {
+    --velm-control: 44px;
+    --velm-control-sm: 44px;
+    --velm-row: 44px;
+    --velm-row-sm: 44px;
+    --velm-icon: 20px;
+  }
+}
+
+/* ── A narrow window keeps more of its board. ── */
+@media (max-width: 600px) {
+  :root { --velm-inset: 10px; }
+}
+
+/* ── Reduced motion: every duration above collapses, so no module has to remember. ── */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --velm-duration-fast: 0ms;
+    --velm-duration: 0ms;
+  }
+}
+
+/* ── Increased contrast: hairlines and quiet ink step up one notch. ──
+   `:is()` lifts the selector to the dark blocks' specificity, and being later it wins in
+   both themes; a bare `:root` here would lose to them and only ever apply in light. */
+@media (prefers-contrast: more) {
+  :root:is([data-velm-theme], :not([data-velm-theme])) {
+    --velm-text-muted: var(--velm-text-secondary);
+    --velm-border: var(--velm-border-strong);
+    --velm-edge: color-mix(in srgb, var(--velm-wash-ink) 28%, transparent);
+  }
+}
+
+::selection { background: var(--velm-accent-strong); }

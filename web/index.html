@@ -1,15 +1,34 @@
 <!doctype html>
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<!-- No inline script on this page, so the policy can say `script-src 'self'`: inside a host
+     application this page runs with the host renderer's rights. `wasm-unsafe-eval` is what
+     compiling the board's WebAssembly needs and nothing more. `connect-src` stays open here
+     because a standalone page may be pointed at any server; `theme-early.js` narrows it to the
+     loopback interface when the page is inside a host. Inline styles stay allowed: every
+     module injects its own `<style>`. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self'; connect-src 'self' blob: data: http: https:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Velm</title>
+<!-- Classic and first: decides light or dark before the first paint. -->
+<script src="theme-early.js"></script>
+<link rel="stylesheet" href="tokens.css">
 <style>
+  /* Colours, type and shape come from tokens.css — the one file in web/ that spells a
+     colour — so this page, every module's chrome and the host app agree in both themes. */
   html, body {
-    margin: 0; height: 100%; overflow: hidden; background: #F2F2F2;
+    margin: 0; height: 100%; overflow: hidden;
+    /* The board's own colour, so the frame before the first paint is not a flash of white
+       in dark mode. */
+    background: var(--velm-board);
     /* Stops Safari's rubber-band bounce carrying the whole page while a finger pans. */
     overscroll-behavior: none;
-    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-    color: #22282C;
+    font: var(--velm-size-body)/var(--velm-leading) var(--velm-font-sans);
+    color: var(--velm-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
+  [hidden] { display: none !important; }
   #canvas {
     display: block; width: 100vw; height: 100vh;
     /* The board owns every gesture on it. Without this the browser pans the page instead,
@@ -20,245 +39,37 @@
     -webkit-touch-callout: none;
     -webkit-user-select: none;
     user-select: none;
+    outline: none;
   }
+  /* The raw status line. `status.js` presents it as designed states (loading, a failure
+     card, no WebGPU, a toast) and hides it; this is how it looks when that file is absent,
+     and under ?selftest or ?debug, where the line itself is what somebody wants to read. */
   #velm-status {
-    position: fixed; left: 12px; bottom: 12px;
+    position: fixed;
+    left: max(var(--velm-inset), env(safe-area-inset-left));
+    bottom: max(var(--velm-inset), env(safe-area-inset-bottom));
     /* ⚠ It has nothing to click, and without this it eats the bottom-left corner of the
        board — which on an iPad held in landscape is exactly where a thumb rests. Worse than
        dead: a touch pointer gets implicit capture on whatever it pressed, so a pinch with one
        finger on the badge sends that finger's whole stream to this div, the canvas sees one
        contact, and the board pans when the user meant to zoom. */
     pointer-events: none;
-    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: #656D73; background: rgba(255,255,255,.9);
-    padding: 6px 10px; border-radius: 6px; border: 1px solid #E2E7EA;
-    max-width: calc(100vw - 24px);
-  }
-
-  /* The board list. Shown when no board has been chosen, hidden once one is open, so the
-     canvas is never competing with it for the same screen. */
-  #velm-library {
-    position: fixed; inset: 0; overflow: auto;
-    background: #F7F9FA; padding: 40px 24px 64px;
-    /* Keeps the list clear of an iPad's rounded corners and its home indicator. */
-    padding-left: max(24px, env(safe-area-inset-left));
-    padding-right: max(24px, env(safe-area-inset-right));
-  }
-  #velm-library h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; letter-spacing: -.01em; }
-  #velm-library p.sub { margin: 0 0 28px; color: #656D73; font-size: 13px; }
-  #velm-boards {
-    display: grid; gap: 12px;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-    max-width: 1200px;
-  }
-  #velm-boards a {
-    display: block; padding: 14px 16px; border-radius: 10px;
-    background: #fff; border: 1px solid #E2E7EA; color: inherit; text-decoration: none;
-    /* A finger needs a target, not a link. */
-    min-height: 56px;
-  }
-  #velm-boards a:hover { border-color: #00A38C; }
-  #velm-boards a strong { display: block; font-weight: 600; margin-bottom: 2px; }
-  #velm-boards a span { color: #656D73; font-size: 12px; }
-  #velm-library .note {
-    margin-top: 28px; color: #656D73; font-size: 12px; max-width: 60ch;
+    box-sizing: border-box;
+    max-width: calc(100vw - 2 * var(--velm-inset));
+    padding: 6px 10px;
+    border-radius: var(--velm-radius-sm);
+    background: var(--velm-float);
+    box-shadow: 0 0 0 1px var(--velm-edge), var(--velm-shadow-float);
+    color: var(--velm-text-muted);
+    font: var(--velm-size-meta)/1.4 var(--velm-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 </style>
 <canvas id="canvas"></canvas>
-<div id="velm-status">Starting…</div>
-<div id="velm-library" hidden>
-  <h1>Your boards</h1>
-  <p class="sub">Read-only. Drag to pan, pinch or scroll to zoom.</p>
-  <div id="velm-boards"></div>
-  <p class="note"></p>
-</div>
-<script type="module">
-  import init, * as velm from './vellum_web.js';
-  const status = document.getElementById('velm-status');
-  const library = document.getElementById('velm-library');
-  const params = new URLSearchParams(location.search);
-
-  // A token in the URL, kept in the URL.
-  //
-  // `<script type="module">` and `WebAssembly.instantiateStreaming` fetch their own URLs
-  // and cannot be handed a header, so a bundle behind a header-only gate cannot load
-  // itself — which is why `velmd` accepts `?token=` as well, and why every link built
-  // below carries it forward. It is the weaker of the two forms and the instructions say
-  // so; what makes it acceptable is that this is one person's own server.
-  const token = params.get('token');
-  const withAuth = (url) => url + (token ? (url.includes('?') ? '&' : '?') + `token=${encodeURIComponent(token)}` : '');
-
-  function fail(message) {
-    status.textContent = message;
-    console.error(message);
-  }
-
-  /** Show the board list. Returns false when there is no server to ask. */
-  async function showLibrary() {
-    let boards;
-    try {
-      const response = await fetch(withAuth('/api/v1/boards'));
-      // ⚠ 401 is named rather than swallowed. Collapsing it into "no server" sent the
-      // caller down the static-file branch and told the user `./board.bin answered 404`,
-      // which says nothing about the token — and velmd leaves `/api/v1/health` outside the
-      // gate precisely so "not running" and "wrong token" stay distinguishable.
-      if (response.status === 401) {
-        fail(token
-          ? 'That token is not right. Check the ?token= on the end of your link.'
-          : 'This server needs a token. Open the link with ?token=… on the end.');
-        library.hidden = true;
-        return true;
-      }
-      if (!response.ok) throw new Error(`the server answered ${response.status}`);
-      boards = await response.json();
-      // A 200 carrying JSON that is not an array — a proxy's error shape, say — passed both
-      // checks above and then threw `boards is not iterable` out of this function, leaving a
-      // raw TypeError over a blank canvas with the library still hidden.
-      if (!Array.isArray(boards)) throw new Error('that server did not answer with a board list');
-    } catch (e) {
-      return false;
-    }
-    const list = document.getElementById('velm-boards');
-    if (boards.length === 0) {
-      library.querySelector('p.sub').textContent =
-        'This server is not holding any boards yet.';
-    }
-    for (const board of boards) {
-      const link = document.createElement('a');
-      link.href = `?board=${encodeURIComponent(board.id)}${token ? `&token=${encodeURIComponent(token)}` : ''}`;
-      link.innerHTML = '<strong></strong><span></span>';
-      link.querySelector('strong').textContent = board.title || board.id;
-      link.querySelector('span').textContent = `${board.items} items`;
-      list.append(link);
-    }
-    library.querySelector('.note').textContent =
-      'Your boards live on your own server and are never uploaded anywhere else. ' +
-      'A board opened from this list can be edited, and every change is pushed to your server ' +
-      'as it is made. A tab can be closed by the operating system with no warning, so nothing ' +
-      'is ever held here waiting to be saved.';
-    document.getElementById('canvas').hidden = true;
-    status.hidden = true;
-    library.hidden = false;
-    return true;
-  }
-
-  try {
-    await init();
-
-    // Three ways in, in order of how specific they are.
-    //
-    //   ?board=<id>   a board on a velmd server
-    //   (nothing)     the server's board list, if there is a server
-    //   board.bin     a static export beside the page, which is the development route
-    const id = params.get('board');
-    if (!id && await showLibrary()) {
-      // The list is up; nothing to render.
-    } else {
-      const boardUrl = id ? withAuth(`/api/v1/boards/${encodeURIComponent(id)}/snapshot`) : './board.bin';
-      const blobBase = id ? '/api/v1/blobs/' : './blobs/';
-      // The token goes *after* the hash, so it is a suffix rather than part of the base.
-      const blobSuffix = (id && token) ? `?token=${encodeURIComponent(token)}` : '';
-      velm.start('canvas', boardUrl, blobBase, blobSuffix);
-
-      // The bar: back to the board list, the board's name, zoom in / out / fit.
-      // It gates its own controls on what the wasm module actually exports, so a build
-      // without `zoom_by`/`fit_board` draws no zoom cluster and binds no keys — a key that
-      // silently does nothing is the same broken promise as a button that does.
-      const { mountChrome } = await import('./chrome.js');
-      mountChrome(velm, {
-        canvas: document.getElementById('canvas'),
-        boardId: id,
-        boardTitle: null,
-        token,
-      });
-
-      // ⚠ **The editing interface, and only when this board can actually be edited.**
-      //
-      // `can_edit()` answers false for a static `./board.bin` — a page with no server behind
-      // it has nowhere to push to, and a toolbar whose effects would live and die in the tab
-      // is a promise this client must not make. That is the house rule about never describing
-      // a gesture the user cannot perform, applied to a whole interface rather than a button.
-      //
-      // Both mounts gate every one of their own controls on `typeof mod.fn === 'function'`
-      // too, so a wasm build missing an export draws that control disabled with a tooltip
-      // rather than throwing when it is pressed.
-      // ⚠ **Waited for, not asked immediately.** `start` hands off to an async boot, so the
-      // viewer does not exist yet on the line after it — and every one of these exports
-      // answers its *fallback* when it cannot borrow a viewer. `can_edit()` would say `false`
-      // for a board that is perfectly editable, and the whole interface would silently not
-      // appear. That is the third time today an export's "not ready" and its "no" have been
-      // the same value; `camera_report() === 'none'` is the readiness signal the perf fixture
-      // already uses, so it is the one used here.
-      for (let i = 0; i < 200 && velm.camera_report() === 'none'; i++) {
-        await new Promise(r => setTimeout(r, 50));
-      }
-      // ⚠ `can_edit()` answers `"wait"` while a frame holds the viewer, which is most of
-      // every 16ms — so it is *polled* until it says yes or no. Asking once got a coin flip
-      // and silently drew no toolbar on a board that was perfectly editable.
-      let editable = 'wait';
-      for (let i = 0; i < 100 && editable === 'wait'; i++) {
-        editable = typeof velm.can_edit === 'function' ? velm.can_edit() : 'no';
-        if (editable === 'wait') await new Promise(r => setTimeout(r, 20));
-      }
-      if (editable === 'yes') {
-        const canvas = document.getElementById('canvas');
-        // ⚠ **Before the toolbar, because the toolbar is given its picker.** A picture is
-        // the one entry in *More* that is not a mode: it arrives from the system file
-        // dialog rather than from a gesture on the board. `mountPictures` answers `null`
-        // when there is nowhere to upload to — a static `board.bin` — and the Image tool
-        // then says what it has always said instead of offering a dialog that cannot finish.
-        //
-        // It also takes ⌘V and a dropped file, which is why it mounts even though the only
-        // control that names it lives in the toolbar.
-        const { mountPictures } = await import('./pictures.js');
-        const pictures = mountPictures(velm, { canvas, blobBase, blobSuffix });
-        const { mountTools } = await import('./tools.js');
-        mountTools(velm, {
-          canvas,
-          onPickPicture: pictures ? () => pictures.pick() : undefined,
-        });
-        const { mountInspector } = await import('./inspect.js');
-        mountInspector(velm, { canvas });
-      }
-
-      // Find on the board. ⚠ **Outside the `editable` gate on purpose**: searching is a read,
-      // and a read-only board — the static `./board.bin` route, which is the one anybody can
-      // publish — is exactly where it is wanted most. Mounted last so that tools.js's capture
-      // keydown registers first, which is what makes Escape a ladder rather than a race: find
-      // stands down when `defaultPrevented` is already set.
-      const { mountFind } = await import('./find.js');
-      mountFind(velm, { canvas: document.getElementById('canvas') });
-
-      // A gesture fixture, on request. `?selftest=touch` drives real PointerEvents at the
-      // real canvas and reports what the camera did — the only honest check of an input
-      // path, and the only one that can be run on the iPad by the person holding it.
-      if (params.get('selftest') === 'perf') {
-        for (let i = 0; i < 200 && velm.camera_report() === 'none'; i++) {
-          await new Promise(r => setTimeout(r, 50));
-        }
-        const { runPerfFixture } = await import('./selftest.js');
-        await runPerfFixture(velm);
-      }
-      if (params.get('selftest') === 'edit') {
-        for (let i = 0; i < 200 && velm.camera_report() === 'none'; i++) {
-          await new Promise(r => setTimeout(r, 50));
-        }
-        const { runEditFixture } = await import('./selftest.js');
-        await runEditFixture(velm, document.getElementById('canvas'));
-      }
-      if (params.get('selftest') === 'touch') {
-        const { runTouchFixture } = await import('./selftest.js');
-        // Wait for the board: the fixture reads the camera, and before boot resolves there
-        // is not one. Polling beats a fixed delay — a slow first paint would make a fixed
-        // delay report a failure that is really a race.
-        for (let i = 0; i < 200 && velm.camera_report() === 'none'; i++) {
-          await new Promise(r => setTimeout(r, 50));
-        }
-        runTouchFixture(velm, document.getElementById('canvas'));
-      }
-    }
-  } catch (e) {
-    // A wasm failure that only reaches the console is invisible to anyone on a tablet.
-    fail(String(e));
-  }
-</script>
+<!-- The boot line: the wasm writes its steps here, `status.js` presents them as designed
+     states. "Starting…" is replaced within a frame of the module loading. -->
+<div id="velm-status" role="status">Starting…</div>
+<!-- The boot is `viewer.js`: one board, standalone or as a tab of the Velm shell. A page with
+     no board named goes to the library (`boards.html`); the board list that used to live in
+     this file was read-only and is gone. -->
+<script type="module" src="viewer.js"></script>

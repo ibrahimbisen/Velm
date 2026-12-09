@@ -77,7 +77,9 @@
 //   - **Escape.** `chrome.js` binds it to *leave the board*. Closing a menu with Escape must
 //     not navigate the reader off the page, so this file listens in the **capture** phase and
 //     calls `stopPropagation` **only while a menu or a popover is open**. Every other Escape
-//     still reaches `chrome.js` untouched.
+//     still reaches `chrome.js` untouched. The board's own Escape — the desktop's ladder,
+//     `velm_escape` — runs in the **bubble** phase after `chrome.js`'s handler, which leaves
+//     the board only when its capture pass found nothing selected, armed or being typed.
 //   - **The bar and the bar.** `chrome.js` sits top-left and the palette sits left-centre.
 //     The floating selection bar is clamped clear of both, measured from their live
 //     `getBoundingClientRect()` rather than from constants — a floating toolbar underneath
@@ -85,6 +87,7 @@
 //     the desktop.
 
 import { ICONS, svg } from './icons.js';
+import { shortcutLabel } from './chrome.js';
 
 const STYLE_ID = 'velm-tools-style';
 
@@ -189,8 +192,8 @@ const ROWS = {
     via: [['export_board', () => 'csv']],
     download: { name: 'board.csv', media: 'text/csv;charset=utf-8' },
   },
-  duplicate: { label: 'Duplicate', via: [['duplicate_selection']] },
-  delete: { label: 'Delete', via: [['delete_selection']], danger: true },
+  duplicate: { label: 'Duplicate', icon: 'duplicate', via: [['duplicate_selection']] },
+  delete: { label: 'Delete', icon: 'trash', via: [['delete_selection']], danger: true },
   // ⚠ Two routes, in the order the crate on disk actually answers. `style.rs` takes the four
   // reordering verbs as externally-tagged `Transform` — a bare JSON string — and only falls
   // back to the flat export the original contract named. Neither is guessed: the first is
@@ -208,13 +211,22 @@ const ROWS = {
   // edit `apply_style` lets reach a locked item, because otherwise locking is a one-way door.
   lock: {
     label: 'Lock',
+    icon: 'lock',
     via: [['style_selection', () => JSON.stringify({ locked: true })], ['lock_selection', () => true]],
   },
   unlock: {
     label: 'Unlock',
+    icon: 'unlock',
     via: [['style_selection', () => JSON.stringify({ locked: false })], ['lock_selection', () => false]],
   },
   selectAll: { label: 'Select all', via: [['select_all']] },
+  // ⚠ The three rows below run no wasm verb of the ordinary shape, so they carry no `via`
+  // and `buildMenu` answers them itself. *Export…* opens `web/export.js`'s dialog, which can
+  // say whether it exports the board or the selection; the two switches are the desktop's
+  // View ▸ *Align objects* and *Snap to grid*, ticked rows rather than verbs.
+  export: { label: 'Export…', door: 'export' },
+  alignObjects: { label: 'Align objects', toggle: 'align' },
+  snapToGrid: { label: 'Snap to grid', toggle: 'grid' },
 };
 
 /// Which rows a target gets. Pure, and the single definition — the DOM equivalent of
@@ -229,13 +241,22 @@ const ROWS = {
 /// means one of them is always greyed out — noise, on a menu this short. A **mixed**
 /// selection is the exception it names: neither label is the whole truth there, so both
 /// rows are offered.
-export function menuRows(target, summary) {
+///
+/// `options` says what the page has beyond the wasm verbs: `exporter` — `web/export.js`'s
+/// dialog is mounted — and `snapping` — the build has the two snapping switches.
+export function menuRows(target, summary, { exporter = false, snapping = false } = {}) {
   if (target === 'canvas') {
-    // ⚠ Export is a **canvas** verb, not a selection one, and the asymmetry is deliberate:
-    // both formats emit `Scope::Board`, so offering them over a selection would promise a
-    // partial export this door does not make. The desktop reaches selection-scoped export
-    // through a menu that can say which it is doing; this one cannot, so it does one thing.
-    return ['paste', 'sep', 'exportSvg', 'exportCsv', 'sep', 'selectAll'];
+    // ⚠ The two download rows are a **canvas** verb, not a selection one: both formats emit
+    // `Scope::Board`, so offering them over a selection would promise a partial export they
+    // do not make. The export dialog can say which it is doing, so when it is on the page
+    // one *Export…* row replaces both, here and on the selection menu.
+    const out = ['paste', 'sep'];
+    out.push(...(exporter ? ['export'] : ['exportSvg', 'exportCsv']));
+    out.push('sep', 'selectAll');
+    // The desktop keeps these two under View; this page has no View menu, and the canvas
+    // menu is where the board's own settings already live on the desktop (its grid).
+    if (snapping) out.push('sep', 'alignObjects', 'snapToGrid');
+    return out;
   }
   const out = ['cut', 'copy', 'duplicate', 'delete', 'sep', 'front', 'back', 'sep'];
   const locked = summary && summary.locked ? summary.locked : { state: 'absent' };
@@ -246,6 +267,7 @@ export function menuRows(target, summary) {
   } else {
     out.push('lock');
   }
+  if (exporter) out.push('sep', 'export');
   out.push('sep', 'selectAll');
   return out;
 }
@@ -318,6 +340,50 @@ const SWATCHES = [
   ['#E65B58', '#E87B1F', '#E3B50B', '#1F7A55', '#00A38C', '#6FD6E6', '#376FF5', '#C23A8E'],
 ];
 
+/// The tools whose palette button also opens a picker beside the palette —
+/// `vellum_ui::Tool::flyout`. A click on one arms the tool **and** toggles its picker, which
+/// is Miro's behaviour and the desktop's: a separate hit target for a chevron would be a
+/// 6px one. A shortcut letter arms the tool and opens nothing, as there.
+const FLYOUT_TOOLS = new Set(['sticky', 'shape', 'pen', 'eraser']);
+
+/// The shape picker's icon box in CSS pixels — `toolbar::shape_tile`'s 30px tile less its
+/// 7px inset — and the stroke the desktop draws it with (`widgets::ICON_STROKE`).
+const SHAPE_ICON = 16;
+const ICON_STROKE = 1.5;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/// The arrow keys' steps, in board units: `app.rs`'s `NUDGE`, and `COARSE_NUDGE` under ⇧.
+const NUDGE = 1;
+const COARSE_NUDGE = 10;
+const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+
+/// The chords the board answers — `vellum_ui::Command::shortcut`, chord for chord — keyed by
+/// the menu row each one runs, so a row prints a key only when that key really runs it. This
+/// file binds all but three: Cut, Copy and Paste arrive as the browser's `cut`, `copy` and
+/// `paste` events, which `pictures.js` answers (`onBoardKey` says why they are not keys here).
+const ROW_KEYS = {
+  cut: 'Mod+X',
+  copy: 'Mod+C',
+  paste: 'Mod+V',
+  duplicate: 'Mod+D',
+  delete: 'Delete',
+  front: 'Mod+Shift+]',
+  back: 'Mod+Shift+[',
+  lock: 'Mod+Shift+L',
+  unlock: 'Mod+Alt+L',
+  selectAll: 'Mod+A',
+};
+
+/// Where *Align objects* and *Snap to grid* are remembered between visits. A preference, as
+/// on the desktop — set before any board is open — and not a property of a board.
+const SNAP_KEY = 'velm.snapping';
+
+/// ⌘ on a Mac and Ctrl elsewhere: the modifier that suspends snapping for the length of a
+/// drag. The desktop reads the platform's *super* key, which off a Mac is the Windows key —
+/// one a browser page cannot hold down, because the system takes it — so Ctrl stands in.
+const IS_MAC = typeof navigator !== 'undefined'
+  && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
+
 // ---------------------------------------------------------------------------------------
 // Icons — line drawings on a 20 grid, 1.5px stroke, square caps.
 // ---------------------------------------------------------------------------------------
@@ -341,24 +407,27 @@ const SWATCHES = [
 // Style
 // ---------------------------------------------------------------------------------------
 //
-// `chrome.js`'s tokens exactly — `#22282C`, `#656D73`, `#E2E7EA`, `#F2F5F6`, `#E9EEF0`,
-// `#8B959B`, `#6FD6E6`, `#00A38C`. Not `theme.rs`'s, for the reason that file gives: this
-// design draws its structure with hairlines, so two nearly identical hairlines on one screen
-// read as a mistake rather than as a system. There is no `prefers-color-scheme` block, for
-// the same reason there is none there: the page has none, and light mode is the decision.
+// Every colour, size, radius and duration is a `var(--velm-*)` from `web/tokens.css` — the
+// one file in web/ that spells a colour — so the palette, the undo pair, the selection bar
+// and the menus wear the same island as `chrome.js`'s, in light and in dark, and follow the
+// host app's accent. Add a token there rather than a literal here.
 
 const CSS = `
+/* ── The island: one material for every surface this file floats over the board ── */
 .velm-tools,
-.velm-tools-undo,
 .velm-tools-bar,
 .velm-tools-menu,
 .velm-tools-pop {
-  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-  color: #22282C;
-  background: #fff;
-  border: 1px solid #E2E7EA;
-  border-radius: 10px;
-  box-shadow: 0 1px 2px rgba(26, 29, 31, .06), 0 2px 8px rgba(26, 29, 31, .08);
+  box-sizing: border-box;
+  border-radius: var(--velm-radius-lg);
+  background: var(--velm-float);
+  /* A ring rather than a border, so an island is exactly its controls plus padding and lines
+     up with chrome.js's to the pixel. */
+  box-shadow: 0 0 0 1px var(--velm-edge), inset 0 1px 0 var(--velm-highlight),
+    var(--velm-shadow-float);
+  color: var(--velm-text);
+  font: var(--velm-weight-regular) var(--velm-size-body)/var(--velm-leading) var(--velm-font-sans);
+  -webkit-font-smoothing: antialiased;
   -webkit-user-select: none;
   user-select: none;
 }
@@ -370,60 +439,54 @@ const CSS = `
    when the user meant to zoom. Every rule below that takes it back names a control. */
 .velm-tools {
   position: fixed;
-  left: max(12px, env(safe-area-inset-left));
+  left: max(var(--velm-inset), env(safe-area-inset-left));
   top: 50%;
   transform: translateY(-50%);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
-  padding: 4px;
+  gap: var(--velm-island-gap);
+  padding: var(--velm-island-pad);
   pointer-events: none;
-  /* ⚠ A short window must not put the last tool under the bottom edge. Ten 44px targets and
-     four rules is ~470px, which does not fit a phone held in landscape — and the obvious fix,
-     making the column scroll, does not work on the surface it is needed for: this container
-     is pointer-events: none so a finger cannot grab it to scroll, and giving it back the
-     pointer is what makes the palette eat the board. So it **wraps into a second column**
-     instead, which keeps every target at 44 and every tool reachable with no gesture at all.
-     The selection bar measures the palette's live rectangle rather than a constant width,
-     which is what makes the wrapped column something it already knows how to avoid. */
+  /* ⚠ A short window must not put the last tool under the bottom edge, and the obvious fix —
+     making the column scroll — does not work on the surface it is needed for: this container
+     is pointer-events: none so a finger cannot grab it to scroll. So it **wraps into a second
+     column** instead, which keeps every target full size and every tool reachable with no
+     gesture at all. The selection bar measures the palette's live rectangle, which is what
+     makes the wrapped column something it already knows how to avoid. Undo and redo are the
+     column's last group now, so the only room kept is a band above and below as tall as the
+     board island, which the centred column must clear. */
   flex-wrap: wrap;
-  max-height: calc(100vh - 128px);
+  max-height: calc(100vh - 2 * (var(--velm-inset) + var(--velm-control)
+    + 2 * var(--velm-island-pad) + var(--velm-island-gap)));
 }
 
-/* The undo pair, detached below the column — docs/04-ui-reference.md §1's own layout. */
-.velm-tools-undo {
-  position: fixed;
-  left: max(12px, env(safe-area-inset-left));
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 4px;
-  pointer-events: none;
-}
-
+/* ── A control ── */
 .velm-tools-btn {
   pointer-events: auto;
   appearance: none;
   -webkit-appearance: none;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  /* 44px, Apple's own minimum. The desktop's controls are 32pt because they are aimed with
-     a mouse; the design doc's "no oversized whitespace" is about layout, not hit targets. */
-  min-width: 44px;
-  height: 44px;
+  gap: var(--velm-space-1);
+  /* 32px for a mouse, 44 — Apple's minimum — under a finger: tokens.css switches
+     --velm-control on (pointer: coarse), so no rule here has to. */
+  min-width: var(--velm-control);
+  height: var(--velm-control);
   flex: none;
   padding: 0;
   margin: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--velm-radius-sm);
   background: transparent;
-  color: inherit;
+  color: var(--velm-text-secondary);
   font: inherit;
-  cursor: pointer;
-  transition: background-color 120ms ease-out;
+  cursor: default;
+  transition-property: background-color, color, scale;
+  transition-duration: var(--velm-duration-fast);
+  transition-timing-function: var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
@@ -432,35 +495,35 @@ const CSS = `
    something else is tapped, so the palette shows a tool as pointed-at that nothing is
    pointing at, next to the one that is genuinely active. */
 @media (hover: hover) {
-  .velm-tools-btn:hover { background: #F2F5F6; }
-  .velm-tools-btn[disabled]:hover { background: transparent; }
+  .velm-tools-btn:hover:not([disabled]) { background: var(--velm-hover); color: var(--velm-text); }
 }
-.velm-tools-btn:active { background: #E9EEF0; }
-.velm-tools-btn:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-tools-btn[disabled] { color: #8B959B; cursor: default; }
+.velm-tools-btn:active:not([disabled]) { background: var(--velm-pressed); scale: 0.96; }
+/* The accent ring, measured in tokens.css: >= 3.4:1 against every surface it can land on. */
+.velm-tools-btn:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
+.velm-tools-btn[disabled] { color: var(--velm-text-dim); }
 
-/* The active tool, tinted rather than recoloured. §1's own description of Miro's palette,
-   and the one place the accent is allowed on this surface: it means *the active tool*. */
-.velm-tools-btn[aria-pressed='true'] { background: rgba(0, 163, 140, .12); color: #007A69; }
+/* The active tool, tinted rather than recoloured — §1's own description of Miro's palette,
+   and the one place the accent is allowed on this surface: it means *the active tool*.
+   Accent text on the accent tint measures 4.99:1 light, 4.70:1 dark. */
+.velm-tools-btn[aria-pressed='true'] { background: var(--velm-selected); color: var(--velm-accent-text); }
 @media (hover: hover) {
-  .velm-tools-btn[aria-pressed='true']:hover { background: rgba(0, 163, 140, .18); }
+  .velm-tools-btn[aria-pressed='true']:hover { background: var(--velm-accent-strong); color: var(--velm-accent-text); }
 }
 
-.velm-tools-btn svg { display: block; width: 20px; height: 20px; flex: none; }
+.velm-tools-btn svg { display: block; width: var(--velm-icon); height: var(--velm-icon); flex: none; }
 
 .velm-tools-rule {
   flex: none;
-  width: 20px;
+  width: 16px;
   height: 1px;
-  margin: 2px 0;
-  background: #E2E7EA;
+  margin: var(--velm-space-1) 0;
+  background: var(--velm-border-strong);
   pointer-events: none;
 }
 
-/* The floating selection bar. Opaque, like the menu and for the same reason: §3a's
-   *legibility wins over the material, every time*, plus the performance clause — a
-   backdrop-filter is a second full-screen composite every frame in the tab this port is
-   already worst at. The desktop's is glass because the desktop has a blur budget. */
+/* ── The floating selection bar. Opaque, like every island here: §3a's *legibility wins
+   over the material*, plus the performance clause — a backdrop-filter is a second
+   composite of the board on every frame, in the tab this port is already worst at. ── */
 .velm-tools-bar {
   position: fixed;
   left: 0;
@@ -469,7 +532,7 @@ const CSS = `
   align-items: center;
   /* 6, the desktop's own number since the user asked for "more whitespace". */
   gap: 6px;
-  padding: 4px;
+  padding: var(--velm-island-pad);
   pointer-events: none;
 }
 .velm-tools-bar[hidden] { display: none; }
@@ -477,143 +540,360 @@ const CSS = `
 .velm-tools-bar-rule {
   flex: none;
   width: 1px;
-  height: 20px;
-  background: #E2E7EA;
+  height: 16px;
+  background: var(--velm-border-strong);
 }
 
 /* A colour control shows the colour. A swatch is the whole content of the choice — the
    argument CLAUDE.md feedback 24 makes about the accent picker, one level down. */
 .velm-tools-swatch {
   pointer-events: none;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  border: 1px solid rgba(26, 29, 31, .18);
+  position: relative;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--velm-radius-pill);
   /* The chequer behind a translucent colour, so alpha is visible rather than merely stored.
      Two gradients rather than an image, so nothing is fetched. */
+  background-color: var(--velm-surface);
   background-image:
-    linear-gradient(45deg, #DDE3E6 25%, transparent 25%, transparent 75%, #DDE3E6 75%),
-    linear-gradient(45deg, #DDE3E6 25%, transparent 25%, transparent 75%, #DDE3E6 75%);
+    linear-gradient(45deg, var(--velm-border-strong) 25%, transparent 25%, transparent 75%, var(--velm-border-strong) 75%),
+    linear-gradient(45deg, var(--velm-border-strong) 25%, transparent 25%, transparent 75%, var(--velm-border-strong) 75%);
   background-size: 8px 8px;
   background-position: 0 0, 4px 4px;
   box-sizing: border-box;
+}
+/* The ring sits *over* the colour, so a white swatch on a white island and a black one on a
+   dark island both keep an edge. */
+.velm-tools-swatch::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--velm-border-strong);
 }
 .velm-tools-swatch i {
   display: block;
   width: 100%;
   height: 100%;
-  border-radius: 50%;
+  border-radius: inherit;
 }
 /* "Mixed", and "nothing here has one". Drawn as a diagonal rather than left blank, because a
    blank swatch and a white one are the same picture. */
 .velm-tools-swatch[data-state='mixed'] i {
-  background-image: linear-gradient(135deg, #fff 0 45%, #8B959B 45% 55%, #1A1D1F 55%);
+  background-image: linear-gradient(135deg, var(--velm-surface) 0 45%, var(--velm-text-dim) 45% 55%, var(--velm-text) 55%);
 }
 
-/* Menus and popovers. Above everything else this file draws, so a menu opened over the bar
-   is not covered by the bar it was opened from. */
+/* ── Menus and popovers: chrome.js's menu, row for row. Above everything else this file
+   draws, so a menu opened over the bar is not covered by the bar it was opened from. ── */
 .velm-tools-menu,
 .velm-tools-pop {
   position: fixed;
   left: 0;
   top: 0;
-  z-index: 3;
-  padding: 4px;
-  min-width: 180px;
-  max-width: min(280px, calc(100vw - 24px));
+  z-index: var(--velm-layer-menu);
+  padding: var(--velm-island-pad);
+  min-width: 200px;
+  max-width: min(300px, calc(100vw - 16px));
+  box-shadow: 0 0 0 1px var(--velm-edge), inset 0 1px 0 var(--velm-highlight),
+    var(--velm-shadow-menu);
+  animation: velm-tools-in var(--velm-duration) var(--velm-ease-out);
 }
 .velm-tools-pop { min-width: 0; }
 .velm-tools-menu[hidden],
 .velm-tools-pop[hidden] { display: none; }
+@keyframes velm-tools-in { from { opacity: 0; scale: 0.97; } }
 
 .velm-tools-row {
   appearance: none;
   -webkit-appearance: none;
   display: flex;
   align-items: center;
+  gap: var(--velm-space-2);
   width: 100%;
-  /* 44 here too. A menu row is the control a finger is most likely to miss, because the
-     rows are stacked and the neighbour does something else. */
-  min-height: 44px;
+  /* 32 for a mouse, 44 under a finger: a menu row is the control a finger is most likely to
+     miss, because the rows are stacked and the neighbour does something else. */
+  min-height: var(--velm-row);
   box-sizing: border-box;
-  padding: 0 12px;
+  padding: 0 var(--velm-space-2);
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--velm-radius-sm);
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms ease-out;
+  white-space: nowrap;
+  cursor: default;
+  transition: background-color var(--velm-duration-fast) var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
 @media (hover: hover) {
-  .velm-tools-row:hover { background: #F2F5F6; }
-  .velm-tools-row[disabled]:hover { background: transparent; }
+  .velm-tools-row:hover:not([disabled]) { background: var(--velm-hover); }
 }
-.velm-tools-row:active { background: #E9EEF0; }
-.velm-tools-row:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-tools-row[disabled] { color: #8B959B; cursor: default; }
-/* Destructive, and only destructive. Since the accent moved to teal, nothing else in the
-   light interface is red — feedback 22 split those roles on purpose, because delete used to
-   look like selected. */
-.velm-tools-row[data-danger='true']:not([disabled]) { color: #C6423F; }
+.velm-tools-row:active:not([disabled]) { background: var(--velm-pressed); }
+/* A menu row shows keyboard focus the way Open Bot Code's menus do: as a filled row, one step
+   deeper than hover, not as a ring around a field. */
+.velm-tools-row:focus-visible { outline: none; background: var(--velm-pressed); }
+.velm-tools-row[disabled] { color: var(--velm-text-dim); }
+/* Destructive, and only destructive — feedback 22 split red from the accent on purpose,
+   because delete used to look like selected. */
+.velm-tools-row[data-danger='true']:not([disabled]) { color: var(--velm-danger-text); }
+@media (hover: hover) {
+  .velm-tools-row[data-danger='true']:hover:not([disabled]) { background: var(--velm-danger-soft); }
+}
 
-.velm-tools-row-icon { flex: none; display: inline-flex; margin-right: 8px; }
-.velm-tools-row-icon svg { display: block; width: 20px; height: 20px; }
+.velm-tools-row-icon { flex: none; display: inline-flex; color: var(--velm-text-muted); }
+.velm-tools-row-icon svg { display: block; width: var(--velm-icon-sm); height: var(--velm-icon-sm); }
+.velm-tools-row:hover .velm-tools-row-icon { color: var(--velm-text); }
+.velm-tools-row[data-danger='true'] .velm-tools-row-icon { color: inherit; }
+.velm-tools-row-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The shortcut, for a chord that is really bound: muted, never accented, in the interface
+   face so ⌘ and ⇧ share the label's baseline. */
+.velm-tools-row-key {
+  flex: none;
+  margin-left: auto;
+  padding-left: var(--velm-space-4);
+  color: var(--velm-text-muted);
+  font: inherit;
+  font-size: var(--velm-size-meta);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
 
 .velm-tools-sep {
+  /* A span in the DOM: without this its height is ignored and it renders as a blank line. */
+  display: block;
+  flex: none;
   height: 1px;
-  margin: 4px 8px;
-  background: #E2E7EA;
+  margin: var(--velm-space-1) calc(var(--velm-island-pad) * -1);
+  background: var(--velm-border);
 }
 
-.velm-tools-pop-body { padding: 6px; }
-.velm-tools-grid { display: grid; grid-template-columns: repeat(8, 32px); gap: 4px; }
+.velm-tools-pop-body { display: flex; flex-direction: column; gap: 1px; padding: var(--velm-space-1); }
+.velm-tools-grid { display: grid; grid-template-columns: repeat(8, 28px); gap: var(--velm-space-1); }
 .velm-tools-chip {
   appearance: none;
   -webkit-appearance: none;
-  width: 32px;
-  height: 32px;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  border: 1px solid rgba(26, 29, 31, .14);
-  border-radius: 6px;
-  cursor: pointer;
+  border: 0;
+  border-radius: var(--velm-radius-xs);
+  /* Inset, over the colour: the chip's own colour is board content and arrives inline. */
+  box-shadow: inset 0 0 0 1px var(--velm-border-strong);
+  cursor: default;
+  transition: scale var(--velm-duration-fast) var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
-.velm-tools-chip:focus-visible { outline: 2px solid #6FD6E6; outline-offset: 1px; }
+@media (hover: hover) {
+  .velm-tools-chip:hover { scale: 1.08; }
+}
+.velm-tools-chip:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 2px; }
+.velm-tools-grid + .velm-tools-row { margin-top: var(--velm-space-2); }
 
 .velm-tools-field {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 2px 2px;
-  color: #656D73;
-  font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  gap: var(--velm-space-2);
+  padding: var(--velm-space-2) var(--velm-space-1) var(--velm-space-1);
+  color: var(--velm-text-muted);
+  font-size: var(--velm-size-meta);
 }
-.velm-tools-field input[type='range'] { flex: 1 1 auto; min-width: 120px; accent-color: #00A38C; }
+.velm-tools-field input[type='range'] { flex: 1 1 auto; min-width: 120px; accent-color: var(--velm-accent); }
+.velm-tools-field input[type='range']:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 2px; border-radius: var(--velm-radius-xs); }
 .velm-tools-field output {
   flex: none;
   min-width: 4.5ch;
   text-align: right;
+  color: var(--velm-text);
   /* §3: monospace for anything numeric, tabular figures so the digits do not jitter while
      a slider is being dragged. */
-  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: var(--velm-size-meta)/1.4 var(--velm-font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .velm-tools-btn, .velm-tools-row { transition: none; }
+@media (pointer: coarse) {
+  .velm-tools-grid { grid-template-columns: repeat(8, 36px); }
+  .velm-tools-chip { width: 36px; height: 36px; }
 }
+@media (prefers-reduced-motion: reduce) {
+  .velm-tools-btn:active:not([disabled]) { scale: none; }
+  .velm-tools-chip:hover { scale: none; }
+}
+`;
+
+// ⚠ **Structural, and VH's to take over.** The tool flyouts, the menu's tick and the More
+// list's active row, written so they are usable before the visual pass reaches them: every
+// value is a `var(--velm-*)` or a size, none is a colour. Fold it into `CSS` whenever — the
+// class list is in `docs/embed/coordination.md` (VF1 15:52) and `docs/embed/vf1.md`.
+const FLYOUT_CSS = `
+.velm-tools-pop[data-flyout] { max-width: min(340px, calc(100vw - 16px)); }
+.velm-tools-pop[data-flyout] .velm-tools-pop-body { gap: var(--velm-space-1); }
+.velm-tools-section {
+  margin: var(--velm-space-3) 0 var(--velm-space-1);
+  color: var(--velm-text-muted);
+  font-size: var(--velm-size-caption);
+  font-weight: var(--velm-weight-semibold);
+  letter-spacing: var(--velm-tracking-caps);
+  text-transform: uppercase;
+}
+.velm-tools-section:first-child { margin-top: 0; }
+.velm-tools-seg {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+}
+.velm-tools-seg-btn {
+  pointer-events: auto;
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 1 1 0;
+  min-height: var(--velm-control-sm);
+  padding: 0 var(--velm-space-2);
+  border: 0;
+  border-radius: var(--velm-radius-xs);
+  background: transparent;
+  color: var(--velm-text-secondary);
+  font: inherit;
+  cursor: default;
+  touch-action: manipulation;
+}
+.velm-tools-seg-btn[aria-pressed='true'] {
+  /* The chosen segment, raised out of the well: one look with the inspector's and export's. */
+  background: var(--velm-surface-raised);
+  color: var(--velm-text);
+  box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
+}
+.velm-tools-seg-btn:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
+.velm-tools-hint {
+  max-width: 34ch;
+  margin-top: var(--velm-space-1);
+  color: var(--velm-text-muted);
+  font-size: var(--velm-size-meta);
+  line-height: var(--velm-leading);
+  white-space: normal;
+}
+.velm-tools-widths { display: flex; gap: var(--velm-space-1); }
+.velm-tools-width,
+.velm-tools-shape {
+  pointer-events: auto;
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* On the control scale: 28px under a mouse, 44px under a finger. */
+  width: var(--velm-control-sm);
+  height: var(--velm-control-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--velm-radius-sm);
+  background: transparent;
+  color: var(--velm-text);
+  cursor: default;
+  touch-action: manipulation;
+}
+.velm-tools-width i { display: block; flex: none; border-radius: var(--velm-radius-pill); background: currentColor; }
+@media (hover: hover) {
+  .velm-tools-width:hover,
+  .velm-tools-shape:hover { background: var(--velm-hover); }
+}
+/* Chosen reads the way the palette's armed tool does: the accent tint and an accent glyph. */
+.velm-tools-width[aria-pressed='true'],
+.velm-tools-shape[aria-pressed='true'] {
+  background: var(--velm-selected);
+  color: var(--velm-accent-text);
+}
+.velm-tools-width:focus-visible,
+.velm-tools-shape:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
+.velm-tools-shapes { display: grid; grid-template-columns: repeat(8, var(--velm-control-sm)); gap: 2px; }
+.velm-tools-shape svg { display: block; overflow: visible; }
+.velm-tools-search {
+  pointer-events: auto;
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--velm-control);
+  padding: 0 var(--velm-space-2);
+  border: 0;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+  color: var(--velm-text);
+  font: inherit;
+}
+.velm-tools-searchbox {
+  display: flex;
+  align-items: center;
+  gap: var(--velm-space-1);
+  box-sizing: border-box;
+  height: var(--velm-control);
+  padding: 0 var(--velm-space-2);
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+  color: var(--velm-text-dim);
+}
+.velm-tools-searchbox svg { display: block; flex: none; width: var(--velm-icon-sm); height: var(--velm-icon-sm); }
+.velm-tools-searchbox:focus-within { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
+.velm-tools-searchbox .velm-tools-search { flex: 1 1 auto; min-width: 0; height: 100%; padding: 0; background: transparent; outline: none; }
+.velm-tools-search::placeholder { color: var(--velm-text-dim); }
+/* The clear button as the library's: a thin cross in the muted ink, not the platform's bold
+   white one. A mask, so the colour is the token's. */
+.velm-tools-search::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-left: var(--velm-space-1);
+  background: var(--velm-text-muted);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.6' stroke-linecap='round'%3E%3Cpath d='M7 7l10 10M17 7L7 17'/%3E%3C/svg%3E") center/contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.6' stroke-linecap='round'%3E%3Cpath d='M7 7l10 10M17 7L7 17'/%3E%3C/svg%3E") center/contain no-repeat;
+  cursor: default;
+}
+@media (hover: hover) {
+  .velm-tools-search::-webkit-search-cancel-button:hover { background: var(--velm-text); }
+}
+.velm-tools-empty { padding: var(--velm-space-3) 0; color: var(--velm-text-dim); }
+.velm-tools-grid[data-columns='2'] { grid-template-columns: repeat(2, 44px); }
+.velm-tools-grid[data-columns='2'] .velm-tools-chip { width: 44px; height: 44px; }
+.velm-tools-pop[data-flyout='pen'] .velm-tools-grid { grid-template-columns: repeat(8, 24px); }
+.velm-tools-pop[data-flyout='pen'] .velm-tools-chip { width: 24px; height: 24px; }
+@media (pointer: coarse) {
+  /* Six 44px cells fit the flyout's width; eight do not. Pen chips grow to the palette's
+     touch size rather than staying 24px under a finger. */
+  .velm-tools-shapes { grid-template-columns: repeat(6, var(--velm-control-sm)); }
+  .velm-tools-pop[data-flyout='pen'] .velm-tools-grid { grid-template-columns: repeat(8, 36px); }
+  .velm-tools-pop[data-flyout='pen'] .velm-tools-chip { width: 36px; height: 36px; }
+}
+.velm-tools-chip[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 1px var(--velm-border-strong), 0 0 0 2px var(--velm-accent);
+}
+.velm-tools-shape[hidden],
+.velm-tools-shapes[hidden],
+.velm-tools-section[hidden],
+.velm-tools-empty[hidden] { display: none; }
+/* A menu row's leading column is reserved on every row, so the labels share one edge — the
+   desktop's tick column. A ticked switch draws its tick there, as geometry. */
+.velm-tools-row-icon { min-width: var(--velm-icon-sm); min-height: var(--velm-icon-sm); justify-content: center; }
+.velm-tools-row[aria-checked='true'] .velm-tools-row-icon::before {
+  content: '';
+  width: 4px;
+  height: 8px;
+  margin-top: -2px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.velm-tools-row[aria-current='true'] { background: var(--velm-selected); color: var(--velm-accent-text); }
+.velm-tools-row[aria-current='true'] .velm-tools-row-icon { color: inherit; }
 `;
 
 function ensureStyle(doc) {
   if (doc.getElementById(STYLE_ID)) return;
   const style = doc.createElement('style');
   style.id = STYLE_ID;
-  style.textContent = CSS;
+  style.textContent = CSS + FLYOUT_CSS;
   doc.head.append(style);
 }
 
@@ -782,10 +1062,10 @@ function asNumber(value, fallback, low, high) {
  * it back, so a page that takes the chrome away does not leave the board in a mode with no
  * controls for it.
  *
- * Returns `{ palette, undo, bar, menu, unmount }`, or `null` when there is no canvas. The
+ * Returns `{ palette, bar, menu, pop, unmount }`, or `null` when there is no canvas. The
  * handle is an object rather than `mountChrome`'s single element because this mounts four
- * surfaces and three window listeners, and a caller that wants them gone should not have to
- * know that.
+ * surfaces and a handful of window listeners, and a caller that wants them gone should not
+ * have to know that.
  */
 export function mountTools(
   mod,
@@ -822,6 +1102,8 @@ export function mountTools(
     /// The open menu, popover and their fresh guards.
     menuOpen: false,
     popOpen: null,
+    /// Which tool's picker the popover is, when it is one — `ToolbarState::open_flyout`.
+    flyout: null,
     /// ⚠ **The fresh guard, and it is the DOM's version of `context_menu.rs`'s `Opened::fresh`.**
     /// The gesture that opens a menu is not finished when the menu appears: the `pointerup`
     /// and the `click` that follow the opening `contextmenu` land *outside* a rectangle that
@@ -848,9 +1130,23 @@ export function mountTools(
   palette.setAttribute('aria-orientation', 'vertical');
 
   const toolButtons = new Map();
+  /// **More** — assigned below, once it exists. While one of the tools folded behind it is
+  /// armed it wears that tool's icon and reads as pressed (`toolbar::more_row`), so the
+  /// palette never shows nothing armed while something is.
+  let moreButton = null;
   const showArmed = (id) => {
     state.tool = id;
     for (const [key, node] of toolButtons) node.setAttribute('aria-pressed', String(key === id));
+    if (moreButton && !moreButton.disabled) {
+      const folded = MORE_TOOLS.find((tool) => tool.id === id) || null;
+      moreButton.setAttribute('aria-pressed', String(Boolean(folded)));
+      moreButton.innerHTML = svg(ICONS[folded ? folded.id : 'more']);
+      moreButton.title = folded ? folded.label : 'More tools';
+    }
+    // A picker belongs to its tool. Arming another one by any route — a letter, Escape, a
+    // placement that disarmed itself — puts it away rather than leaving a pen's colours
+    // open over a board that is back on Select.
+    if (state.flyout && state.flyout !== id) closePopover();
   };
   const armTool = (id) => {
     // ⚠ **Image is a door, not a mode.** Every other entry here arms a tool and waits for
@@ -864,18 +1160,34 @@ export function mountTools(
     if (id === 'image' && typeof onPickPicture === 'function') {
       if (can('velm_caret_commit')) invoke('velm_caret_commit');
       onPickPicture();
-      return;
+      return false;
     }
-    if (!can('set_tool')) return;
+    if (!can('set_tool')) return false;
     // ⚠ **The answer is the refusal.** Two of the fourteen tools are not in this build, and a
     // button that goes pressed for a tool that did not arm is this file's own prohibited
     // shape: an enabled-looking control for a gesture that will not happen.
-    if (invoke('set_tool', id) === false) return;
+    if (invoke('set_tool', id) === false) return false;
     // Arming a tool ends a text session. The caret holds an undo group open for its whole
     // life, so anything that starts a new gesture has to close it — feedback 27's rule, and
     // the third place in this application that has had to learn it.
     if (can('velm_caret_commit')) invoke('velm_caret_commit');
     showArmed(id);
+    return true;
+  };
+  /// After a picker armed its tool on the Rust side (`velm_set_shape`, `velm_shape_key`,
+  /// `velm_set_sticky_color` all do): the same text-session rule as above, and the button.
+  const armedBy = (id) => {
+    if (can('velm_caret_commit')) invoke('velm_caret_commit');
+    showArmed(id);
+  };
+  /// A palette button: arms its tool and, for the four that have one, toggles its picker —
+  /// `toolbar::tool_row`. The tool already armed is not armed again (`if tool != active`
+  /// there): re-arming resets a gesture for nothing.
+  const pressTool = (id) => {
+    if (state.tool !== id && !armTool(id)) return;
+    const node = toolButtons.get(id);
+    if (node && FLYOUT_TOOLS.has(id)) openFlyout(id, node);
+    else closePopover();
   };
 
   for (const group of TOOL_GROUPS) {
@@ -890,8 +1202,9 @@ export function mountTools(
         fn: 'set_tool',
         mod,
         pressed: tool.id === state.tool,
-        run: () => armTool(tool.id),
+        run: () => pressTool(tool.id),
       });
+      if (FLYOUT_TOOLS.has(tool.id) && !node.disabled) node.setAttribute('aria-haspopup', 'dialog');
       toolButtons.set(tool.id, node);
       palette.append(node);
     }
@@ -900,7 +1213,7 @@ export function mountTools(
   // **More**, and it opens a list rather than being one. The five behind it are the
   // desktop's `Tool::OCCASIONAL`; none has a key, there or here.
   palette.append(divider(doc, 'velm-tools-rule'));
-  const moreButton = control(doc, {
+  moreButton = control(doc, {
     className: 'velm-tools-btn',
     label: 'More tools',
     hint: 'More tools',
@@ -909,18 +1222,21 @@ export function mountTools(
     mod,
     run: () => openMoreTools(),
   });
+  if (!moreButton.disabled) moreButton.setAttribute('aria-haspopup', 'menu');
   palette.append(moreButton);
 
-  // The undo pair, detached below the column — §1's own layout, and the reason it is here at
-  // all: `undo` and `redo` are exports, and an export with no caller is this repository's
-  // signature defect.
-  const undo = el(doc, 'div', 'velm-tools-undo');
-  undo.setAttribute('role', 'group');
-  undo.setAttribute('aria-label', 'History');
+  // Undo and redo, as the palette's last group. The desktop draws them as a detached island
+  // under the column (`toolbar::history`: "these are not tools"); in the browser they share
+  // the palette's island — VH's layout, one island instead of two — and the rule above them
+  // still says they are a different kind of control. `undo` and `redo` are exports, and an
+  // export with no caller is this repository's signature defect.
+  palette.append(divider(doc, 'velm-tools-rule'));
+  const undoHint = `Undo (${shortcutLabel('Mod+Z')})`;
+  const redoHint = `Redo (${shortcutLabel('Mod+Shift+Z')})`;
   const undoButton = control(doc, {
     className: 'velm-tools-btn',
     label: 'Undo',
-    hint: 'Undo',
+    hint: undoHint,
     icon: ICONS.undo,
     fn: 'undo',
     mod,
@@ -929,13 +1245,13 @@ export function mountTools(
   const redoButton = control(doc, {
     className: 'velm-tools-btn',
     label: 'Redo',
-    hint: 'Redo',
+    hint: redoHint,
     icon: ICONS.redo,
     fn: 'redo',
     mod,
     run: () => invoke('redo'),
   });
-  undo.append(undoButton, redoButton);
+  palette.append(undoButton, redoButton);
 
   /**
    * Greys the pair when there is nothing to undo or redo.
@@ -958,13 +1274,13 @@ export function mountTools(
       return;
     }
     const [back, forward] = line.trim().split(/\s+/);
-    const set = (node, verb, ok, empty) => {
+    const set = (node, verb, ok, hint, empty) => {
       if (!can(verb)) return;
       node.disabled = !ok;
-      node.title = ok ? node.getAttribute('aria-label') : empty;
+      node.title = ok ? hint : empty;
     };
-    set(undoButton, 'undo', back === '1', 'Nothing to undo');
-    set(redoButton, 'redo', forward === '1', 'Nothing to redo');
+    set(undoButton, 'undo', back === '1', undoHint, 'Nothing to undo');
+    set(redoButton, 'redo', forward === '1', redoHint, 'Nothing to redo');
   }
 
   // ------------------------------------------------------------------ the menu
@@ -1027,9 +1343,18 @@ export function mountTools(
     if (row.download) deliver(answer, row.download);
   }
 
+  /// `web/export.js`'s dialog, when it is on the page: `window.velmExport.open({ scope })`.
+  const exporter = () => {
+    const door = win.velmExport;
+    return door && typeof door.open === 'function' ? door : null;
+  };
+
   function buildMenu(target, model) {
     menu.textContent = '';
-    for (const key of menuRows(target, model)) {
+    const door = exporter();
+    const switches = snapSettings();
+    const snapping = Boolean(switches) && Boolean(can('velm_set_snapping'));
+    for (const key of menuRows(target, model, { exporter: Boolean(door), snapping })) {
       if (key === 'sep') {
         menu.append(divider(doc, 'velm-tools-sep'));
         continue;
@@ -1037,13 +1362,46 @@ export function mountTools(
       const row = ROWS[key];
       const node = el(doc, 'button', 'velm-tools-row');
       node.type = 'button';
-      node.setAttribute('role', 'menuitem');
+      node.setAttribute('role', row.toggle ? 'menuitemcheckbox' : 'menuitem');
+      // The leading column is on every row, so every label starts on one edge — the
+      // desktop's tick column. It holds the verb's icon where `icons.js` has one, and a
+      // switch's tick.
+      const icon = el(doc, 'span', 'velm-tools-row-icon');
+      icon.setAttribute('aria-hidden', 'true');
+      if (row.icon && ICONS[row.icon]) icon.innerHTML = svg(ICONS[row.icon]);
       // ⚠ `textContent`, always. Nothing on this menu comes off the wire today, and that is
       // exactly the state in which the habit is cheap to keep — the first row that names a
       // board or an item's own words is the one that would otherwise carry markup home.
-      node.textContent = row.label;
+      const label = el(doc, 'span', 'velm-tools-row-label');
+      label.textContent = row.label;
+      node.append(icon, label);
+      // The chord, and only for a key `onBoardKey` really runs. Cut, Copy and Paste print
+      // none: no chord here runs them (see `onBoardKey`), and a key printed beside a verb it
+      // does not run is a described gesture the reader cannot perform.
+      if (ROW_KEYS[key]) {
+        const chord = el(doc, 'span', 'velm-tools-row-key');
+        chord.textContent = shortcutLabel(ROW_KEYS[key]);
+        node.append(chord);
+      }
       if (row.danger) node.dataset.danger = 'true';
-      if (route(row)) {
+      if (row.toggle) {
+        const on = Boolean(switches[row.toggle]);
+        node.setAttribute('aria-checked', String(on));
+        node.addEventListener('click', () => {
+          closeMenu();
+          setSnapping({ [row.toggle]: !on });
+        });
+      } else if (row.door === 'export') {
+        node.addEventListener('click', () => {
+          closeMenu();
+          // VG's rule: the selection when the menu was opened over one, else the board.
+          try {
+            door.open({ scope: target === 'selection' ? 'selection' : 'board' });
+          } catch (error) {
+            say('The export dialog could not open.');
+          }
+        });
+      } else if (route(row)) {
         node.addEventListener('click', () => runRow(key));
       } else {
         node.disabled = true;
@@ -1051,11 +1409,6 @@ export function mountTools(
       }
       menu.append(node);
     }
-    // No shortcut column, deliberately. Miro's menu shows `⌘C` beside Copy and the desktop's
-    // does too, because both bind it; nothing in this file or in the wasm module binds a
-    // clipboard chord, so printing one would describe a gesture the reader cannot perform —
-    // which `CLAUDE.md` names the worst failure in its list. The column comes back with the
-    // bindings and not before.
   }
 
   /** Places a floating surface at a point, clamped so none of it is off screen. */
@@ -1180,11 +1533,18 @@ export function mountTools(
   function closePopover() {
     if (!state.popOpen) return;
     state.popOpen = null;
+    state.flyout = null;
     pop.hidden = true;
     pop.textContent = '';
+    delete pop.dataset.flyout;
+    pop.removeAttribute('role');
+    pop.removeAttribute('aria-label');
   }
 
-  function openPopover(anchor, build) {
+  /// `beside`, when given, answers where the popover goes: a tool's picker and the More list
+  /// open beside the palette (`toolbar::flyout_window`) rather than under the button that
+  /// opened them — see [`besidePalette`].
+  function openPopover(anchor, build, beside) {
     closeMenu();
     // Pressing the control a second time puts the popover away, which is what
     // `ContextBarState::open_picker` does on the desktop. Without it the outside-closer
@@ -1194,10 +1554,18 @@ export function mountTools(
       closePopover();
       return;
     }
+    // Another popover may be up — another tool's picker — and its marks go with it.
+    closePopover();
     pop.textContent = '';
     build(pop);
     state.popOpen = anchor;
     pop.hidden = false;
+    if (beside) {
+      const at = beside();
+      placeAt(pop, at.x, at.y);
+      openGuard();
+      return;
+    }
     const from = anchor.getBoundingClientRect();
     const box = pop.getBoundingClientRect();
     const h = box.height || pop.offsetHeight || 120;
@@ -1211,10 +1579,19 @@ export function mountTools(
   function openMoreTools() {
     openPopover(moreButton, (host) => {
       const body = el(doc, 'div', 'velm-tools-pop-body');
+      // `more_picker`'s rows: a heading, then each tool named beside its icon, the armed one
+      // marked — an icon met rarely is one decoded every time, so the name is the point.
+      section(body, 'More tools');
       for (const tool of MORE_TOOLS) {
         const node = el(doc, 'button', 'velm-tools-row');
         node.type = 'button';
-        node.textContent = tool.label;
+        const icon = el(doc, 'span', 'velm-tools-row-icon');
+        icon.setAttribute('aria-hidden', 'true');
+        if (ICONS[tool.id]) icon.innerHTML = svg(ICONS[tool.id]);
+        const label = el(doc, 'span', 'velm-tools-row-label');
+        label.textContent = tool.label;
+        node.append(icon, label);
+        if (tool.id === state.tool) node.setAttribute('aria-current', 'true');
         // Image is reachable through the picker rather than through `set_tool`, so it stays
         // enabled on a build that has the picker even when the tool verb is missing.
         const picks = tool.id === 'image' && typeof onPickPicture === 'function';
@@ -1227,8 +1604,361 @@ export function mountTools(
         body.append(node);
       }
       host.append(body);
-    });
+    }, besidePalette(moreButton));
   }
+
+  // ------------------------------------------------------------------ the tool pickers
+
+  /// The pickers' fixed contents — the pen's kinds, the eraser's modes and their hints, the
+  /// five widths with their dots, the shape groups — from `velm_tool_catalogue`, and the
+  /// forty-one shapes with their silhouettes from `velm_shape_catalogue`. Read once, at first
+  /// use: none of it changes, and every word of it is the desktop's, restated under test in
+  /// `tools/pen.rs` and `tools/catalogue.rs` rather than spelled here.
+  let toolCatalogue = null;
+  let shapeCatalogue = null;
+  const readJson = (name, ...args) => {
+    if (!can(name)) return null;
+    try {
+      const answer = invoke(name, ...args);
+      return typeof answer === 'string' ? JSON.parse(answer) : null;
+    } catch (error) {
+      return null;
+    }
+  };
+  /// What each picker has chosen, as the wasm holds it. Read fresh for every mark, so a
+  /// picker cannot show a choice the next stroke will not use.
+  const toolSettings = () => readJson('velm_tool_settings');
+  const sameHex = (a, b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
+
+  /// The exports each picker needs. One missing and the picker does not open: the button
+  /// still arms its tool, which is the part of it that works, and the exports ship together
+  /// with this file, so the case is an old wasm with a new page.
+  const PICKER_NEEDS = {
+    sticky: ['velm_set_sticky_color', 'velm_tool_settings'],
+    shape: ['velm_set_shape', 'velm_shape_catalogue', 'velm_shape_search', 'velm_tool_catalogue',
+      'velm_tool_settings'],
+    pen: ['velm_set_pen_kind', 'velm_set_pen_width', 'velm_set_pen_color', 'velm_tool_catalogue',
+      'velm_tool_settings'],
+    eraser: ['velm_set_eraser_mode', 'velm_set_pen_width', 'velm_tool_catalogue',
+      'velm_tool_settings'],
+  };
+  const PICKER_TITLES = { sticky: 'Sticky note colour', shape: 'Shapes', pen: 'Pen', eraser: 'Eraser' };
+
+  /// Where a palette popover opens: right of the column, as on the desktop, and top-aligned
+  /// with the button that opened it — VH's layout for the browser, where the desktop aligns
+  /// every flyout with the palette's own top. `placeAt` keeps it on screen.
+  const besidePalette = (anchor) => () => {
+    const column = palette.getBoundingClientRect();
+    const from = anchor.getBoundingClientRect();
+    return { x: column.right + GAP, y: from.top };
+  };
+
+  function openFlyout(id, anchor) {
+    const needs = PICKER_NEEDS[id] || [];
+    if (!needs.every((name) => can(name))) {
+      closePopover();
+      return;
+    }
+    if (!toolCatalogue && id !== 'sticky') toolCatalogue = readJson('velm_tool_catalogue');
+    if (!toolCatalogue && id !== 'sticky') {
+      closePopover();
+      return;
+    }
+    const pickers = { sticky: stickyPicker, shape: shapePicker, pen: penPicker, eraser: eraserPicker };
+    openPopover(anchor, (host) => {
+      state.flyout = id;
+      host.dataset.flyout = id;
+      host.setAttribute('role', 'dialog');
+      host.setAttribute('aria-label', PICKER_TITLES[id]);
+      pickers[id](host);
+    }, besidePalette(anchor));
+  }
+
+  /// A flyout's caption — `widgets::section_header`, upper-cased by the style.
+  function section(host, title) {
+    const head = el(doc, 'div', 'velm-tools-section');
+    head.textContent = title;
+    host.append(head);
+    return head;
+  }
+
+  /// One colour of the board palette. The colour is the content of the choice and its hex is
+  /// its name, as in the desktop's tooltip.
+  function colourChip(hex, onPick) {
+    const node = el(doc, 'button', 'velm-tools-chip');
+    node.type = 'button';
+    // Board content, inline — the same exception `swatchPopover` makes: this is the user's
+    // colour for the board, not a colour of the chrome.
+    node.style.background = hex;
+    node.title = hex;
+    node.setAttribute('aria-label', hex);
+    node.dataset.hex = hex.toLowerCase();
+    node.addEventListener('click', () => onPick(hex.toLowerCase()));
+    return node;
+  }
+
+  /// `widgets::segmented`: one button per option, the chosen one pressed.
+  function segmented(label, options, onPick) {
+    const wrap = el(doc, 'div', 'velm-tools-seg');
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', label);
+    for (const option of options) {
+      const node = el(doc, 'button', 'velm-tools-seg-btn');
+      node.type = 'button';
+      node.textContent = option.label;
+      node.dataset.value = option.name;
+      node.addEventListener('click', () => onPick(option.name));
+      wrap.append(node);
+    }
+    return wrap;
+  }
+
+  /// The five widths, each drawn as a dot of that width — `toolbar::width_tile`, whose radius
+  /// (`width × 0.4`, clamped to 1.5–10) arrives from the wasm as `dot`.
+  function widthTiles(widths, onPick) {
+    const wrap = el(doc, 'div', 'velm-tools-widths');
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', 'Width');
+    for (const { width, dot } of widths) {
+      const node = el(doc, 'button', 'velm-tools-width');
+      node.type = 'button';
+      node.title = `${width} px`;
+      node.setAttribute('aria-label', `${width} px`);
+      node.dataset.width = String(width);
+      const mark = el(doc, 'i');
+      const size = `${Math.max(1, Number(dot) * 2)}px`;
+      mark.style.width = size;
+      mark.style.height = size;
+      node.append(mark);
+      node.addEventListener('click', () => onPick(width));
+      wrap.append(node);
+    }
+    return wrap;
+  }
+
+  /// Presses the controls a picker has chosen and releases the rest.
+  const pressAll = (host, selector, chosen) => {
+    for (const node of host.querySelectorAll(selector)) {
+      node.setAttribute('aria-pressed', String(Boolean(chosen(node))));
+    }
+  };
+  const sameWidth = (node, width) => Math.abs(Number(node.dataset.width) - Number(width)) < 1e-6;
+
+  /// The sticky pack — the board palette's sticky row, `SWATCHES[0]`, Miro's own pack, in two
+  /// columns. A pick sets the colour **and arms the tool**, then closes: `sticky_picker`.
+  function stickyPicker(host) {
+    const body = el(doc, 'div', 'velm-tools-pop-body');
+    const grid = el(doc, 'div', 'velm-tools-grid');
+    grid.dataset.columns = '2';
+    for (const hex of SWATCHES[0]) {
+      grid.append(colourChip(hex, (chosen) => {
+        closePopover();
+        if (invoke('velm_set_sticky_color', chosen) === true) armedBy('sticky');
+      }));
+    }
+    body.append(grid);
+    host.append(body);
+    const now = toolSettings();
+    pressAll(grid, '.velm-tools-chip', (node) => now && sameHex(now.sticky, node.dataset.hex));
+  }
+
+  /// Every catalogue shape under its group, a search over their names, and *No shape by that
+  /// name* — `shape_picker`. A pick chooses the shape, arms the tool and closes.
+  function shapePicker(host) {
+    if (!shapeCatalogue) shapeCatalogue = readJson('velm_shape_catalogue', SHAPE_ICON);
+    const shapes = Array.isArray(shapeCatalogue) ? shapeCatalogue : [];
+    const now = toolSettings();
+    const body = el(doc, 'div', 'velm-tools-pop-body');
+
+    // The desktop's well with a magnifier in it. Not focused on opening, as there: a picker
+    // that took the keyboard would also raise a tablet's, over the shapes it is showing.
+    const box = el(doc, 'label', 'velm-tools-searchbox');
+    if (ICONS.find) box.innerHTML = svg(ICONS.find);
+    const search = doc.createElement('input');
+    search.type = 'search';
+    search.className = 'velm-tools-search';
+    search.placeholder = 'Search shapes';
+    search.setAttribute('aria-label', 'Search shapes');
+    search.autocomplete = 'off';
+    search.spellcheck = false;
+    box.append(search);
+    body.append(box);
+
+    const groups = [];
+    for (const group of toolCatalogue.groups || []) {
+      const head = section(body, group.title);
+      const grid = el(doc, 'div', 'velm-tools-shapes');
+      grid.setAttribute('role', 'group');
+      grid.setAttribute('aria-label', group.title);
+      const tiles = [];
+      for (const shape of shapes) {
+        if (shape.group !== group.id) continue;
+        const tile = el(doc, 'button', 'velm-tools-shape');
+        tile.type = 'button';
+        tile.setAttribute('aria-label', shape.label);
+        // The name and its key, as `shape_tooltip` shows them.
+        tile.title = shape.key ? `${shape.label} (${shape.key})` : shape.label;
+        tile.dataset.index = String(shape.index);
+        tile.setAttribute('aria-pressed', String(Boolean(now) && now.shape === shape.index));
+        tile.append(silhouette(shape.path));
+        tile.addEventListener('click', () => {
+          closePopover();
+          if (invoke('velm_set_shape', shape.index) === true) armedBy('shape');
+        });
+        grid.append(tile);
+        tiles.push(tile);
+      }
+      body.append(grid);
+      groups.push({ head, grid, tiles });
+    }
+    const empty = el(doc, 'div', 'velm-tools-empty');
+    empty.textContent = 'No shape by that name';
+    empty.hidden = true;
+    body.append(empty);
+
+    // `velm_shape_search` is `toolbar::matches` — trimmed, case-folded substring of the name —
+    // so "rect" finds here exactly the two it finds on the desktop.
+    search.addEventListener('input', () => {
+      let answer = '';
+      try {
+        answer = String(invoke('velm_shape_search', search.value) || '');
+      } catch (error) {
+        answer = '';
+      }
+      const found = new Set(answer.split(/\s+/).filter(Boolean));
+      let any = false;
+      for (const { head, grid, tiles } of groups) {
+        let shown = 0;
+        for (const tile of tiles) {
+          tile.hidden = !found.has(tile.dataset.index);
+          if (!tile.hidden) shown += 1;
+        }
+        head.hidden = shown === 0;
+        grid.hidden = shown === 0;
+        any = any || shown > 0;
+      }
+      empty.hidden = any;
+    });
+    host.append(body);
+  }
+
+  /// A shape's icon: its outline as the board draws it, traced by the wasm into the 16px box.
+  function silhouette(d) {
+    const icon = doc.createElementNS(SVG_NS, 'svg');
+    icon.setAttribute('viewBox', `0 0 ${SHAPE_ICON} ${SHAPE_ICON}`);
+    icon.setAttribute('width', String(SHAPE_ICON));
+    icon.setAttribute('height', String(SHAPE_ICON));
+    icon.setAttribute('aria-hidden', 'true');
+    icon.setAttribute('focusable', 'false');
+    const path = doc.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', String(d || ''));
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', String(ICON_STROKE));
+    path.setAttribute('stroke-linejoin', 'round');
+    path.setAttribute('stroke-linecap', 'round');
+    icon.append(path);
+    return icon;
+  }
+
+  /// The pen's tool, width and colour — `pen_picker`. It stays open while choosing, as
+  /// there: a pen is tuned in several picks and then drawn with.
+  function penPicker(host) {
+    const body = el(doc, 'div', 'velm-tools-pop-body');
+    // A kind brings its own width and translucency (`PenPreset::with_kind`), so every pick
+    // re-reads the settings rather than pressing just the control that was clicked.
+    const sync = () => {
+      const now = toolSettings();
+      if (!now || !now.pen) return;
+      pressAll(body, '.velm-tools-seg-btn', (node) => node.dataset.value === now.pen.kind);
+      pressAll(body, '.velm-tools-width', (node) => sameWidth(node, now.pen.width));
+      pressAll(body, '.velm-tools-chip', (node) => sameHex(node.dataset.hex, now.pen.color));
+    };
+    section(body, 'Tool');
+    body.append(segmented('Tool', toolCatalogue.pen || [], (name) => {
+      invoke('velm_set_pen_kind', name);
+      sync();
+    }));
+    section(body, 'Width');
+    body.append(widthTiles(toolCatalogue.widths || [], (width) => {
+      invoke('velm_set_pen_width', width);
+      sync();
+    }));
+    section(body, 'Colour');
+    const grid = el(doc, 'div', 'velm-tools-grid');
+    for (const row of SWATCHES) {
+      for (const hex of row) {
+        grid.append(colourChip(hex, (chosen) => {
+          invoke('velm_set_pen_color', chosen);
+          sync();
+        }));
+      }
+    }
+    body.append(grid);
+    host.append(body);
+    sync();
+  }
+
+  /// What the eraser takes and how wide it is — `eraser_picker`. The hint under the toggle
+  /// says what the next sweep will do and names ⇧, which inverts it for one sweep; the size is
+  /// the pen's width, one number for both, as on the desktop.
+  function eraserPicker(host) {
+    const body = el(doc, 'div', 'velm-tools-pop-body');
+    const hint = el(doc, 'div', 'velm-tools-hint');
+    const sync = () => {
+      const now = toolSettings();
+      if (!now || !now.pen) return;
+      pressAll(body, '.velm-tools-seg-btn', (node) => node.dataset.value === now.eraser);
+      pressAll(body, '.velm-tools-width', (node) => sameWidth(node, now.pen.width));
+      const mode = (toolCatalogue.eraser || []).find((entry) => entry.name === now.eraser);
+      hint.textContent = mode ? mode.hint : '';
+    };
+    section(body, 'Erase');
+    body.append(segmented('Erase', toolCatalogue.eraser || [], (name) => {
+      invoke('velm_set_eraser_mode', name);
+      sync();
+    }));
+    body.append(hint);
+    section(body, 'Size');
+    body.append(widthTiles(toolCatalogue.widths || [], (width) => {
+      invoke('velm_set_pen_width', width);
+      sync();
+    }));
+    host.append(body);
+    sync();
+  }
+
+  // ------------------------------------------------------------------ snapping
+
+  /// The two switches as the wasm holds them, `{ align, grid }`, or `null` for a build that
+  /// has not got them.
+  const snapSettings = () => {
+    if (!can('velm_snap_settings')) return null;
+    try {
+      const [align, grid] = String(invoke('velm_snap_settings')).trim().split(/\s+/);
+      return { align: align === '1', grid: grid === '1' };
+    } catch (error) {
+      return null;
+    }
+  };
+  /// Flips one or both and remembers them. The desktop's sentence for *Align objects* comes
+  /// back from the wasm through the notice poll, like every other thing a tool has to say.
+  const setSnapping = (patch) => {
+    const now = snapSettings();
+    if (!now || !can('velm_set_snapping')) return;
+    const next = { ...now, ...patch };
+    try {
+      invoke('velm_set_snapping', next.align, next.grid);
+    } catch (error) {
+      return;
+    }
+    try {
+      win.localStorage.setItem(SNAP_KEY, JSON.stringify(next));
+    } catch (error) {
+      // Storage refused — a private window, a sandboxed frame. The switch still holds for
+      // this visit, which is all the page can promise without it.
+    }
+  };
 
   /**
    * Applies one style field.
@@ -1783,6 +2513,8 @@ export function mountTools(
     const target = event.target;
     if (target && target.isContentEditable) return;
     if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || '')) return;
+    // And a session open with the focus elsewhere: its letters are words, never tools.
+    if (caretIsOpen()) return;
     const key = String(event.key || '').toLowerCase();
     for (const group of TOOL_GROUPS) {
       for (const tool of group) {
@@ -1793,10 +2525,186 @@ export function mountTools(
         }
       }
     }
+    // `R` and `O`, the shape keys (`vellum_ui::tool::SHAPE_SHORTCUTS`): the shape chosen and
+    // the tool armed in one press. The wasm owns the table, so the page asks it rather than
+    // keeping a copy.
+    if (key.length === 1 && can('velm_shape_key') && invoke('velm_shape_key', key) === true) {
+      event.preventDefault();
+      armedBy('shape');
+    }
+  };
+
+  /// Whether a caret is up on the board, whatever has focus.
+  const caretIsOpen = () => Boolean(can('velm_caret_open')) && invoke('velm_caret_open') === true;
+  const selectionCount = () => {
+    const model = summary();
+    if (model && Number.isFinite(model.count)) return model.count;
+    return Number(invoke('selection_count')) || 0;
+  };
+
+  /// The letter a chord names: the key's own character on a Latin layout, else the physical
+  /// key — so ⌘Z is where the Z is printed, and still reachable from a Cyrillic layout or
+  /// with ⌥ held, where `key` is some other character.
+  const letterOf = (event) => {
+    const key = String(event.key || '');
+    if (/^[a-z]$/i.test(key)) return key.toLowerCase();
+    const code = /^Key([A-Z])$/.exec(event.code || '');
+    return code ? code[1].toLowerCase() : '';
+  };
+
+  /// The verb a ⌘/Ctrl chord runs — `vellum_ui::Command::shortcut` and `alternate_shortcut`,
+  /// chord for chord — or `null`.
+  const chordVerb = (event) => {
+    const letter = letterOf(event);
+    const shift = Boolean(event.shiftKey);
+    if (event.altKey) return !shift && letter === 'l' ? 'unlock' : null;
+    if (letter === 'z') return shift ? 'redo' : 'undo';
+    if (letter === 'y' && !shift) return 'redo';
+    if (letter === 'a' && !shift) return 'selectAll';
+    if (letter === 'd' && !shift) return 'duplicate';
+    if (letter === 'l' && shift) return 'lock';
+    const key = String(event.key || '');
+    if (shift && (event.code === 'BracketRight' || key === '}' || key === ']')) return 'front';
+    if (shift && (event.code === 'BracketLeft' || key === '{' || key === '[')) return 'back';
+    return null;
+  };
+
+  /// Runs a verb through the route its menu row takes (undo and redo through their own
+  /// exports). Answers whether this build had one — a chord with nothing behind it is left to
+  /// the browser rather than swallowed.
+  const runVerb = (key) => {
+    let fn = null;
+    let arg;
+    if (key === 'undo' || key === 'redo') {
+      fn = can(key);
+    } else {
+      const taken = route(ROWS[key]);
+      if (taken) ({ fn, arg } = taken);
+    }
+    if (!fn) return false;
+    try {
+      if (arg === undefined) mod[fn]();
+      else mod[fn](arg);
+    } catch (error) {
+      // The wasm logs its own failures; a throw here would only lose the key.
+    }
+    return true;
+  };
+
+  /**
+   * The board's own keys: the chords, Delete, the arrows and Escape's ladder.
+   *
+   * ⚠ **The bubble phase, after everything that may want the key first.** The caret's field
+   * runs at the target and `preventDefault`s whatever it takes; `find.js` takes Escape in the
+   * capture phase to close its panel and stops it there; `chrome.js`'s bubble handler,
+   * registered earlier, leaves the board on Escape only when its capture pass found the board
+   * idle. So a key arrives here exactly when nothing above it wanted it — and with a caret up,
+   * only a chord does: `text_session_owns_keyboard`, the line the desktop draws at ⌘/⌃, so
+   * `↑` mid-word cannot nudge the item being typed into.
+   *
+   * ⚠ **Cut, Copy and Paste are not bound here.** The browser delivers them as `cut`, `copy`
+   * and `paste` events, and `pictures.js` owns all three — items when the board has a
+   * selection, pictures and words otherwise. A keydown binding for ⌘V would either run beside
+   * that handler or `preventDefault` the very event the system clipboard arrives in.
+   */
+  const onBoardKey = (event) => {
+    if (event.defaultPrevented || state.menuOpen) return;
+    const target = event.target;
+    const typing = Boolean(target) && (target.isContentEditable
+      || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ''));
+    // Another field's keys are its own — the find box, the shape search, the inspector. The
+    // caret's field is the exception: what reaches here from it is what the caret declined.
+    if (typing && target !== field) return;
+    const command = Boolean(event.metaKey) !== Boolean(event.ctrlKey);
+    // The session, not the focus, is the test: a field still focused after its session ended
+    // must not swallow the board's Escape, Delete and arrows.
+    if (!command && caretIsOpen()) return;
+    if (command) {
+      const verb = chordVerb(event);
+      if (verb && runVerb(verb)) event.preventDefault();
+      // ⌘Z mid-word settles the session before it rewinds; the keyboard goes back with it,
+      // or the next tool letter lands in an empty field.
+      if (target === field && doc.activeElement === field && !caretIsOpen()) field.blur();
+      return;
+    }
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (event.key === 'Escape') {
+      if (can('velm_escape') && invoke('velm_escape') === true) event.preventDefault();
+      return;
+    }
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      if (selectionCount() > 0 && runVerb('delete')) event.preventDefault();
+      return;
+    }
+    // Miro's step and its coarse step, in board units — the unit every coordinate in the
+    // properties panel is in.
+    const arrow = ARROWS[event.key];
+    if (arrow && can('velm_nudge')) {
+      const step = event.shiftKey ? COARSE_NUDGE : NUDGE;
+      if (invoke('velm_nudge', arrow[0] * step, arrow[1] * step) === true) event.preventDefault();
+    }
+  };
+
+  // ⚠ **Hover and modifiers, which `input.rs` does not carry.** Its listeners see a press, its
+  // drag and its release; the ports want the pointer while no button is down, and snapping
+  // wants ⌘, which can go down mid-drag without the pointer moving. So the page reports both,
+  // from the window in the capture phase — which runs before `input.rs`'s own listeners on the
+  // canvas, so each drag step reads the modifiers of its own event.
+  const pointerAt = { x: 0, y: 0, over: false };
+  const modifiers = { shift: false, command: false, alt: false };
+  const reportPointer = () => {
+    if (!can('velm_pointer_state')) return;
+    try {
+      invoke('velm_pointer_state', pointerAt.x, pointerAt.y, pointerAt.over,
+        modifiers.shift, modifiers.command, modifiers.alt);
+    } catch (error) {
+      // A poisoned module answers nothing, and the board has stopped with it.
+    }
+  };
+  const readModifiers = (event) => {
+    modifiers.shift = Boolean(event.shiftKey);
+    modifiers.command = Boolean(IS_MAC ? event.metaKey : event.ctrlKey);
+    modifiers.alt = Boolean(event.altKey);
+  };
+  const onPointerState = (event) => {
+    pointerAt.x = event.clientX;
+    pointerAt.y = event.clientY;
+    // Over the board, with a pointer that hovers: a finger has no position between touches.
+    // Over the chrome the wasm keeps the item whose dots were being reached for, as the
+    // desktop does — crossing the selection bar on the way to a port must not blink it out.
+    pointerAt.over = event.pointerType !== 'touch' && event.target === canvas;
+    readModifiers(event);
+    reportPointer();
+  };
+  const onPointerOut = (event) => {
+    if (event.relatedTarget) return;
+    pointerAt.over = false;
+    reportPointer();
+  };
+  const onModifierKey = (event) => {
+    if (!/^(Shift|Meta|Control|Alt)$/.test(event.key || '')) return;
+    readModifiers(event);
+    reportPointer();
+  };
+  // A modifier let go in another window never sends its `keyup` here: without this, ⌘-Tab
+  // away and back leaves snapping suspended until ⌘ is pressed again.
+  const onWindowBlur = () => {
+    modifiers.shift = false;
+    modifiers.command = false;
+    modifiers.alt = false;
+    reportPointer();
   };
 
   win.addEventListener('pointerdown', onCapturePointerDown, true);
   win.addEventListener('keydown', onKeyDown, true);
+  win.addEventListener('keydown', onBoardKey);
+  win.addEventListener('pointermove', onPointerState, true);
+  win.addEventListener('pointerdown', onPointerState, true);
+  win.addEventListener('pointerup', onPointerState, true);
+  win.addEventListener('pointerout', onPointerOut, true);
+  win.addEventListener('keydown', onModifierKey, true);
+  win.addEventListener('keyup', onModifierKey, true);
+  win.addEventListener('blur', onWindowBlur);
   doc.addEventListener('pointerdown', onOutside);
   doc.addEventListener('click', onOutside);
   canvas.addEventListener('contextmenu', onContextMenu);
@@ -1806,7 +2714,7 @@ export function mountTools(
   canvas.addEventListener('pointercancel', cancelPress);
   // Our own surfaces get no browser menu either — a right-click on a Velm control raising
   // *Reload* and *View Source* is the tell that the control is not really part of the app.
-  for (const surface of [palette, undo, bar, menu, pop]) {
+  for (const surface of [palette, bar, menu, pop]) {
     surface.addEventListener('contextmenu', (event) => event.preventDefault());
   }
 
@@ -1850,6 +2758,10 @@ export function mountTools(
     }
   };
   const onFieldKeyDown = (event) => {
+    // An input method composing (and Android's soft keyboard, which reports every key as
+    // 229): its words arrive through `compositionend` and `input` below, and emptying the
+    // field here would wipe the composition it is building.
+    if (event.isComposing || event.keyCode === 229) return;
     field.value = '';
     const answer = invoke('velm_caret_key', event.key, event.metaKey, event.ctrlKey,
       event.shiftKey, event.altKey);
@@ -1858,7 +2770,28 @@ export function mountTools(
     // only produced if the keydown is left alone. Preventing 2 is how a paste stops arriving,
     // which is trap 9 in the other direction and worth the three-valued answer.
     if (answer === 1) event.preventDefault();
+    // A key that ended the session — Escape, or Enter on a title — hands the keyboard back,
+    // so the next one reaches the board's bindings and its tool letters (which leave a
+    // focused text field alone) rather than a field nobody is typing in.
+    if (answer !== 2 && doc.activeElement === field && !caretIsOpen()) field.blur();
   };
+  // ⚠ **Words that arrive without a readable keydown** (VF2): an input method's composed
+  // text, dictation, the emoji picker, a tablet keyboard's suggestions. Every key the caret
+  // claims is `preventDefault`ed above, so it never reaches the field as text, and what does
+  // reach it is exactly what came by another road. `velm_caret_insert` is the paste path:
+  // at the caret, replacing a selection, one step. A composition's own `input` events are
+  // skipped; `compositionend` takes the result, and whichever of the two browsers fire last
+  // finds the field already empty, so nothing is inserted twice.
+  const takeFieldWords = () => {
+    const text = field.value;
+    field.value = '';
+    if (text) invoke('velm_caret_insert', text);
+  };
+  const onFieldInput = (event) => {
+    if (event.isComposing) return;
+    takeFieldWords();
+  };
+  const onFieldCompositionEnd = () => takeFieldWords();
   const onFieldCopy = (event) => {
     if (!event.clipboardData) return;
     event.clipboardData.setData('text/plain', invoke('velm_caret_selection') || '');
@@ -1912,8 +2845,42 @@ export function mountTools(
   };
   canvas.addEventListener('pointerup', onTapForCaret);
 
+  // ⚠ **A press that stays in the text session must not take the keyboard from it** (VF2).
+  // A mouse press on the canvas moves focus to the body — a canvas cannot hold it — so the
+  // field blurs and `onFieldBlur` commits the session, *after* `caret::press` has already
+  // moved the caret to the next cell or card. `pointerdown` has run by the time `mousedown`
+  // fires, so `velm_caret_open()` is true exactly when the press stayed in the session.
+  const onCaretMouseDown = (event) => {
+    if (doc.activeElement === field && caretIsOpen()) event.preventDefault();
+  };
+  // And the other half: **the keyboard follows the session.** A press that ended the session
+  // hands it back to the board, or the board's keys stay dead behind a field nobody is typing
+  // in. A press that *opened* one takes it: a sticky, text, shape or frame placed by a tool
+  // gets its caret at the release, as the desktop's `place` does, and without the focus the
+  // first word typed into a new note went nowhere. On a tablet the same focus raises the
+  // software keyboard, which needs it inside the release's own handler — so not deferred.
+  //
+  // On the window, in the bubble phase, so it runs after the canvas's own `pointerup`
+  // (`input.rs`, where the placement happens) whatever order the two were attached in; and
+  // only for a press on the canvas, so a palette click does not pull the keyboard back into
+  // a session its own click is about to commit.
+  const onCaretRelease = (event) => {
+    if (event.target !== canvas) return;
+    const open = caretIsOpen();
+    if (open && doc.activeElement !== field) {
+      field.value = '';
+      field.focus({ preventScroll: true });
+    } else if (!open && doc.activeElement === field) {
+      field.blur();
+    }
+  };
+  canvas.addEventListener('mousedown', onCaretMouseDown);
+  win.addEventListener('pointerup', onCaretRelease);
+
   canvas.addEventListener('dblclick', onDoubleClick);
   field.addEventListener('keydown', onFieldKeyDown);
+  field.addEventListener('input', onFieldInput);
+  field.addEventListener('compositionend', onFieldCompositionEnd);
   field.addEventListener('copy', onFieldCopy);
   field.addEventListener('cut', onFieldCut);
   field.addEventListener('paste', onFieldPaste);
@@ -1927,25 +2894,9 @@ export function mountTools(
   // list — still paint above these.
   canvas.insertAdjacentElement('afterend', field);
   field.insertAdjacentElement('afterend', palette);
-  palette.insertAdjacentElement('afterend', undo);
-  undo.insertAdjacentElement('afterend', bar);
+  palette.insertAdjacentElement('afterend', bar);
   bar.insertAdjacentElement('afterend', menu);
   menu.insertAdjacentElement('afterend', pop);
-
-  // The undo pair sits under the column. Measured from the palette rather than positioned by
-  // a constant, because the column's height is the number of tools times the touch target
-  // and neither is fixed here.
-  const placeUndo = () => {
-    const box = palette.getBoundingClientRect();
-    if (!box.height) return;
-    const own = undo.getBoundingClientRect().height || 96;
-    // Clamped to the window, or a tall palette on a short screen pushes the history pair off
-    // the bottom edge — where it is not merely hard to reach but absent.
-    const y = Math.min(box.bottom + GAP, Math.max(GAP, (win.innerHeight || 0) - own - GAP));
-    const next = `${Math.round(y)}px`;
-    if (undo.style.top !== next) undo.style.top = next;
-  };
-  placeUndo();
   refreshHistory();
 
   // See the `editing` note above. Only when the build has the switch at all — an older wasm
@@ -1953,9 +2904,27 @@ export function mountTools(
   const throwsSwitch = editing && Boolean(can('set_editing'));
   if (throwsSwitch) invoke('set_editing', true);
 
+  // *Align objects* and *Snap to grid* as this browser last left them, before anything is
+  // dragged. The notice a restore raises is drained: it reports a change nobody just made.
+  if (can('velm_set_snapping')) {
+    let saved = null;
+    try {
+      saved = JSON.parse(win.localStorage.getItem(SNAP_KEY) || 'null');
+    } catch (error) {
+      saved = null;
+    }
+    if (saved && typeof saved.align === 'boolean' && typeof saved.grid === 'boolean') {
+      try {
+        invoke('velm_set_snapping', saved.align, saved.grid);
+        if (can('velm_take_tool_notice')) invoke('velm_take_tool_notice');
+      } catch (error) {
+        // A module that cannot answer keeps the desktop's defaults.
+      }
+    }
+  }
+
   const session = {
     palette,
-    undo,
     bar,
     menu,
     pop,
@@ -1972,6 +2941,16 @@ export function mountTools(
       // has nothing on screen to say why.
       if (throwsSwitch) invoke('set_editing', false);
       win.removeEventListener('pointerdown', onCapturePointerDown, true);
+      win.removeEventListener('keydown', onBoardKey);
+      win.removeEventListener('pointermove', onPointerState, true);
+      win.removeEventListener('pointerdown', onPointerState, true);
+      win.removeEventListener('pointerup', onPointerState, true);
+      win.removeEventListener('pointerout', onPointerOut, true);
+      win.removeEventListener('keydown', onModifierKey, true);
+      win.removeEventListener('keyup', onModifierKey, true);
+      win.removeEventListener('blur', onWindowBlur);
+      canvas.removeEventListener('mousedown', onCaretMouseDown);
+      win.removeEventListener('pointerup', onCaretRelease);
       win.removeEventListener('keydown', onKeyDown, true);
       doc.removeEventListener('pointerdown', onOutside);
       doc.removeEventListener('click', onOutside);
@@ -1986,13 +2965,15 @@ export function mountTools(
       canvas.removeEventListener('pointerup', onTapForCaret);
       canvas.removeEventListener('dblclick', onDoubleClick);
       field.removeEventListener('keydown', onFieldKeyDown);
+      field.removeEventListener('input', onFieldInput);
+      field.removeEventListener('compositionend', onFieldCompositionEnd);
       field.removeEventListener('copy', onFieldCopy);
       field.removeEventListener('cut', onFieldCut);
       field.removeEventListener('paste', onFieldPaste);
       field.removeEventListener('blur', onFieldBlur);
       doc.removeEventListener('visibilitychange', onHidden);
       field.remove();
-      for (const surface of [palette, undo, bar, menu, pop]) surface.remove();
+      for (const surface of [palette, bar, menu, pop]) surface.remove();
       if (mounted === session) mounted = null;
     },
   };
@@ -2006,7 +2987,7 @@ export function mountTools(
   // and still afford a live readout here. It also stops on its own when the tab is hidden,
   // which is right: a selection bar on a tab nobody is looking at has nothing to follow.
   if (typeof win.requestAnimationFrame === 'function'
-    && (can('selection_summary') || can('history_state'))) {
+    && (can('selection_summary') || can('history_state') || can('velm_take_tool_notice'))) {
     const poll = () => {
       if (!session.live) return;
       // ⚠ A create tool **disarms itself** after one placement — every tool but the pen and
@@ -2016,7 +2997,17 @@ export function mountTools(
       const armed = invoke('current_tool');
       if (typeof armed === 'string' && armed !== state.tool) showArmed(armed);
       refresh();
-      placeUndo();
+      // What a gesture had to say — a connector too short to keep, a switch flipped — once,
+      // through the page's one channel for words.
+      if (can('velm_take_tool_notice')) {
+        let notice = '';
+        try {
+          notice = invoke('velm_take_tool_notice');
+        } catch (error) {
+          notice = '';
+        }
+        if (typeof notice === 'string' && notice) say(notice);
+      }
       win.requestAnimationFrame(poll);
     };
     win.requestAnimationFrame(poll);

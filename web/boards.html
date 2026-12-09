@@ -1,10 +1,19 @@
 <!doctype html>
+<html lang="en">
 <meta charset="utf-8">
 <!-- ⚠ No `user-scalable=no`, unlike `index.html`. That page suppresses zoom because the board
      handles its own pinch and a browser zoom on top of it fights the camera. This page is a
      document: pinching it to read a long board name is the browser doing its job. -->
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Your boards · Velm</title>
+<!-- No inline script on this page (the boot is `shell.js`), so the policy can say
+     `script-src 'self'`: inside a host application this page runs with the host renderer's
+     rights. `connect-src` stays open because a standalone library may be pointed at any server;
+     `theme-early.js` narrows it to the loopback interface inside a host. `frame-src 'self'` is
+     the board tabs. Inline styles stay allowed: every module injects its own `<style>`. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self'; connect-src 'self' blob: data: http: https:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<!-- Classic and first: decides light or dark before the first paint. -->
+<script src="theme-early.js"></script>
 
 <!--
   ══════════════════════════════════════════════════════════════════════════════════════
@@ -79,101 +88,78 @@
   ══════════════════════════════════════════════════════════════════════════════════════
 -->
 
+<link rel="stylesheet" href="tokens.css">
 <style>
   /* ════════════════════════════════════════════════════════════════════════════════════
-     The palette is `crates/vellum-ui/src/theme.rs`'s, under theme.rs's own role names.
+     Every colour on this page comes from `tokens.css`, the one file in web/ that spells a
+     colour — light and dark, the host app's accent, Open Bot Code's palette.
 
-     ⚠ **This forks the page from `index.html` and `chrome.js`**, which hardcode a neighbouring
-     set — `#22282C`, `#E2E7EA`, `#F2F5F6` — and it is deliberate: those two draw board chrome
-     and this one *is* the Mac library, so a colour that disagrees with `theme.rs` disagrees
-     with the screenshot it is being compared against. Naming the fork rather than discovering
-     it: whoever unifies the three should move the other two here, not this one back.
+     The names below are **aliases**, kept because this page and the markup contract above
+     were written against `theme.rs`'s role names and a hundred rules read them. Each one
+     points at the token that plays the same role, so nothing here can drift into a second
+     palette: change a token and the library follows. Role names still matter — `--canvas`
+     is the *board's* colour (a preview's letterbox), `--backdrop` is the page behind it, and
+     porting by name rather than by role is how PAPER once ended up under a document.
 
-     ⚠ **The old `--paper` was MILK, not PAPER.** In `theme.rs` `PAPER` `#F2F2F2` is the
-     *board's* colour and `MILK` `#F7F9FA` is the page behind panels. Porting by name rather
-     than by role puts the canvas colour under a document. Role names make that impossible.
-
-     ⚠ **Light only, and there is no `prefers-color-scheme` block below on purpose.**
-     `ThemePreference::resolve` answers `Light` whatever it is asked — *"i want only light
-     mode"* — so a page that flipped to dark would not match the board it opens, and the dark
-     tokens that exist in `theme.rs` are unreachable there too.
-
-     ⚠ **This design draws its structure with a hairline where other designs use a shadow**,
-     and the light ramp's steps are 8/255 apart (feedback 22): the gaps *are* the structure.
-     There is no `box-shadow` in this file except where it stands in for an inside stroke, and
-     no radius larger than the 6 `radius::LARGE` names.
+     Light and dark both, now: Velm lives inside Open Bot Code and follows its theme (the
+     user's decision, which replaces the old light-only rule). `embed.js` sets
+     `<html data-velm-theme>`; a page with no host follows the OS.
      ════════════════════════════════════════════════════════════════════════════════════ */
   :root {
-    /* Swatches, by the role `Palette` gives them (theme.rs:578-619). */
-    --backdrop: #F7F9FA;        /* MILK   — the page behind the grid */
-    --surface: #FCFDFE;         /* BONE   — a card, the sidebar, a panel */
-    --raised: #EBEEF0;          /* PEARL  — a folder tile's well */
-    --field: #E5EAED;           /* FROST  — `Palette::well`, the search field's ground */
-    --canvas: #F2F2F2;          /* PAPER  — a preview's letterbox: a board's own colour */
-    --hover: #DCEBEF;
-    --pressed: #D0E6EC;
-    --border: #E5EAED;          /* FROST  — every hairline on this page */
-    --text: #1A1D1F;            /* INK */
-    --muted: #5C656B;           /* INK_MUTED */
-    --faint: #8B959B;           /* INK_FAINT */
-    --accent: #00A38C;          /* SIGNAL_TEAL */
-    --on-accent: #1A1D1F;       /* charcoal on the teal is 5.3:1; white is 3.2:1 and fails AA */
-    --accent-soft: #CAEBE7;     /* mix(BONE, teal, 20) */
-    --on-accent-soft: #0C675B;  /* mix(teal, INK, 45) */
-    --info: #6FD6E6;            /* MONITOR_CYAN — hover, and only hover */
-    --info-soft: #E8F8FB;
-    --danger: #E65B58;          /* XR_RED — destruction, and nothing else */
+    --backdrop: var(--velm-bg);              /* the page behind the grid */
+    --surface: var(--velm-surface);          /* a card, a panel */
+    --raised: var(--velm-well);              /* a folder tile's well */
+    --field: var(--velm-field);              /* a field's ground */
+    --canvas: var(--velm-board);             /* a preview's letterbox: a board's own colour */
+    --hover: var(--velm-hover);
+    --pressed: var(--velm-pressed);
+    --border: var(--velm-border);
+    --text: var(--velm-text);
+    --muted: var(--velm-text-muted);
+    /* `faint` was a 3:1 grey and every place it painted is text somebody reads — a count, a
+       date — so it is the muted ink now (5.3:1), and only glyphs stay dimmer. */
+    --faint: var(--velm-text-muted);
+    --glyph-faint: var(--velm-text-dim);
+    --accent: var(--velm-accent);
+    --on-accent: var(--velm-on-accent);
+    --accent-soft: var(--velm-accent-soft);
+    --on-accent-soft: var(--velm-accent-text);
+    --info: var(--velm-focus);
+    --danger: var(--velm-danger-text);
 
-    /* ── Aliases `boards.js`'s own injected stylesheet reads ───────────────────────────
-       Measured, not assumed: `boards.js` builds the sidebar and every card itself under a
-       `velm-lib-*` namespace and injects `<style id="velm-library-style">`, whose rules are
-       written as `var(--ink-faint, #8B959B)` — the older spelling `index.html` and `chrome.js`
-       use, with a theme.rs value as the fallback. Defining them here is what makes the two
-       halves of this page one palette instead of two that happen to agree today: change a hex
-       above and the library follows, rather than drifting until somebody photographs it.
-
-       ⚠ **`--well` and `--wash` are deliberately left undefined, and that is the interesting
-       half.** `boards.js` spells the preview letterbox `var(--well, #F2F2F2)`, but `--well` is
-       `Palette::well` — FROST `#E5EAED`, the *search field* — and PAPER `#F2F2F2` is
-       `Palette::canvas`. Defining `--well` truthfully would silently repaint every preview
-       slot on the page the wrong colour, from a file that never mentions previews. An
-       undefined variable with a right fallback beats a defined one with a colliding meaning;
-       the name is the thing to fix, and it is not in this file. `--wash` has no theme.rs token
-       at all. */
+    /* The older spellings a stylesheet injected by a script may still read. */
     --ink: var(--text);
     --ink-muted: var(--muted);
     --ink-faint: var(--faint);
     --card: var(--surface);
     --line: var(--border);
-    --focus: var(--info);
+    --focus: var(--velm-focus);
 
     /* Metrics. `space::UNIT` is 4 and everything on that screen is a multiple of it. */
     --unit: 4px;
-    --sidebar: 192px;           /* SIDEBAR_WIDTH, exact and not resizable */
+    --sidebar: 220px;
     --card-w: 236px;            /* CARD_WIDTH  = space::of(59) */
     --card-h: 176px;            /* CARD_HEIGHT = space::of(44) */
     --well-h: 108px;            /* the preview band = space::of(27) */
     --gutter: 16px;             /* space::of(4) — **between** cards only. See the card. */
     --pad: 8px;                 /* CARD_PADDING = space::of(2) */
-    --row: 24px;                /* a sidebar row = space::of(6) */
-    --r-small: 4px;             /* radius::SMALL  — a well, a row, a button */
-    --r-medium: 5px;            /* radius::MEDIUM — a card, a message */
+    --row: var(--velm-row-sm);  /* a sidebar row: 28, and 44 under a finger */
+    --r-small: var(--velm-radius-sm);
+    --r-medium: var(--velm-radius-md);
 
-    /* Type. `theme::text::*`, and egui points are CSS pixels at scale 1. */
-    --t-label: 11px;            /* LABEL   — a date, a folder name, a section heading */
-    --t-numeric: 12px;          /* NUMERIC — every count, in the monospace family */
-    --t-body: 13px;             /* BODY    — a card title, a sidebar row */
-    --t-panel: 15px;            /* PANEL_TITLE */
-    --t-screen: 20px;           /* SCREEN_TITLE — the one heading on the page */
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    /* Type, on tokens.css's scale. */
+    --t-label: var(--velm-size-caption);
+    --t-numeric: var(--velm-size-meta);
+    --t-body: var(--velm-size-body);
+    --t-panel: var(--velm-size-title);
+    --t-screen: var(--velm-size-heading);
+    --mono: var(--velm-font-mono);
 
     /* ── Glyphs ────────────────────────────────────────────────────────────────────────
-       Masks rather than images, so every one takes its colour from a token: an `<img>` of a
-       teal star is a second place the accent is written down, and `docs/05` §6 has already
-       been burned by hand-copied colours twice. Drawn from `icon.rs`'s and `mark.rs`'s own
-       geometry — nothing here is a font character, for `draw.rs`'s reason: U+2605, U+1F4C1
-       and U+2197 are all outside the plain sans faces and draw tofu on a machine whose
-       fallback chain misses a symbols face.
+       Masks rather than images, so every one takes its colour from a token. Drawn from
+       `icon.rs`'s and `mark.rs`'s own geometry — nothing here is a font character, for
+       `draw.rs`'s reason: U+2605 and U+1F4C1 draw tofu on a machine whose fallback chain
+       misses a symbols face. A mask's own fill is irrelevant (only its alpha is read).
 
        ⚠ The stroke width is **absolute** on the Mac — `ICON_STROKE = 1.5` points whatever
        the box — so a folder at 11px and a folder at 36px are not the same drawing scaled.
@@ -184,25 +170,20 @@
     --i-folder-lg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1'%3E%3Cpath d='M4 3h4a2 2 0 0 1 1.66.89l1 1.5a2 2 0 0 0 1.66.89H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z'/%3E%3C/svg%3E");
     --i-pin: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3'%3E%3Ccircle cx='12' cy='8.16' r='4.32'/%3E%3Cpath d='M7.2 12.48h9.6M12 12.48v8.16'/%3E%3C/svg%3E");
     --i-search: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.6'%3E%3Ccircle cx='10.56' cy='10.56' r='6.24'/%3E%3Cpath d='M15.12 15.12l5.04 5.04'/%3E%3C/svg%3E");
+    --i-clear: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.6' stroke-linecap='round'%3E%3Cpath d='M7 7l10 10M17 7L7 17'/%3E%3C/svg%3E");
     --i-grid: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.7'%3E%3Cpath d='M8.16 2.4v19.2M15.84 2.4v19.2M2.4 8.16h19.2M2.4 15.84h19.2'/%3E%3C/svg%3E");
   }
 
   /* ⚠ **The one rule the page cannot work without.** `boards.js` drives every visibility
      decision in the file through `el.X.hidden`, and an author `display` beats the user agent's
      `[hidden] { display: none }` — so a `.btn` declared `display: inline-flex` is *visible*
-     while carrying the attribute, and Try again / Change server / Forget this device are all
-     on screen before a connection has failed. `find.js` and `tools.js` each carry this rule
-     for the same reason; this page did not, and every `display` added below is another way in.
-     `!important` because the whole point is that no later rule can win. */
+     while carrying the attribute. `!important` because no later rule may win. */
   [hidden] { display: none !important; }
 
   * { box-sizing: border-box; }
 
-  /* A label that only a screen reader reads. The three places it is used are controls whose
-     whole content is a glyph — and a glyph drawn as a CSS mask carries no text at all, so
-     without this they are buttons with no accessible name. `clip-path` rather than
-     `display: none`, which takes an element out of the accessibility tree along with the
-     layout. */
+  /* A label that only a screen reader reads: controls whose whole content is a CSS-mask
+     glyph have no text at all without it. */
   .visually-hidden {
     position: absolute;
     width: 1px;
@@ -219,23 +200,15 @@
     min-height: 100%;
     background: var(--backdrop);
     color: var(--text);
-    /* `text::BODY` is 13 and `text::LINE_HEIGHT` is 1.4.
-       ⚠ The face is **not** the Mac's. `theme.rs` asks the app to install SF Pro and SF Mono
-       and nothing ever calls `set_fonts`, so the desktop library actually renders in epaint's
-       bundled Ubuntu-Light and Hack. Shipping a webfont to reproduce a fallback would be a new
-       file in `scripts/build-web.sh`'s fixed copy list and a heavier page to match a bug, so
-       this follows what `theme.rs` *intends* — the platform's own UI face. Type metrics are
-       therefore close, not identical, and a diff of two screenshots will show it in the
-       ellipsis position before anywhere else. */
-    font: var(--t-body)/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    font: var(--t-body)/var(--velm-leading) var(--velm-font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     -webkit-text-size-adjust: 100%;
   }
 
   /* ── The two panels ─────────────────────────────────────────────────────────────────
-     A 192-point sidebar on `surface` beside the boards on `backdrop`, with **no separator
-     line** — `show_separator_line(false)` on the Mac. The 5/255 between the two tokens is the
-     entire edge, which is the ramp doing its job; adding a border here would be the second
-     hairline this design spends its whole budget avoiding. */
+     The sidebar on the page's own ground, divided from the boards by one hairline — Open Bot
+     Code's own sidebar, and no second surface to stack a card on. */
   .velm-shell {
     display: flex;
     align-items: stretch;
@@ -246,9 +219,10 @@
   .velm-sidebar {
     flex: 0 0 var(--sidebar);
     width: var(--sidebar);
-    background: var(--surface);
-    padding: 12px;                                  /* space::of(3), both axes */
-    padding-left: max(12px, env(safe-area-inset-left));
+    background: var(--backdrop);
+    border-right: 1px solid var(--border);
+    padding: 12px 10px;
+    padding-left: max(10px, env(safe-area-inset-left));
   }
   .velm-sidebar-inner { position: sticky; top: 12px; }
 
@@ -257,141 +231,145 @@
     /* ⚠ Without this a long board title or a wide grid makes the flex item refuse to shrink
        and the whole document scrolls sideways — on a tablet, permanently. */
     min-width: 0;
-    padding: 20px 24px 48px;                        /* Margin::symmetric(space::of(6), of(5)) */
-    padding-right: max(24px, env(safe-area-inset-right));
+    padding: 24px 32px 48px;
+    padding-right: max(32px, env(safe-area-inset-right));
     padding-bottom: max(48px, env(safe-area-inset-bottom));
   }
 
   /* ── The wordmark ───────────────────────────────────────────────────────────────────
-     The Viewport mark, from `mark.rs`'s own grid: four corner brackets, the top-left one in
-     the accent because that is what gives the mark a reading direction. Inline rather than a
-     mask, because it is the one place two colours are the point. */
+     The Viewport mark from `mark.rs`'s grid; inline rather than a mask because it is the one
+     place two colours are the point. */
   .velm-wordmark {
     display: flex;
     align-items: center;
     gap: var(--pad);
+    min-height: 32px;
     margin: 0 0 12px;
     padding: 0 var(--pad);
-    font-size: var(--t-panel);
+    font-size: var(--velm-size-emphasis);
+    font-weight: var(--velm-weight-semibold);
+    letter-spacing: var(--velm-tracking-tight);
     color: var(--text);
   }
   .velm-wordmark svg { flex: none; width: 20px; height: 20px; }
 
   /* ── The sidebar's search ───────────────────────────────────────────────────────────── */
-  .velm-search { position: relative; margin: 0 0 var(--pad); }
+  .velm-search { position: relative; margin: 0 0 12px; }
   .velm-search input {
     width: 100%;
-    height: 32px;
-    padding: 0 var(--pad) 0 28px;
+    height: var(--velm-control);
+    padding: 0 var(--pad) 0 30px;
     border: 0;
     border-radius: var(--r-small);
     background: var(--field);
     color: var(--text);
-    /* ⚠ 16px, not 13px. iOS zooms the whole page in when a field smaller than this takes
-       focus and does not zoom back out, which reads as the layout breaking. It is the one
-       place on this page where the device beats the Mac's own number. */
-    font-size: 16px;
-    line-height: 1;
-    font-family: inherit;
+    font: var(--t-body)/1 var(--velm-font-sans);
+    -webkit-appearance: none;
+    appearance: none;
   }
+  .velm-search input::placeholder { color: var(--velm-text-dim); }
   .velm-search::before {
     content: "";
     position: absolute;
-    left: var(--pad);
+    left: 10px;
     top: 50%;
     width: 14px;
     height: 14px;
     margin-top: -7px;
-    background: var(--faint);
+    background: var(--glyph-faint);
     -webkit-mask: var(--i-search) center/contain no-repeat;
     mask: var(--i-search) center/contain no-repeat;
     pointer-events: none;
   }
-  .velm-search input:focus-visible { outline: 2px solid var(--info); outline-offset: -2px; }
+  .velm-search input:focus { outline: 2px solid var(--info); outline-offset: -2px; }
+  /* The field's clear button, drawn like every other glyph on the page: the platform's own is
+     a bold white cross in dark mode, the one control here in nobody's style. */
+  .velm-search input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    margin: 0 -4px 0 6px;
+    background: var(--velm-text-muted);
+    -webkit-mask: var(--i-clear) center/contain no-repeat;
+    mask: var(--i-clear) center/contain no-repeat;
+    cursor: default;
+  }
+  @media (hover: hover) {
+    .velm-search input::-webkit-search-cancel-button:hover { background: var(--velm-text); }
+  }
 
   /* ── A sidebar row: a scope, or a folder ────────────────────────────────────────────
-     24 points tall, the label left in `BODY` and the count right in the numeric face — and
-     the count stays `faint` even on the selected row, which is what `scope_row` does. */
-  .velm-scopes, .velm-spaces { list-style: none; margin: 0; padding: 0; }
+     The label left and the count right in the numeric face. The current row is a neutral
+     wash and a medium weight — Open Bot Code's sidebar — so the accent keeps meaning
+     *selected on a board*. */
+  .velm-scopes, .velm-spaces { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
   .velm-scope {
     display: flex;
     align-items: center;
     gap: var(--pad);
     width: 100%;
     min-height: var(--row);
-    padding: 0 var(--pad);                          /* rect.shrink2(space::of(2), 0) */
+    padding: 0 var(--pad);
     border: 0;
     border-radius: var(--r-small);
     background: transparent;
-    color: var(--text);
+    color: var(--velm-text-secondary);
     font: inherit;
     font-size: var(--t-body);
     text-align: left;
-    cursor: pointer;
+    cursor: default;
     -webkit-tap-highlight-color: transparent;
     touch-action: manipulation;
-    transition: background-color 120ms ease-out;
+    transition: background-color var(--velm-duration-fast) var(--velm-ease-out);
   }
   .velm-scope-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .velm-scope .velm-count {
     margin-left: auto;
     flex: none;
     font: var(--t-numeric)/1 var(--mono);
+    font-variant-numeric: tabular-nums;
     color: var(--faint);
   }
-  /* ⚠ Guarded, because :hover latches on a touchscreen: a tapped row keeps the wash until
-     something else is tapped, so the page shows a row as pointed-at that nothing is pointing
-     at. `chrome.js` carries the same guard for the same reason. */
-  @media (hover: hover) { .velm-scope:hover { background: var(--hover); } }
+  /* ⚠ Guarded, because :hover latches on a touchscreen. */
+  @media (hover: hover) { .velm-scope:hover { background: var(--hover); color: var(--text); } }
   .velm-scope:active { background: var(--pressed); }
-  /* Written to catch `page`, `true` and `location` alike — the attribute has four legal
-     values and only `false` means *not this one*. */
+  /* Written to catch `page`, `true` and `location` alike — only `false` means *not this one*. */
   .velm-scope[aria-current]:not([aria-current="false"]) {
-    background: var(--accent-soft);
-    color: var(--on-accent-soft);
+    background: var(--pressed);
+    color: var(--text);
+    font-weight: var(--velm-weight-medium);
   }
   .velm-scope:focus-visible { outline: 2px solid var(--info); outline-offset: -2px; }
-  /* A pin rather than a dot: `docs/04-ui-reference.md` §5 marks a pinned folder, and a mark
-     that looks like punctuation reads as a typo. It indents the name, exactly as the Mac's
-     `ROW_BUTTON` offset does. */
+  /* A pin rather than a dot: `docs/04-ui-reference.md` §5 marks a pinned folder. */
   .velm-scope.is-pinned::before {
     content: "";
     flex: none;
     width: 12px;
     height: 12px;
-    background: var(--faint);
+    background: var(--glyph-faint);
     -webkit-mask: var(--i-pin) center/contain no-repeat;
     mask: var(--i-pin) center/contain no-repeat;
   }
-  .velm-scope[aria-current]:not([aria-current="false"])::before { background: var(--on-accent-soft); }
+  .velm-scope[aria-current]:not([aria-current="false"])::before { background: var(--muted); }
 
-  /* ⚠ 24 points is right on a mouse and wrong under a thumb. The Mac has no touch case; this
-     page's whole reason to exist is the machine that is not the Mac, so the row grows to
-     Apple's own 44 exactly where a finger is the pointer, and nowhere else. */
   @media (pointer: coarse) {
-    .velm-scope { min-height: 44px; }
-    .velm-search input { height: 44px; }
+    .velm-search input { font-size: 16px; }    /* iOS zooms a page whose focused field is under 16px */
   }
 
-  .velm-rule { height: 1px; margin: var(--pad) 0; border: 0; background: var(--border); }
+  .velm-rule { height: 1px; margin: 12px var(--pad); border: 0; background: var(--border); }
 
-  /* ⚠ One rule of `boards.js`'s own stylesheet is scoped `.velm-lib-side .velm-lib-note` — the
-     *"No folders yet"* line — and this nav does not carry that class, because
-     `layOutTheLibrary()` assigns it only on the branch that builds a nav from nothing. The
-     class is deliberately not added here: `.velm-lib-side` is a card-shaped panel at radius
-     10, and the Mac's sidebar is a flush panel edge with no border and no radius at all
-     (`show_separator_line(false)`), which is what this column already is. So the one orphaned
-     rule is restated against this file's own container instead. */
-  #velm-sidebar .velm-lib-note { margin: var(--pad) 0 0; font-size: var(--t-label); color: var(--faint); }
+  #velm-sidebar .velm-lib-note { margin: var(--pad) 0 0; padding: 0 var(--pad); font-size: var(--t-numeric); color: var(--faint); }
+  /* In the nav a caption lines up with the rows' text, not with their wash. */
+  .velm-sidebar :is(.velm-section, .velm-lib-section, .velm-lib-caption) { padding: 0 var(--pad); }
 
-  /* A section caption, in the sidebar and over a band. `section_label` uppercases, sizes to
-     LABEL, colours `muted` and letterspaces by 0.7 — so the script supplies "Recently opened"
-     and the stylesheet says it the way the Mac does. */
+  /* A section caption, in the sidebar and over a band. The script supplies "Recently opened"
+     and the stylesheet says it in capitals. */
   .velm-section, .velm-band-title {
-    margin: 12px 0 var(--unit);                     /* add_space(3) above, add_space(1) below */
+    margin: 16px 0 6px;
     font-size: var(--t-label);
-    font-weight: 400;
-    letter-spacing: 0.7px;
+    font-weight: var(--velm-weight-semibold);
+    letter-spacing: var(--velm-tracking-caps);
     text-transform: uppercase;
     color: var(--muted);
   }
@@ -399,157 +377,146 @@
   .velm-empty-note {
     margin: var(--unit) 0 0;
     padding: 0 var(--pad);
-    font-size: var(--t-label);
+    font-size: var(--t-numeric);
     color: var(--faint);
   }
 
   /* ── The main column's header ───────────────────────────────────────────────────────── */
-  .velm-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .velm-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-height: var(--velm-control); }
   h1 {
     margin: 0;
     font-size: var(--t-screen);
-    /* ⚠ **Regular, and it is not an omission.** `screen_title` and a card's title both call
-       `.strong()` and both then call `.color(palette.text)` — and in egui 0.35 `strong` is a
-       *colour* flag consulted only by `get_text_color`, where an explicit `text_color` is
-       tested first and wins (`widget_text.rs:481`). It never touches the font. Nor could it
-       help if it did: nothing installs a bold face, so `FontFamily::Proportional` is epaint's
-       bundled Ubuntu-Light and has exactly one weight. The Mac library is set end to end in
-       one weight, and 600 here would be the difference a screenshot comparison finds first. */
-    font-weight: 400;
-    letter-spacing: -0.01em;
+    font-weight: var(--velm-weight-semibold);
+    letter-spacing: var(--velm-tracking-tight);
+    line-height: 1.25;
     color: var(--text);
   }
-  .velm-head-actions { margin-left: auto; display: flex; align-items: center; gap: var(--pad); }
+  .velm-head-actions { margin-left: auto; display: flex; align-items: center; gap: var(--pad); flex-wrap: wrap; }
   /* aria-live: on a tablet this line is the only thing that says a request is in flight. */
   .sub { margin: var(--unit) 0 0; color: var(--muted); font-size: var(--t-body); }
   .where {
     margin: 2px 0 0;
     color: var(--faint);
-    /* Monospace for anything that names a machine, the same stack every count uses. */
     font: var(--t-numeric)/1.4 var(--mono);
     overflow-wrap: anywhere;
   }
-  header { margin-bottom: var(--gutter); }          /* add_space(4) under the header */
+  header { margin-bottom: 20px; }
 
-  /* ── Buttons ────────────────────────────────────────────────────────────────────────── */
+  /* ── Buttons — Open Bot Code's: a quiet secondary, one filled primary ─────────────── */
   .btn {
     appearance: none;
     -webkit-appearance: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-height: 32px;
+    gap: 6px;
+    min-height: var(--velm-control);
     padding: 0 12px;
-    border: 1px solid var(--border);
+    border: 0;
     border-radius: var(--r-small);
     background: var(--surface);
-    color: inherit;
-    font: inherit;
-    cursor: pointer;
+    box-shadow: 0 0 0 1px var(--velm-border-strong), var(--velm-shadow-card);
+    color: var(--text);
+    font: var(--velm-weight-medium) var(--t-body)/1 var(--velm-font-sans);
+    cursor: default;
     text-decoration: none;
     white-space: nowrap;
-    /* §3: motion is functional and fast, 120-160ms, ease-out. */
-    transition: background-color 120ms ease-out;
-    -webkit-tap-highlight-color: transparent;       /* iOS paints its own grey flash otherwise */
-    touch-action: manipulation;                     /* drops the 300ms double-tap-to-zoom wait */
+    transition-property: background-color, box-shadow, scale;
+    transition-duration: var(--velm-duration-fast);
+    transition-timing-function: var(--velm-ease-out);
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
   }
-  @media (hover: hover) { .btn:hover { background: var(--hover); } }
-  .btn:active { background: var(--pressed); }
+  @media (hover: hover) { .btn:hover { background: color-mix(in srgb, var(--surface), var(--velm-wash-ink) 4%); } }
+  .btn:active { background: color-mix(in srgb, var(--surface), var(--velm-wash-ink) 8%); scale: 0.98; }
   .btn:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
-  /* The one filled button on the screen, as on the Mac's header. `on_accent` is charcoal
-     rather than white because white on this teal is 3.2:1 and fails AA. */
-  .btn-accent { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-  @media (hover: hover) { .btn-accent:hover { background: var(--accent); filter: brightness(1.06); } }
+  .btn:disabled { opacity: 0.45; }
+  /* The one filled button on the screen. The fill is the accent a step deeper, so white on it
+     is 5.2:1 (AA) — the bare accent gives 4.0. */
+  .btn-accent { background: var(--velm-accent-fill); box-shadow: none; color: var(--on-accent); }
+  @media (hover: hover) { .btn-accent:hover { background: var(--velm-accent-fill-hover); } }
+  .btn-accent:active { background: var(--velm-accent-fill-hover); }
   .btn-danger { color: var(--danger); }
-  /* A 24-point square, which is what `icon_button(…, space::of(6), …)` is. */
+  @media (hover: hover) { .btn-danger:hover { background: var(--velm-danger-soft); } }
+  /* A square icon button. */
   .velm-icon-btn {
-    min-height: var(--row);
-    width: var(--row);
+    min-height: var(--velm-control-sm);
+    width: var(--velm-control-sm);
     padding: 0;
     flex: none;
+    background: transparent;
+    box-shadow: none;
   }
+  @media (hover: hover) { .velm-icon-btn:hover { background: var(--hover); } }
   .velm-icon-btn::before {
     content: "";
-    width: 13px;
-    height: 13px;
-    background: var(--text);
+    width: 14px;
+    height: 14px;
+    background: var(--muted);
     -webkit-mask: var(--glyph) center/contain no-repeat;
     mask: var(--glyph) center/contain no-repeat;
   }
-  .velm-icon-btn[aria-pressed="true"] {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-  }
-  .velm-icon-btn[aria-pressed="true"]::before { background: var(--on-accent-soft); }
+  .velm-icon-btn[aria-pressed="true"] { background: var(--pressed); }
+  .velm-icon-btn[aria-pressed="true"]::before { background: var(--text); }
   #velm-group-flat { --glyph: var(--i-grid); }
   #velm-group-folders { --glyph: var(--i-folder-lg); }
-  #velm-grouping { display: flex; gap: var(--unit); }
-  @media (pointer: coarse) {
-    .btn { min-height: 44px; }
-    .velm-icon-btn { width: 44px; }
-  }
+  #velm-grouping { display: flex; gap: 2px; padding: 2px; border-radius: var(--r-small); background: var(--field); }
 
   /* ── A message, a warning, the connect panel ────────────────────────────────────────
      One object twice: a line naming what happened, and a paragraph naming what to do about
-     it. The warning is the softer of the two because the thing it describes has not stopped
-     anything yet. Radius 5 and a hairline — a card's own frame, since that is what every
-     raised thing on this screen is. */
+     it. The warning is the softer of the two because what it describes has not stopped
+     anything yet. */
   .message, .warning, .panel {
-    border: 1px solid var(--border);
     border-radius: var(--r-medium);
-    padding: 12px;
+    padding: 14px 16px;
     margin: 0 0 var(--gutter);
     max-width: 72ch;
   }
-  .message, .panel { background: var(--surface); }
-  .warning { background: var(--info-soft); }
-  /* Bold here and regular on a card, deliberately: a card is the Mac library, where every
-     string is one weight (see the `h1`), and a message is this page's own chrome for a
-     condition the Mac has no equivalent of — there is no server to fail to reach. */
-  .message strong, .warning strong { display: block; font-weight: 600; margin-bottom: var(--unit); }
-  .message p, .warning p { margin: 0; color: var(--muted); font-size: var(--t-body); }
+  .message, .panel {
+    background: var(--surface);
+    box-shadow: 0 0 0 1px var(--border), var(--velm-shadow-card);
+  }
+  .message { box-shadow: inset 3px 0 0 var(--velm-danger), 0 0 0 1px var(--border), var(--velm-shadow-card); }
+  .warning { background: var(--velm-warning-soft); color: var(--velm-text); }
+  .message strong, .warning strong { display: block; font-weight: var(--velm-weight-semibold); margin-bottom: var(--unit); }
+  .message p, .warning p { margin: 0; color: var(--velm-text-secondary); font-size: var(--t-body); }
   .warning strong + p + strong { margin-top: 12px; }   /* two warnings stack; see `show()` */
 
-  .panel { max-width: 48ch; }
-  .panel label.field { display: block; font-size: var(--t-body); margin-bottom: var(--unit); }
+  .panel { max-width: 52ch; padding: 20px; }
+  .panel label.field { display: block; font-size: var(--t-body); font-weight: var(--velm-weight-medium); margin-bottom: 6px; }
   .panel input[type="text"],
   .panel input[type="password"] {
     display: block;
     width: 100%;
-    min-height: 44px;
-    padding: 0 var(--pad);
-    border: 1px solid var(--border);
+    min-height: var(--velm-control);
+    padding: 0 10px;
+    border: 0;
     border-radius: var(--r-small);
-    background: var(--surface);
-    color: inherit;
-    /* ⚠ 16px, not 13px — see the search field. */
-    font-size: 16px;
-    line-height: 1.4;
-    font-family: inherit;
+    background: var(--field);
+    color: var(--text);
+    font: var(--t-body)/1.4 var(--velm-font-sans);
   }
-  .panel input:focus-visible { outline: 2px solid var(--info); outline-offset: -1px; border-color: var(--info); }
-  .panel .hint { margin: var(--unit) 0 12px; color: var(--muted); font-size: var(--t-numeric); }
+  .panel input:focus { outline: 2px solid var(--info); outline-offset: -2px; }
+  @media (pointer: coarse) {
+    .panel input[type="text"], .panel input[type="password"] { font-size: 16px; }
+  }
+  .panel .hint { margin: 6px 0 14px; color: var(--muted); font-size: var(--t-numeric); }
   .panel .check {
     display: flex;
     align-items: center;
     gap: var(--pad);
-    /* The whole row is the target, not the 18px box inside it. */
-    min-height: 44px;
-    cursor: pointer;
+    /* The whole row is the target, not the box inside it. */
+    min-height: var(--velm-control);
+    cursor: default;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
-  .panel .check input { width: 18px; height: 18px; flex: none; accent-color: var(--accent); }
+  .panel .check input { width: 16px; height: 16px; flex: none; accent-color: var(--accent); }
   .panel code { font: var(--t-numeric)/1 var(--mono); }
 
   /* ── Bands and the grid ─────────────────────────────────────────────────────────────
-     `columns_that_fit` is `floor((available + gutter) / (CARD_WIDTH + gutter))`, and
-     `repeat(auto-fill, …)` computes exactly that from the track's own maximum — so the wrap
-     point is the Mac's arithmetic rather than a restatement of it.
-
-     ⚠ The track is `minmax(0, 236px)` and not a bare `236px`: a fixed track cannot shrink, so
-     on a phone narrower than one card the grid would push the document sideways. This gives
-     the same column count at every width that has room and stops short of overflowing. */
+     ⚠ The track is `minmax(0, 236px)` and not a bare `236px`: a fixed track cannot shrink,
+     so on a phone narrower than one card the grid would push the document sideways. */
   .velm-grid {
     display: grid;
     gap: var(--gutter);
@@ -557,13 +524,11 @@
     align-items: start;
   }
   .velm-band { margin: 0; }
-  .velm-band + .velm-band { margin-top: 12px; }
+  .velm-band + .velm-band { margin-top: 24px; }
   .velm-band:first-child .velm-band-title { margin-top: 0; }
 
-  /* ⚠ A grid of its own when the script hands it bare cards. `render()` appended
-     `.velm-card` straight into `#velm-boards` before this page grew bands, and it is allowed
-     to again — a build where only one of the two files has been updated must still list the
-     boards rather than stacking them full width down the page. */
+  /* ⚠ A grid of its own when the script hands it bare cards, so a build where only one of the
+     two files has been updated still lists the boards. */
   #velm-boards:has(> .velm-card) {
     display: grid;
     gap: var(--gutter);
@@ -572,13 +537,9 @@
   }
 
   /* ── A card ─────────────────────────────────────────────────────────────────────────
-     236 × 176 including its own hairline — `Frame::paint` strokes `Inside`, so `border-box`
-     is the exact translation and the content box is 218 × 158.
-
-     ⚠ The leading inside a card is **4**, not the 16 between cards. They were one value once
-     and it cost 24 points of every card's height, with the text floating in the middle
-     instead of hanging off the picture (feedback 22). A gutter and a leading are two
-     measurements that happen to look like one. */
+     A surface, a ring and the faintest shadow; hover lifts it. The picture hangs off the top
+     and the words off the picture — the leading inside a card is 4, not the 16 between cards
+     (feedback 22: a gutter and a leading are two measurements that look like one). */
   .velm-card {
     display: flex;
     flex-direction: column;
@@ -586,48 +547,49 @@
     position: relative;
     max-width: var(--card-w);
     height: var(--card-h);
-    padding: var(--pad);
-    border: 1px solid var(--border);
+    padding: 6px 6px 8px;
+    border: 0;
     border-radius: var(--r-medium);
     background: var(--surface);
+    box-shadow: 0 0 0 1px var(--border), var(--velm-shadow-card);
     color: inherit;
     font: inherit;
     text-align: left;
     text-decoration: none;
     overflow: hidden;
-    cursor: pointer;
+    cursor: default;
     appearance: none;
     -webkit-appearance: none;
     -webkit-tap-highlight-color: transparent;
     touch-action: manipulation;
-    transition: border-color 120ms ease-out;
+    transition-property: box-shadow, translate;
+    transition-duration: var(--velm-duration);
+    transition-timing-function: var(--velm-ease-out);
   }
-  /* ⚠ Hover **replaces** the hairline — same rect, same radius, same width, `info` instead of
-     `border`. Not an added ring and not a shadow: a second box drawn around a card is what a
-     design with no shadows looks like when somebody reaches for one. */
-  @media (hover: hover) { .velm-card:hover { border-color: var(--info); } }
-  .velm-card:active { background: var(--backdrop); }
-  .velm-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  /* A card with no picture — which today is every card, see the well — centres what it has
-     rather than leaving 108 points of air at the top. */
-  .velm-card:not(:has(.velm-card-well)) { justify-content: center; }
+  @media (hover: hover) {
+    .velm-card:hover { box-shadow: 0 0 0 1px var(--velm-border-strong), var(--velm-shadow-float); translate: 0 -1px; }
+  }
+  .velm-card:active { translate: none; }
+  .velm-card:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+  /* A card with no picture centres what it has rather than leaving air at the top. */
+  .velm-card:not(:has(.velm-card-well)) { justify-content: center; padding: 12px; }
 
-  /* The picture slot. Filled `canvas` and **not** `raised`: this is a picture of a board, so
-     the bars beside a board that does not fit have to be the colour a board is. */
+  /* The picture slot. Filled `canvas`: this is a picture of a board, so the bars beside a
+     board that does not fit have to be the colour a board is. */
   .velm-card-well {
     flex: none;
     display: flex;
     align-items: center;
     justify-content: center;
     height: var(--well-h);
-    border: 1px solid var(--border);
-    border-radius: var(--r-small);
+    margin-bottom: 4px;
+    border-radius: calc(var(--r-medium) - 2px);
     background: var(--canvas);
+    box-shadow: inset 0 0 0 1px var(--border);
     overflow: hidden;
   }
-  /* ⚠ Fit, never fill, and **never upscale** — `scale = min(w/tw, h/th, 1.0)`. A board is any
-     aspect ratio at all, and cropping a wide one to a card-shaped hole hides the part that
-     identifies it. `object-fit: cover` is right for a *link card's* banner and wrong here. */
+  /* ⚠ Fit, never fill, and **never upscale** — a board is any aspect ratio at all, and
+     cropping a wide one hides the part that identifies it. */
   .velm-card-well img {
     display: block;
     max-width: 100%;
@@ -635,23 +597,19 @@
     width: auto;
     height: auto;
   }
-  /* No picture: the mono mark at 28, which is `mark::MINIMUM_SIZE` — below it the negative
-     space between the brackets closes and it stops reading as four brackets. */
+  /* No picture: the mark at 28, `mark::MINIMUM_SIZE`. */
   .velm-card-well::after {
     content: "";
     width: 28px;
     height: 28px;
-    background: var(--border);
+    background: var(--velm-border-strong);
     -webkit-mask: var(--i-mark) center/contain no-repeat;
     mask: var(--i-mark) center/contain no-repeat;
   }
   .velm-card-well:has(img)::after { display: none; }
 
-  /* Starred. ⚠ An **indicator**, not a button: `/api/v1/library` reports `starred` and there
-     is no route that sets it, so a star you could press here would be a control whose only
-     outcome is nothing happening. It reads the same as the Mac's set star — the filled glyph
-     is the state and the colour only agrees with it, per `docs/05` §6. Positioned against the
-     card, so it lands in the same place whether the script nests it in the well or beside it. */
+  /* Starred: an **indicator**, a small chip over the picture's corner. The filled glyph is
+     the state and the colour only agrees with it, per `docs/05` §6. */
   .velm-card-star {
     position: absolute;
     top: 12px;
@@ -659,29 +617,28 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 20px;                                    /* ROW_BUTTON = space::of(5) */
-    height: 20px;
-    border-radius: var(--r-small);
-    background: var(--accent-soft);
-    box-shadow: inset 0 0 0 1px var(--accent);      /* an inside stroke, not a shadow */
+    width: 22px;
+    height: 22px;
+    border-radius: var(--velm-radius-sm);
+    background: var(--velm-float);
+    box-shadow: 0 0 0 1px var(--border), var(--velm-shadow-card);
   }
   .velm-card-star::before {
     content: "";
-    width: 11.2px;                                  /* the glyph takes 56% of the button */
-    height: 11.2px;
-    background: var(--on-accent-soft);
+    width: 12px;
+    height: 12px;
+    background: var(--velm-warning);
     -webkit-mask: var(--i-star) center/contain no-repeat;
     mask: var(--i-star) center/contain no-repeat;
   }
 
   .velm-card > strong, .velm-card-title {
-    /* Regular — see the `h1`. */
-    font-weight: 400;
+    padding: 0 4px;
+    font-weight: var(--velm-weight-medium);
     font-size: var(--t-body);
     line-height: 20px;
     color: var(--text);
-    /* One line, always. A title that wrapped made its own card taller than the ones beside
-       it, which is the raggedness `CARD_HEIGHT` exists to remove. */
+    /* One line, always: a title that wrapped made its card taller than its neighbours. */
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -690,18 +647,17 @@
   .velm-card-meta {
     display: flex;
     align-items: center;
-    gap: var(--unit);
+    gap: 6px;
     min-width: 0;
-    font-size: var(--t-label);
-    line-height: 19px;
+    padding: 0 4px;
+    font-size: var(--t-numeric);
+    line-height: 18px;
     color: var(--faint);
   }
-  .velm-card-count { flex: none; font: var(--t-numeric)/1 var(--mono); }
+  .velm-card-count { flex: none; font: var(--t-numeric)/1 var(--mono); font-variant-numeric: tabular-nums; }
   .velm-card-when { flex: none; }
   /* ⚠ Laid out from the **opposite edge**, so the count and the date keep the same column on
-     every card whether or not there is a folder to name — which is the whole reason the chip
-     shares this row instead of taking one of its own. Truncated, because a long folder name
-     is not worth pushing the date off its own row for. */
+     every card whether or not there is a folder to name. */
   .velm-card-folder {
     margin-left: auto;
     min-width: 0;
@@ -717,100 +673,93 @@
     width: 11px;
     height: 11px;
     margin-right: var(--unit);
-    background: var(--faint);
+    background: var(--glyph-faint);
     -webkit-mask: var(--i-folder) center/contain no-repeat;
     mask: var(--i-folder) center/contain no-repeat;
   }
 
-  /* A pinned folder, at a card's own size — the size is the point, since it shares a row with
-     starred boards and a tile of a different height would break the row the band exists to
-     be. It reads as a container through what fills it: the folder mark where a board has its
-     picture, on `raised` rather than a picture's own ground, and a count of boards. */
+  /* A pinned folder, at a card's own size, on `raised` with the folder mark. */
   .velm-folder .velm-card-well { background: var(--raised); }
   .velm-folder .velm-card-well::after {
-    width: 36px;                                    /* space::of(9) */
+    width: 36px;
     height: 36px;
     background: var(--muted);
     -webkit-mask-image: var(--i-folder-lg);
     mask-image: var(--i-folder-lg);
   }
 
-  .velm-empty { margin: 24px 0 0; color: var(--muted); }
+  /* An empty scope: said in the middle of the space the cards would have used. */
+  .velm-empty {
+    margin: 24px 0 0;
+    padding: 48px 24px;
+    border-radius: var(--r-medium);
+    box-shadow: inset 0 0 0 1px var(--border);
+    color: var(--muted);
+    text-align: center;
+  }
 
   /* ── Import ─────────────────────────────────────────────────────────────────────────── */
-  #velm-import { margin: 28px 0 0; max-width: 72ch; }
-  #velm-import h2 { font-size: var(--t-panel); font-weight: 400; margin: 0 0 var(--pad); }
-  #velm-import .steps { margin: 0 0 12px; padding-left: 20px; line-height: 1.7; }
-  /* ⚠ The two `var(--edge, …)` / `var(--raised, #fff)` fallbacks this used to carry named
-     tokens the page never defined, so the fallback was what rendered — and defining `--raised`
-     above would silently have restyled the drop zone to PEARL. Written against real tokens. */
+  #velm-import { margin: 32px 0 0; max-width: 72ch; }
+  #velm-import h2 { font-size: var(--t-panel); font-weight: var(--velm-weight-semibold); margin: 0 0 var(--pad); }
+  #velm-import .steps { margin: 0 0 12px; padding-left: 20px; line-height: 1.7; color: var(--velm-text-secondary); }
   .velm-import-drop {
-    min-height: 76px;
-    padding: var(--pad);
-    border: 1px dashed var(--border);
-    border-radius: var(--r-small);
+    min-height: 88px;
+    padding: 12px;
+    border: 1px dashed var(--velm-border-strong);
+    border-radius: var(--r-medium);
     background: var(--surface);
     font: var(--t-numeric)/1.5 var(--mono);
     overflow: hidden;
     white-space: pre-wrap;
   }
-  .velm-import-drop:empty::before { content: attr(data-empty); color: var(--faint); }
-  .velm-import-drop:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .velm-import-drop:empty::before { content: attr(data-empty); color: var(--velm-text-dim); }
+  .velm-import-drop:focus { outline: 2px solid var(--info); outline-offset: 1px; border-color: transparent; }
   #velm-import-name {
     display: block;
     width: 100%;
     max-width: 48ch;
-    margin: var(--pad) 0;
-    min-height: 44px;
-    padding: 0 var(--pad);
-    border: 1px solid var(--border);
+    margin: 12px 0;
+    min-height: var(--velm-control);
+    padding: 0 10px;
+    border: 0;
     border-radius: var(--r-small);
-    background: var(--surface);
-    color: inherit;
-    font-size: 16px;                                /* 16, for the iOS reason above */
-    line-height: 1.4;
-    font-family: inherit;
+    background: var(--field);
+    color: var(--text);
+    font: var(--t-body)/1.4 var(--velm-font-sans);
   }
+  #velm-import-name:focus { outline: 2px solid var(--info); outline-offset: -2px; }
+  @media (pointer: coarse) { #velm-import-name { font-size: 16px; } }
   #velm-import-said[data-bad="true"] { color: var(--danger); }
 
   /* ── Accounts: the invite panel and the share panel ─────────────────────────────────
-     Both are `.panel`, so they take the connect form's own frame, field and hint rules and
-     add nothing to the page's vocabulary except the code readout. They are wider than the
-     connect form because each one carries a list.
-
-     ⚠ Neither is drawn unless `boards.js` has an answer from `GET /api/v1/whoami` that says
-     the person may use it. A control that is on screen and answers 403 is the described
-     gesture this repository has a standing rule against. */
+     Both are `.panel`. ⚠ Neither is drawn unless `GET /api/v1/whoami` says the person may use
+     it: a control that is on screen and answers 403 is a described gesture this repository
+     has a standing rule against. */
   #velm-invites, #velm-share { max-width: 60ch; }
   #velm-invites h2, #velm-share h2 {
     font-size: var(--t-panel);
-    font-weight: 400;
+    font-weight: var(--velm-weight-semibold);
     margin: 0 0 var(--pad);
-    /* A board title arrives here over the wire, so it is written with `textContent` and it is
-       kept to one line: a board called by a paragraph would push the whole panel down. */
+    /* A board title arrives over the wire: one line, `textContent`. */
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .panel-actions { display: flex; flex-wrap: wrap; gap: var(--pad); margin-top: var(--pad); }
+  .panel-actions { display: flex; flex-wrap: wrap; gap: var(--pad); margin-top: 12px; }
 
   /* ── The code, once it is made ──────────────────────────────────────────────────────
-     ⚠ **This is the one thing on the page that has to be readable across a room and over a
-     telephone**, so it is the one thing set larger than the screen title. Monospace, because
-     the alphabet drops `O`, `I`, `L` and `U` precisely so that no two characters look alike,
-     and a proportional face gives that back. `user-select: all` makes one tap or one click
-     select the whole code, which is the fallback whenever the clipboard is not available:
-     `navigator.clipboard` is undefined on a plain http address, and this page is opened over
-     plain http on a home network more often than not. */
+     ⚠ **The one thing on the page that has to be readable across a room and over a
+     telephone**, so it is set larger than the screen title, in monospace (the alphabet drops
+     `O`, `I`, `L`, `U` so no two characters look alike). `user-select: all` makes one tap
+     select the whole code — the fallback when `navigator.clipboard` is missing on plain http. */
   .velm-code {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 12px;
     margin: 12px 0;
-    padding: 12px;
-    border: 1px solid var(--accent);
-    border-radius: var(--r-small);
+    padding: 12px 16px;
+    border-radius: var(--r-medium);
     background: var(--accent-soft);
   }
   .velm-code-value {
@@ -826,19 +775,16 @@
   }
   .velm-code .btn { flex: none; }
 
-  /* ── A list of codes, or of people ──────────────────────────────────────────────────
-     A plain list, one row each, with the destructive verb at the end of its own row. The row
-     grows to 44 on a coarse pointer for the same reason every other row on this page does. */
+  /* ── A list of codes, or of people ──────────────────────────────────────────────────── */
   .velm-rows { list-style: none; margin: 0 0 12px; padding: 0; }
   .velm-rows li {
     display: flex;
     align-items: center;
     gap: var(--pad);
-    min-height: 32px;
+    min-height: var(--velm-row);
     padding: var(--unit) 0;
     border-bottom: 1px solid var(--border);
   }
-  @media (pointer: coarse) { .velm-rows li { min-height: 44px; } }
   .velm-rows .velm-row-name {
     flex: 1 1 auto;
     min-width: 0;
@@ -846,56 +792,47 @@
     font: var(--t-numeric)/1.4 var(--mono);
     letter-spacing: 0.06em;
   }
-  .velm-rows .velm-row-when { flex: none; color: var(--faint); font-size: var(--t-label); }
+  .velm-rows .velm-row-when { flex: none; color: var(--faint); font-size: var(--t-numeric); }
   .velm-rows .btn { flex: none; }
   .velm-said { margin: var(--pad) 0 0; color: var(--muted); font-size: var(--t-numeric); }
   .velm-said[data-bad="true"] { color: var(--danger); }
 
   /* ── The share button on a card ─────────────────────────────────────────────────────
-     ⚠ **A sibling of the card, not a child of it.** A card is an `<a href>`, and a button
-     inside an anchor is not markup a browser has one answer for: the press either follows the
-     link or does not, depending on which browser it is. So the anchor and the button are two
-     children of one wrapper, and the button is laid over the card's picture slot.
-
-     It is the last child so it is painted over the card without a `z-index`, and the wrapper
-     takes no size of its own: the card is 236 x 176 and stays the grid's unit. */
+     ⚠ **A sibling of the card, not a child of it**: a button inside an `<a href>` has no one
+     answer across browsers. Laid over the picture slot, last child, no `z-index`. */
   .velm-cell { position: relative; flex: none; }
   .velm-share-btn {
     position: absolute;
-    top: var(--unit);
-    left: var(--unit);
-    min-height: 20px;
+    top: 12px;
+    left: 12px;
+    min-height: 24px;
     padding: 0 var(--pad);
-    font-size: var(--t-label);
-    background: var(--surface);
+    font-size: var(--t-numeric);
+    background: var(--velm-float);
   }
   @media (pointer: coarse) { .velm-share-btn { min-height: 44px; } }
-  /* The list layout puts it at the end of the row instead, where the row's own flex handles
-     it and nothing has to be laid over anything. The hairline moves from the row to this
-     wrapper, or it would stop short of the button and read as a row that failed to finish. */
   .velm-rowcell { display: flex; align-items: center; border-bottom: 1px solid var(--border); }
   .velm-rowcell > a { flex: 1 1 auto; min-width: 0; border-bottom: 0; }
   .velm-rowcell > .velm-share-btn { position: static; margin-left: var(--pad); }
 
-  /* The two panels use the sidebar's own section label, without the sidebar's indent. */
   #velm-invites .velm-section, #velm-share .velm-section { padding: 0; }
 
-  footer { margin-top: 32px; }
+  footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); }
   .note { margin: 0 0 12px; color: var(--muted); font-size: var(--t-numeric); max-width: 72ch; }
   .footer-actions { display: flex; flex-wrap: wrap; gap: var(--pad); }
 
   @media (prefers-reduced-motion: reduce) {
-    .btn, .velm-card, .velm-scope { transition: none; }
+    .velm-card:hover { translate: none; }
+    .btn:active { scale: none; }
   }
 
   /* ── Narrow ─────────────────────────────────────────────────────────────────────────
-     The Mac has no narrow case; a phone is the case this page exists for. The sidebar stops
-     being a column and becomes a band above the boards, keeping its own ground so the two
-     panels still read as two panels. */
+     The sidebar stops being a column and becomes a band above the boards. */
   @media (max-width: 760px) {
     .velm-shell { display: block; }
     .velm-sidebar {
       width: auto;
+      border-right: 0;
       border-bottom: 1px solid var(--border);
       padding-left: max(12px, env(safe-area-inset-left));
       padding-right: max(12px, env(safe-area-inset-right));
@@ -903,14 +840,24 @@
     .velm-sidebar-inner { position: static; }
     .velm-main { padding: 16px; padding-bottom: max(48px, env(safe-area-inset-bottom)); }
   }
-  /* One card per row under about a phone's width, rather than one 236-point card with a
-     stripe of empty page beside it. */
+  /* One card per row under about a phone's width. */
   @media (max-width: 480px) {
     .velm-grid, #velm-boards:has(> .velm-card) { grid-template-columns: minmax(0, 1fr); }
     .velm-card { max-width: none; }
   }
 </style>
 
+<!-- The board tabs: the library first, then one per open board. Built by `shell.js`, shown
+     while a board is open. -->
+<div class="velm-tabs" id="velm-tabs" role="tablist" aria-label="Open boards" hidden></div>
+
+<!-- The library and the open boards, one in front at a time. With no board open the two
+     wrappers are plain blocks and the page scrolls as it always has. With one open, `shell.js`
+     makes each fill the space under the tabs and keeps the one behind laid out but invisible —
+     never `display: none`, which would size every board's canvas to nothing and throw away
+     the list's scroll position. Structural only: style `.velm-shell` and what is inside it. -->
+<div class="velm-panels" id="velm-panels">
+<div class="velm-library" id="velm-library">
 <div class="velm-shell">
   <!-- ── The sidebar ────────────────────────────────────────────────────────────────────
        Its rows are built by `boards.js` from `/api/v1/library`, so an unwired build shows the
@@ -1152,11 +1099,12 @@
     </footer>
   </main>
 </div>
+</div>
 
-<script type="module">
-  // Nothing runs on import: `boards.js` is a module of pure helpers plus one `mount`, which is
-  // what lets a Node harness drive the URL builder, the token lookup and the failure
-  // classifier without a browser.
-  import { mount } from './boards.js';
-  mount();
-</script>
+<!-- Each open board, an iframe of its own (`shell.js`). -->
+<div class="velm-stage" id="velm-stage" hidden></div>
+</div>
+
+<!-- The boot: the library (`boards.js`, a module of pure helpers plus one `mount`, which is what
+     lets a Node harness drive it without a browser), the board tabs, and the host protocol. -->
+<script type="module" src="shell.js"></script>

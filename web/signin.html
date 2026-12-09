@@ -94,59 +94,44 @@
   ══════════════════════════════════════════════════════════════════════════════════════
 -->
 
+<link rel="stylesheet" href="tokens.css">
 <style>
   /* ════════════════════════════════════════════════════════════════════════════════════
-     The palette is `crates/vellum-ui/src/theme.rs`'s, under theme.rs's own role names, and
-     it is the same subset `boards.html` carries. Duplicated rather than imported: this page
-     is one screen with no script of its own until `signin.js` arrives, and a stylesheet
-     `<link>` is a second request standing between a person and the only field on the page.
-     ⚠ Whoever unifies the palette across `boards.html`, `index.html` and `chrome.js` should
-     take this file with them — it is the third copy, and it is named here so it is not the
-     one that gets missed.
-
-     ⚠ **Light only, and there is no `prefers-color-scheme` block below on purpose.**
-     `ThemePreference::resolve` answers `Light` whatever it is asked — *"i want only light
-     mode"* — so a page that flipped to dark would not match the library it opens.
-
-     ⚠ **Structure is drawn with a hairline, never a shadow**, and the light ramp's steps are
-     8/255 apart (feedback 22): the gaps *are* the structure.
+     Every colour comes from `tokens.css`, the one file in web/ that spells a colour — the
+     same palette as the library and the board, light and dark, in the host's accent. The
+     names below are aliases onto it, kept because the rules read them by role.
      ════════════════════════════════════════════════════════════════════════════════════ */
   :root {
-    --backdrop: #F7F9FA;        /* MILK   — the page behind the card */
-    --surface: #FCFDFE;         /* BONE   — the card itself */
-    --field: #E5EAED;           /* FROST  — `Palette::well` */
-    --hover: #DCEBEF;
-    --pressed: #D0E6EC;
-    --border: #E5EAED;          /* FROST  — every hairline on this page */
-    --text: #1A1D1F;            /* INK */
-    --muted: #5C656B;           /* INK_MUTED */
-    --faint: #8B959B;           /* INK_FAINT */
-    --accent: #00A38C;          /* SIGNAL_TEAL */
-    --on-accent: #1A1D1F;       /* charcoal on the teal is 5.3:1; white is 3.2:1 and fails AA */
-    --info: #6FD6E6;            /* MONITOR_CYAN — focus, and only focus */
-    --info-soft: #E8F8FB;
-    --danger: #E65B58;          /* XR_RED — destruction, and nothing else */
-    --danger-soft: #FBEAEA;
+    --backdrop: var(--velm-bg);
+    --surface: var(--velm-surface);
+    --field: var(--velm-field);
+    --hover: var(--velm-hover);
+    --pressed: var(--velm-pressed);
+    --border: var(--velm-border);
+    --text: var(--velm-text);
+    --muted: var(--velm-text-muted);
+    --faint: var(--velm-text-muted);
+    --accent: var(--velm-accent);
+    --on-accent: var(--velm-on-accent);
+    --info: var(--velm-focus);
+    --danger: var(--velm-danger-text);
 
     --unit: 4px;
     --pad: 8px;
-    --r-small: 4px;             /* radius::SMALL  — a field, a button */
-    --r-medium: 5px;            /* radius::MEDIUM — a card, a message */
+    --r-small: var(--velm-radius-sm);
+    --r-medium: var(--velm-radius-lg);
 
-    --t-label: 11px;            /* LABEL */
-    --t-numeric: 12px;          /* NUMERIC */
-    --t-body: 13px;             /* BODY */
-    --t-screen: 20px;           /* SCREEN_TITLE */
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --t-label: var(--velm-size-caption);
+    --t-numeric: var(--velm-size-meta);
+    --t-body: var(--velm-size-body);
+    --t-screen: var(--velm-size-heading);
+    --mono: var(--velm-font-mono);
   }
 
-  /* ⚠ **The one rule this page cannot work without**, and it is copied from `boards.html`
-     with its reasoning intact because a fresh file is exactly where it gets forgotten.
-     `signin.js` drives every visibility decision through `el.X.hidden`, and an author
-     `display` beats the user agent's `[hidden] { display: none }` — so a `.btn` declared
-     `display: inline-flex` is **visible** while carrying the attribute. Every `display`
-     added below is another way in. `!important` because the whole point is that no later
-     rule can win. */
+  /* ⚠ **The one rule this page cannot work without.** `signin.js` drives every visibility
+     decision through `el.X.hidden`, and an author `display` beats the user agent's
+     `[hidden] { display: none }` — so a `.btn` declared `display: inline-flex` is **visible**
+     while carrying the attribute. `!important` because no later rule may win. */
   [hidden] { display: none !important; }
 
   * { box-sizing: border-box; }
@@ -156,13 +141,15 @@
     min-height: 100%;
     background: var(--backdrop);
     color: var(--text);
-    font: var(--t-body)/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    font: var(--t-body)/var(--velm-leading) var(--velm-font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     -webkit-text-size-adjust: 100%;
   }
 
   /* One column, centred, and `dvh` so the card is not pushed under an iOS toolbar when the
-     software keyboard is up. `justify-content: center` with `padding` rather than a margin,
-     so a card taller than the viewport scrolls instead of being clipped at the top. */
+     software keyboard is up. `padding` rather than a margin, so a card taller than the
+     viewport scrolls instead of being clipped at the top. */
   body {
     display: flex;
     flex-direction: column;
@@ -176,67 +163,60 @@
   main { width: 100%; max-width: 380px; }
 
   /* ── The wordmark ───────────────────────────────────────────────────────────────────
-     `mark.rs`'s own grid: four corner brackets on 48 units, inset 8, 12-unit arms at 2.5
-     stroke. The top-left corner is the accented one, always — it is what gives the mark a
-     reading direction, so it is not a parameter. Inline rather than a CSS mask, because it
-     is the one place on the page two colours are the point. */
+     `mark.rs`'s own grid. Inline rather than a CSS mask, because it is the one place on the
+     page two colours are the point. */
   .velm-wordmark {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: var(--pad);
     margin: 0 0 20px;
-    font-size: 15px;                                /* PANEL_TITLE */
+    font-size: var(--velm-size-title);
+    font-weight: var(--velm-weight-semibold);
+    letter-spacing: var(--velm-tracking-tight);
     color: var(--text);
   }
   .velm-wordmark svg { flex: none; width: 22px; height: 22px; }
 
   .card {
-    border: 1px solid var(--border);
     border-radius: var(--r-medium);
     background: var(--surface);
-    padding: 20px;
+    box-shadow: 0 0 0 1px var(--border), var(--velm-shadow-float);
+    padding: 24px;
   }
 
   h1 {
     margin: 0;
     font-size: var(--t-screen);
-    /* ⚠ **Regular, and it is not an omission.** The Mac library is set end to end in one
-       weight — `strong` in egui 0.35 is a *colour* flag that never touches the font, and
-       nothing installs a bold face. 600 here is the difference a screenshot comparison finds
-       first. See `boards.html`'s `h1` for the full reasoning. */
-    font-weight: 400;
-    letter-spacing: -0.01em;
+    font-weight: var(--velm-weight-semibold);
+    letter-spacing: var(--velm-tracking-tight);
+    line-height: 1.25;
   }
   /* aria-live: on a tablet this line is the only thing that says a request is in flight. */
-  .sub { margin: var(--unit) 0 0; color: var(--muted); }
+  .sub { margin: 6px 0 0; color: var(--muted); }
 
   /* ── A message ──────────────────────────────────────────────────────────────────────
      One object twice: a line naming what happened, and a paragraph naming what to do about
-     it. The paragraph is the load-bearing half — four causes reach this box and each one
-     needs a *different* next action, so a single "something went wrong" would be four
-     failures wearing one coat. `signin.js`'s `describeFailure` decides which.
-
-     Two tones. `.is-bad` for a refusal or a fault, `--info-soft` for a condition that has
+     it. Two tones: `.is-bad` for a refusal or a fault, the quiet one for a condition that has
      not stopped anything. Colour is never the only signal: the title says which it is. */
   .message {
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--info);
-    border-radius: var(--r-medium);
-    background: var(--info-soft);
-    padding: 12px;
+    border-radius: var(--velm-radius-md);
+    background: var(--velm-surface-raised);
+    box-shadow: inset 3px 0 0 var(--velm-focus);
+    padding: 12px 14px;
     margin: 16px 0 0;
   }
-  .message.is-bad { border-left-color: var(--danger); background: var(--danger-soft); }
-  .message strong { display: block; font-weight: 600; margin-bottom: var(--unit); }
-  .message p { margin: 0; color: var(--muted); }
+  .message.is-bad { background: var(--velm-danger-soft); box-shadow: inset 3px 0 0 var(--velm-danger); }
+  .message strong { display: block; font-weight: var(--velm-weight-semibold); margin-bottom: var(--unit); }
+  .message p { margin: 0; color: var(--velm-text-secondary); }
 
   /* ── The forms ──────────────────────────────────────────────────────────────────────── */
-  form { margin: 16px 0 0; }
+  form { margin: 20px 0 0; }
   label.field {
     display: block;
     font-size: var(--t-body);
-    margin: 12px 0 var(--unit);
+    font-weight: var(--velm-weight-medium);
+    margin: 14px 0 6px;
   }
   form > label.field:first-child { margin-top: 0; }
 
@@ -246,65 +226,48 @@
     width: 100%;
     /* 44 is Apple's own target, and a field is the one control on this page. */
     min-height: 44px;
-    padding: 0 var(--pad);
-    border: 1px solid var(--border);
+    padding: 0 12px;
+    border: 0;
     border-radius: var(--r-small);
-    background: var(--surface);
-    color: inherit;
-    /* ⚠ **16px, not 13px, and these are two declarations rather than the `font:` shorthand
-       for a reason worth writing down.** `inherit` is a legal value for `font` as a *whole*
-       — `font: inherit` — and is **not** a legal component of it: `font: 16px/1.4 inherit`
-       is a parse error, and CSS drops the entire declaration silently, so the field ends up
-       at the user agent's 13.33px monospace-ish default and every hint below is a lie. Two
-       longhands cannot have that failure.
-       And 16 rather than the Mac's 13 because iOS zooms the whole page in when a field
-       smaller than 16px takes focus, and does **not** zoom back out — which reads as the
-       layout breaking at the exact moment somebody is typing a password. */
+    background: var(--field);
+    color: var(--text);
+    /* ⚠ **16px, and two declarations rather than the `font:` shorthand.** `font: 16px/1.4
+       inherit` is a parse error that drops the whole declaration silently. And 16 rather than
+       13 because iOS zooms the page when a smaller field takes focus, and does not zoom back
+       out — which reads as the layout breaking while somebody types a password. */
     font-family: inherit;
     font-size: 16px;
     line-height: 1.4;
+    transition: box-shadow var(--velm-duration-fast) var(--velm-ease-out);
   }
-  input:focus-visible {
-    outline: 2px solid var(--info);
-    outline-offset: -1px;
-    border-color: var(--info);
-  }
-  /* A field the browser refused (too short, empty) — but only once it has been interacted
-     with, so an untouched empty form is not painted red before anybody has typed anything. */
-  input:user-invalid { border-color: var(--danger); }
+  input[type="text"]::placeholder,
+  input[type="password"]::placeholder { color: var(--velm-text-dim); }
+  input:focus { outline: 2px solid var(--info); outline-offset: -2px; }
+  /* A field the browser refused — only once it has been interacted with. */
+  input:user-invalid { box-shadow: inset 0 0 0 1px var(--velm-danger); }
 
   /* ── The invite-code field ──────────────────────────────────────────────────────────
-     A code is read off a message and typed one character at a time, so it is set in the
-     monospace family and letterspaced: every count on this page's Mac twin is monospace, and
-     here it also makes `0` and `O` two different shapes at the moment somebody is copying
-     one. The alphabet has no `O`, `I`, `L` or `U` in it for that same reason.
-
-     ⚠ `text-transform` paints the field uppercase and does **not** change the value that is
-     submitted. That is deliberate: the server folds case itself, so a client that upper-cased
-     the value would be a second implementation of a rule that already exists, and a client
-     that got it wrong would refuse a code the server would have taken. See `signin.js`.
-
-     ⚠ Still 16px, for the iOS reason above, and letterspacing rather than a bigger size. */
+     Monospace and letterspaced: it makes `0` and `O` two shapes at the moment somebody is
+     copying one. ⚠ `text-transform` paints the field uppercase and does **not** change the
+     submitted value — the server folds case itself. See `signin.js`. */
   input.code-field {
     font-family: var(--mono);
     letter-spacing: 0.12em;
     text-transform: uppercase;
   }
 
-  .hint { margin: var(--unit) 0 0; color: var(--muted); font-size: var(--t-numeric); }
+  .hint { margin: 6px 0 0; color: var(--muted); font-size: var(--t-numeric); }
   .hint code { font: var(--t-numeric)/1 var(--mono); }
-  /* The whole row is the target, not the 13px box. A `label` wrapping the input gives that
-     for free and keeps the tap area at the 44px this file uses everywhere else. */
+  /* The whole row is the target, not the box. */
   .check {
-    display: flex; align-items: center; gap: calc(var(--unit) * 1.5);
-    min-height: 44px; margin: calc(var(--unit) * 1.5) 0 0;
-    color: var(--muted); font-size: var(--t-numeric); cursor: pointer;
+    display: flex; align-items: center; gap: var(--pad);
+    min-height: 44px; margin: 6px 0 0;
+    color: var(--velm-text-secondary); font-size: var(--t-body); cursor: default;
     -webkit-user-select: none; user-select: none;
   }
-  .check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
-  /* Reserved by `min-height` rather than shown and hidden: a per-field error that appears
-     from nowhere shifts every control below it downward under the thumb that is reaching
-     for one. */
+  .check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+  /* Reserved by `min-height` rather than shown and hidden, so an error appearing does not
+     shift every control below it under the thumb reaching for one. */
   .field-error {
     margin: var(--unit) 0 0;
     min-height: 1.4em;
@@ -322,39 +285,45 @@
     min-height: 44px;
     margin-top: 16px;
     padding: 0 12px;
-    border: 1px solid var(--accent);
+    border: 0;
     border-radius: var(--r-small);
-    background: var(--accent);
+    /* The accent a step deeper, so white on it is 5.2:1 (AA); the bare accent is 4.0. */
+    background: var(--velm-accent-fill);
     color: var(--on-accent);
-    font: inherit;
-    cursor: pointer;
+    font: var(--velm-weight-semibold) var(--t-body)/1 var(--velm-font-sans);
+    cursor: default;
     white-space: nowrap;
-    /* §3: motion is functional and fast, 120-160ms, ease-out. */
-    transition: background-color 120ms ease-out, opacity 120ms ease-out;
-    -webkit-tap-highlight-color: transparent;       /* iOS paints its own grey flash otherwise */
-    touch-action: manipulation;                     /* drops the 300ms double-tap-to-zoom wait */
+    transition-property: background-color, opacity, scale;
+    transition-duration: var(--velm-duration-fast);
+    transition-timing-function: var(--velm-ease-out);
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
   }
-  @media (hover: hover) { .btn:hover:not(:disabled) { filter: brightness(1.06); } }
-  .btn:active:not(:disabled) { filter: brightness(0.96); }
+  @media (hover: hover) { .btn:hover:not(:disabled) { background: var(--velm-accent-fill-hover); } }
+  .btn:active:not(:disabled) { background: var(--velm-accent-fill-hover); scale: 0.99; }
   .btn:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
-  /* Disabled while a request is in flight, and while a 429's wait is running. `cursor` and
-     the wash together, because opacity alone on a filled teal button still reads as pressable. */
-  .btn:disabled { opacity: 0.55; cursor: default; }
+  /* Disabled while a request is in flight, and while a 429's wait is running. */
+  .btn:disabled { opacity: 0.5; }
   .btn-quiet {
     background: var(--surface);
-    border-color: var(--border);
-    color: inherit;
+    box-shadow: 0 0 0 1px var(--velm-border-strong);
+    color: var(--text);
   }
-  @media (hover: hover) { .btn-quiet:hover:not(:disabled) { background: var(--hover); filter: none; } }
-  .btn-quiet:active:not(:disabled) { background: var(--pressed); filter: none; }
+  @media (hover: hover) { .btn-quiet:hover:not(:disabled) { background: var(--hover); } }
+  .btn-quiet:active:not(:disabled) { background: var(--pressed); }
 
   .note {
     margin: 16px 0 0;
     color: var(--faint);
-    font-size: var(--t-label);
+    font-size: var(--t-numeric);
     text-align: center;
   }
-  .note a { color: var(--muted); }
+  .note a { color: var(--velm-accent-text); text-underline-offset: 2px; }
+  .note a:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; border-radius: var(--velm-radius-xs); }
+
+  @media (prefers-reduced-motion: reduce) {
+    .btn:active:not(:disabled) { scale: none; }
+  }
 </style>
 
 <main>

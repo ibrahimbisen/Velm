@@ -40,17 +40,26 @@
 //   spent a round separating the two after an inherited spacing ate 24 points of every card.
 // - **The title is not bold.** See `libraryStyle`.
 //
-// # ⚠ What this client cannot do, and how that is said
+// # Filing: stars, folders, Recently deleted — and the board verbs
 //
-// Velm's board library is also where a board is starred, filed, renamed, duplicated, trashed
-// and restored. **Of those, `velmd` has create and rename (`manage.rs`) and no others** — the whole HTTP surface is `GET`s
-// plus `sync`, `import` and a create — so none of them is drawn here. Not drawn *disabled*:
-// omitted, except where the omission would itself be confusing, which is the trash. CLAUDE.md
-// names describing a gesture the user cannot perform as the worst failure in its own list, and
-// a card menu whose every row is greyed out is six of them in a column.
+// Every verb the Mac's library has is here: star, move to a folder, new / rename / pin / delete
+// folder, rename, duplicate, delete (to Recently deleted), restore, delete permanently, and
+// empty. The filing — stars, folders, Recently deleted — is written whole on
+// `POST /api/v1/library` with `If-Match` (`web/filing.js` holds the operations, each one the
+// desktop's own rule); rename, duplicate, purge and empty are velmd routes of their own. The
+// menus and dialogs are `web/library-ui.js`, which replaced `window.prompt`: a host application
+// may suppress it, and it cannot show the server's reason for a refusal.
 //
-// A star is still **shown** on a board that has one. Reading a state is not setting it, and a
-// Pinned band with unmarked cards in it would be a section that cannot explain itself.
+// They are drawn only where they can work. An older velmd with no filing (`library.legacy`) and
+// an account that is not an admin get the read-only page, and a 401/403 from the server takes
+// the controls away again with the server's own sentence on screen. Never a greyed-out menu:
+// CLAUDE.md names describing a gesture the user cannot perform as the worst failure in its list.
+//
+// # Board tabs
+//
+// `mount` is handed `hooks.onOpenBoard` by `web/shell.js` when boards open in tabs of the page
+// (inside Open Bot Code, and on a standalone server the page shares an origin with). A card is
+// then a control that asks the shell for a tab rather than a link that leaves the page.
 //
 // # ⚠ Everything above `mount` is testable without a browser
 //
@@ -59,6 +68,25 @@
 // the only way a `node --input-type=module` harness can drive the URL builder, the token
 // lookup, the failure classifier and now the **banding** — the pieces most able to be wrong
 // while looking right — and A/B them against a deliberately broken line.
+
+import {
+  FilingRefusal,
+  filingFromLibrary,
+  filingBody,
+  sameFiling,
+  setStarred,
+  moveToSpace,
+  createSpace,
+  createSpaceWith,
+  renameSpace,
+  deleteSpace,
+  setSpacePinned,
+  trash,
+  restore,
+  purgeExplanation,
+  MAX_SPACE_NAME,
+} from './filing.js';
+import { openMenu, askText, confirmAction, chooseOne, ensureActionsStyle } from './library-ui.js';
 
 /** How long to wait for the liveness probe before calling a server unreachable. */
 export const HEALTH_TIMEOUT_MS = 8000;
@@ -70,6 +98,10 @@ export const HEALTH_TIMEOUT_MS = 8000;
  * directory of 58 boards on a spinning disk is legitimately slower than a health check.
  */
 export const BOARDS_TIMEOUT_MS = 15000;
+
+/** Words inside boards are searched this long after the typing stops, and from this many characters. */
+export const INSIDE_DELAY_MS = 250;
+export const INSIDE_MIN_CHARS = 2;
 
 const SERVER_KEY = 'velm.server';
 const TOKEN_PREFIX = 'velm.token:';
@@ -519,6 +551,41 @@ export function describeFailure(context) {
   return { want: 'server', title: `Could not reach ${host}.`, detail };
 }
 
+/**
+ * The failure inside a host application, as a code the host acts on and two lines for the page.
+ *
+ * The host started velmd itself, on the loopback interface, and handed this page its token, so
+ * none of `describeFailure`'s advice applies — there is no address to fix and no passphrase to
+ * type. Codes are `docs/embed/protocol.md`'s: `unauthorized`, `api-unreachable`, `internal`.
+ */
+export function describeHostedFailure(context) {
+  const { status = null, reason = null } = context || {};
+  if (status === 401 || status === 403) {
+    return {
+      code: 'unauthorized',
+      want: 'retry',
+      title: 'Velm’s server did not accept this window.',
+      detail: 'The key Open Bot Code handed Velm was refused. Restarting Velm from Open Bot Code makes a new one.',
+    };
+  }
+  if (typeof status === 'number' && status >= 400 && reason !== 'not-velmd') {
+    return {
+      code: 'internal',
+      want: 'retry',
+      title: `Velm’s server answered ${status}.`,
+      detail: 'It is running but could not list the boards. Trying again is worth one go.',
+    };
+  }
+  return {
+    code: 'api-unreachable',
+    want: 'retry',
+    title: 'Velm’s server is not answering.',
+    detail: reason === 'timeout'
+      ? 'It did not answer in time. It may still be starting; try again in a moment.'
+      : 'Open Bot Code runs it in the background. It may still be starting, or it may have stopped.',
+  };
+}
+
 function originHost(origin) {
   try {
     return new URL(origin).hostname;
@@ -661,7 +728,12 @@ export function normalizeLibrary(payload) {
     spaces.push({ name: row.name, pinned: row.pinned === true, boards: Number.isFinite(count) ? count : 0 });
   }
 
-  return { boards, spaces, legacy };
+  // The filing's revision (velmd also sends it as the `ETag`): what a write sends back as
+  // `If-Match`, so the desktop syncing and this page cannot overwrite each other unseen.
+  const revision = !legacy && payload && typeof payload.revision === 'string' && payload.revision
+    ? payload.revision
+    : null;
+  return { boards, spaces, legacy, revision };
 }
 
 /** `library.rs:354` — title only, case-insensitive, a plain substring. */
@@ -920,6 +992,9 @@ const ICON = {
   // with no edges. Here it is a board that has no picture yet.
   mark: 'M3.5 8.5V3.5H8.5M11.5 3.5H16.5V8.5M16.5 11.5V16.5H11.5M8.5 16.5H3.5V11.5',
   frame: 'M3 3h14v14H3zM3 6.6h14',
+  // Two for the filing controls: a card's and a folder's menu, and New folder.
+  more: 'M4.4 10h1.2M9.4 10h1.2M14.4 10h1.2',
+  plus: 'M10 4.5v11M4.5 10h11',
 };
 
 /**
@@ -981,240 +1056,285 @@ function icon(doc, name, { filled = false, size = 20 } = {}) {
  *   card became 16 too, which is 24 points of each card spent on air.
  */
 const CSS = `
+/* Every colour, size and radius is a var(--velm-*) from tokens.css — the one file in web/
+   that spells a colour — so the library draws in light and dark, in the host app's accent,
+   on Open Bot Code's palette. Add a token there rather than a literal here. */
 [hidden] { display: none !important; }
 
 .velm-lib { display: flex; align-items: flex-start; gap: 24px; }
 .velm-lib-body { min-width: 0; flex: 1 1 auto; }
 
-/* SIDEBAR_WIDTH, theme.rs:1025. A panel on a page rather than a window's edge, so it takes the
-   card's own fill and hairline; the desktop's sits flush and needs neither. */
+/* The fallback nav, built only when the page has none: a panel on the page. */
 .velm-lib-side {
   flex: none;
-  width: 192px;
+  width: 220px;
   box-sizing: border-box;
-  padding: 12px;
-  border: 1px solid var(--line, #E5EAED);
-  border-radius: 10px;
-  background: var(--card, #FCFDFE);
+  padding: 10px;
+  border-radius: var(--velm-radius-lg);
+  background: var(--velm-surface);
+  box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
 }
 .velm-lib-wordmark {
   display: flex; align-items: center; gap: 8px;
-  margin: 0 0 12px; font-size: 15px; font-weight: 600; letter-spacing: -.01em;
-  color: var(--ink, #1A1D1F);
+  min-height: 32px; margin: 0 0 12px; padding: 0 8px;
+  font-size: var(--velm-size-emphasis); font-weight: var(--velm-weight-semibold);
+  letter-spacing: var(--velm-tracking-tight);
+  color: var(--velm-text);
 }
 .velm-lib-search {
   display: block; width: 100%; box-sizing: border-box;
-  min-height: 36px; padding: 0 10px; margin: 0 0 8px;
-  border: 1px solid var(--line, #E5EAED); border-radius: 6px;
-  background: var(--wash, #F2F5F6); color: inherit;
-  /* ⚠ 16px, not 13px. iOS zooms the whole page in when a field smaller than this takes focus,
-     and it does not zoom back out — the same figure and the same reason as the connect form. */
-  font-family: inherit; font-size: 16px; line-height: 1.4;
+  height: var(--velm-control); padding: 0 10px; margin: 0 0 12px;
+  border: 0; border-radius: var(--velm-radius-sm);
+  background: var(--velm-field); color: var(--velm-text);
+  font: var(--velm-size-body)/1.4 var(--velm-font-sans);
+  -webkit-appearance: none; appearance: none;
 }
-.velm-lib-search:focus-visible { outline: 2px solid var(--focus, #6FD6E6); outline-offset: -1px; }
+.velm-lib-search::placeholder { color: var(--velm-text-dim); }
+/* iOS zooms the page when a field under 16px takes focus, and does not zoom back out. */
+@media (pointer: coarse) { .velm-lib-search { font-size: 16px; } }
+.velm-lib-search:focus { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
 
-/* space::of(6) = 24, library.rs's own row height for a scope and for a folder. */
+/* A sidebar row: 28 for a mouse, 44 under a finger (tokens.css switches --velm-row-sm). The
+   current row is a neutral wash and a medium weight, as in Open Bot Code's own sidebar, so
+   the accent keeps meaning *selected on a board*. */
 .velm-lib-scope, .velm-lib-space {
   display: flex; align-items: center; gap: 8px;
-  width: 100%; box-sizing: border-box; min-height: 24px; padding: 0 8px;
-  border: 0; border-radius: 4px; background: none; color: var(--ink, #1A1D1F);
-  font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+  width: 100%; box-sizing: border-box; min-height: var(--velm-row-sm); padding: 0 8px;
+  border: 0; border-radius: var(--velm-radius-sm); background: none;
+  color: var(--velm-text-secondary);
+  font: inherit; font-size: var(--velm-size-body); text-align: left; cursor: default;
   -webkit-tap-highlight-color: transparent; touch-action: manipulation;
-  transition: background-color 120ms ease-out;
+  transition: background-color var(--velm-duration-fast) var(--velm-ease-out);
 }
-/* ⚠ 24 points is a mouse's row and a finger cannot hit it. Every other control on this page is
-   44px — Apple's own minimum, the figure \`chrome.js\` sizes to — so the row grows on a coarse
-   pointer rather than everywhere: matching the desktop pixel for pixel on a tablet would be
-   matching it into a control nobody can press. */
-@media (pointer: coarse) {
-  .velm-lib-scope, .velm-lib-space { min-height: 44px; }
-}
+.velm-lib-scope + .velm-lib-scope, .velm-lib-space + .velm-lib-space { margin-top: 1px; }
 @media (hover: hover) {
-  .velm-lib-scope:hover, .velm-lib-space:hover { background: var(--hover, #DCEBEF); }
+  .velm-lib-scope:hover, .velm-lib-space:hover { background: var(--velm-hover); color: var(--velm-text); }
 }
+.velm-lib-scope:active, .velm-lib-space:active { background: var(--velm-pressed); }
 .velm-lib-scope[aria-current], .velm-lib-space[aria-current] {
-  background: var(--accent-soft, #CAEBE7);
-  color: var(--on-accent-soft, #0C675B);
+  background: var(--velm-pressed);
+  color: var(--velm-text);
+  font-weight: var(--velm-weight-medium);
 }
 
-.velm-lib-scope:focus-visible, .velm-lib-space:focus-visible,
-.velm-lib-toggle:focus-visible { outline: 2px solid var(--focus, #6FD6E6); outline-offset: 1px; }
+.velm-lib-scope:focus-visible, .velm-lib-space:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
+.velm-lib-toggle:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
 .velm-lib-count {
   margin-left: auto; flex: none;
-  font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: var(--velm-size-meta)/1 var(--velm-font-mono);
   font-variant-numeric: tabular-nums;
-  color: var(--ink-faint, #8B959B);
+  font-weight: var(--velm-weight-regular);
+  color: var(--velm-text-muted);
 }
-.velm-lib-space .velm-lib-pin { flex: none; color: var(--ink-faint, #8B959B); }
+.velm-lib-space .velm-lib-pin { flex: none; color: var(--velm-text-dim); }
 .velm-lib-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.velm-lib-rule { height: 1px; margin: 8px 0; background: var(--line, #E5EAED); }
+.velm-lib-rule { height: 1px; margin: 12px 8px; background: var(--velm-border); }
 
-/* section_label, theme.rs:1045 — uppercased, 11pt, muted, letterspaced. */
+/* section_label — uppercased, small, muted, letterspaced. Flush with the cards in the body;
+   in the fallback nav it takes the rows' 8px, so it lines up with their text. */
 .velm-lib-section, .velm-lib-caption {
-  margin: 12px 0 4px;
-  font-size: 11px; font-weight: 500; letter-spacing: .7px; text-transform: uppercase;
-  color: var(--ink-muted, #5C656B);
+  margin: 16px 0 8px; padding: 0;
+  font-size: var(--velm-size-caption); font-weight: var(--velm-weight-semibold);
+  letter-spacing: var(--velm-tracking-caps); text-transform: uppercase;
+  color: var(--velm-text-muted);
 }
-.velm-lib-caption { margin: 0 0 4px; }
-.velm-lib-side .velm-lib-note { margin: 8px 0 0; font-size: 11px; color: var(--ink-faint, #8B959B); }
+.velm-lib-caption { margin: 0 0 8px; }
+.velm-lib-side .velm-lib-section, .velm-lib-side .velm-lib-caption { padding: 0 8px; }
+.velm-lib-body > .velm-lib-section:first-child,
+.velm-lib-body > .velm-lib-head:empty + .velm-lib-section { margin-top: 0; }
+.velm-lib-side .velm-lib-note { margin: 8px 0 0; padding: 0 8px; font-size: var(--velm-size-meta); color: var(--velm-text-muted); }
 
-.velm-lib-head { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; min-height: 28px; }
-.velm-lib-heading { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
-.velm-lib-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.velm-lib-head { display: flex; align-items: center; gap: 12px; margin: 0 0 16px; min-height: 32px; }
+/* Built empty when the page's own header already says the scope: no 48px hole. */
+.velm-lib-head:empty { display: none; }
+.velm-lib-heading {
+  margin: 0; font-size: var(--velm-size-heading); font-weight: var(--velm-weight-semibold);
+  letter-spacing: var(--velm-tracking-tight); line-height: 1.25;
+}
+.velm-lib-tools {
+  margin-left: auto; display: flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: var(--velm-radius-sm); background: var(--velm-field);
+}
 .velm-lib-toggle {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 28px; height: 28px; padding: 0;
-  border: 0; border-radius: 4px; background: none; color: var(--ink, #1A1D1F);
-  cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+  width: var(--velm-control-sm); height: var(--velm-control-sm); padding: 0;
+  border: 0; border-radius: var(--velm-radius-xs); background: none; color: var(--velm-text-muted);
+  cursor: default; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+  transition: background-color var(--velm-duration-fast) var(--velm-ease-out),
+    color var(--velm-duration-fast) var(--velm-ease-out);
 }
-@media (pointer: coarse) { .velm-lib-toggle { width: 44px; height: 44px; } }
-@media (hover: hover) { .velm-lib-toggle:hover { background: var(--hover, #DCEBEF); } }
+@media (hover: hover) { .velm-lib-toggle:hover { color: var(--velm-text); } }
 .velm-lib-toggle[aria-pressed="true"] {
-  background: var(--accent-soft, #CAEBE7); color: var(--on-accent-soft, #0C675B);
-  box-shadow: inset 0 0 0 1px var(--accent, #00A38C);
+  background: var(--velm-float); color: var(--velm-text);
+  box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
 }
 
 /* ⚠ flex-wrap, not grid. It wraps at exactly n x 236 + (n-1) x 16 <= available, which is
-   \`columnsThatFit\`'s own inequality; \`repeat(auto-fill, …)\` wraps at a different count and the
+   columnsThatFit's own inequality; repeat(auto-fill, …) wraps at a different count and the
    top band would then hold a number of cards that is not one row. */
 .velm-lib-grid { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px; }
 
+/* A card: a surface, a ring and the faintest shadow; hover lifts it. 236 x 176, the Mac's. */
 .velm-lib-card {
   box-sizing: border-box; width: 236px; height: 176px;
   display: flex; flex-direction: column; gap: 4px;
-  padding: 8px; overflow: hidden;
-  border: 1px solid var(--line, #E5EAED); border-radius: 5px;
-  background: var(--card, #FCFDFE); color: inherit; text-decoration: none;
-  transition: border-color 120ms ease-out;
+  padding: 6px 6px 8px; overflow: hidden;
+  border: 0; border-radius: var(--velm-radius-md);
+  background: var(--velm-surface); color: inherit; text-decoration: none;
+  box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
+  cursor: default;
+  transition-property: box-shadow, translate;
+  transition-duration: var(--velm-duration);
+  transition-timing-function: var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent; touch-action: manipulation;
 }
-/* Hover replaces the hairline in its own band rather than adding a ring outside it — the
-   desktop draws it on the frame's own rect at the frame's own radius, \`StrokeKind::Inside\`. */
 @media (hover: hover) {
-  a.velm-lib-card:hover, button.velm-lib-card:hover { border-color: var(--info, #6FD6E6); }
+  a.velm-lib-card:hover, button.velm-lib-card:hover {
+    box-shadow: 0 0 0 1px var(--velm-border-strong), var(--velm-shadow-float);
+    translate: 0 -1px;
+  }
 }
+a.velm-lib-card:active, button.velm-lib-card:active { translate: none; }
 a.velm-lib-card:focus-visible, button.velm-lib-card:focus-visible {
-  outline: 2px solid var(--accent, #00A38C); outline-offset: 2px;
+  outline: 2px solid var(--velm-focus); outline-offset: 2px;
 }
 .velm-lib-card--flat { cursor: default; }
 
-/* space::of(27) = 108. Filled \`canvas\` and not \`raised\`: this slot is a picture of a board, so
-   the bars beside a board that does not fit must be the colour a board is. */
+/* The picture slot, filled with the board's own colour: this is a picture of a board, so the
+   bars beside a board that does not fit must be the colour a board is. */
 .velm-lib-well {
-  position: relative; flex: none; height: 108px;
+  position: relative; flex: none; height: 108px; margin-bottom: 4px;
   display: flex; align-items: center; justify-content: center;
-  border-radius: 4px; overflow: hidden;
-  background: var(--well, #F2F2F2);
-  box-shadow: inset 0 0 0 1px var(--line, #E5EAED);
-  color: var(--line, #E5EAED);
+  border-radius: calc(var(--velm-radius-md) - 2px); overflow: hidden;
+  background: var(--velm-board);
+  box-shadow: inset 0 0 0 1px var(--velm-border);
+  color: var(--velm-border-strong);
 }
-/* ⚠ \`contain\`, and never upscaled — \`scale.min(1.0)\` in \`preview()\`. A board is any aspect
-   ratio at all, and cropping a wide one to a card-shaped hole hides the part that identifies
-   it. Intrinsic size with a cap rather than \`object-fit\`, because \`object-fit: contain\` on a
-   stretched box would magnify a small thumbnail to fill it. */
+/* ⚠ contain, and never upscaled. A board is any aspect ratio, and cropping a wide one to a
+   card-shaped hole hides the part that identifies it. */
 .velm-lib-thumb { max-width: 100%; max-height: 100%; width: auto; height: auto; display: block; }
 .velm-lib-mark { position: absolute; }
 
-/* ROW_BUTTON = space::of(5) = 20, inset space::UNIT = 4 from the well's top right. Not a
-   button: see the file header. */
+/* Starred: a small chip over the picture's corner. Not a button (see the file header). */
 .velm-lib-star {
-  position: absolute; top: 4px; right: 4px;
-  width: 20px; height: 20px;
+  position: absolute; top: 6px; right: 6px;
+  width: 22px; height: 22px;
   display: flex; align-items: center; justify-content: center;
-  border-radius: 4px;
-  background: var(--accent-soft, #CAEBE7);
-  box-shadow: inset 0 0 0 1px var(--accent, #00A38C);
-  color: var(--on-accent-soft, #0C675B);
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-float);
+  box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
+  color: var(--velm-warning);
 }
-/* The unset star: the same square, no plate, no ring — just the outline glyph in the muted
-   ink the metadata row uses. It has to be quiet enough that a grid of unstarred boards does
-   not read as decorated, and present enough that the filled one is obviously a *state* of the
-   same control rather than a badge that only some cards have. */
+/* The unset star: no plate, no ring — the outline glyph in a quiet ink, so a grid of
+   unstarred boards does not read as decorated. */
 .velm-lib-star-off {
   background: none;
   box-shadow: none;
-  color: var(--faint, #7A8186);
+  color: var(--velm-text-dim);
 }
 
-/* ⚠ Regular weight, and that is not an oversight. \`library.rs\` asks for \`.strong()\` and egui
-   0.35's \`strong\` is consulted only by \`get_text_color\`, which checks an explicit \`.color()\`
-   first — so the call is inert here, and no bold face is installed in the desktop chrome
-   anyway. A 600 here would not match the application this is a port of. */
 .velm-lib-title {
-  font-size: 13px; line-height: 19px; font-weight: 400;
-  color: var(--ink, #1A1D1F);
+  padding: 0 4px;
+  font-size: var(--velm-size-body); line-height: 20px; font-weight: var(--velm-weight-medium);
+  color: var(--velm-text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .velm-lib-meta {
-  display: flex; align-items: center; gap: 4px; min-width: 0;
-  height: 20px; font-size: 11px; color: var(--ink-faint, #8B959B);
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  height: 18px; padding: 0 4px;
+  font-size: var(--velm-size-meta); color: var(--velm-text-muted);
 }
 .velm-lib-meta .velm-lib-items {
   flex: none;
-  font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* "12 items" is a phrase, not a readout: tabular figures in the text face, so the count
+     keeps its width without setting the word in monospace. */
   font-variant-numeric: tabular-nums;
 }
 .velm-lib-when { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Laid out from the **opposite edge**, so the count and the date keep the same column on every
-   card whether or not there is a folder to name. Icon then name, which is the reading order the
-   desktop's \`right_to_left\` sub-layout produces. */
+/* "10 items · just now": a quiet dot between the two facts, silent to a screen reader. */
+.velm-lib-meta .velm-lib-items + .velm-lib-when::before {
+  content: "·";
+  content: "·" / "";
+  margin-right: 6px;
+  color: var(--velm-text-dim);
+}
+/* Laid out from the opposite edge, so the count and the date keep their column on every card
+   whether or not there is a folder to name. */
 .velm-lib-folder {
   margin-left: auto; flex: 0 1 auto; min-width: 0;
   display: flex; align-items: center; gap: 4px;
-  color: var(--ink-muted, #5C656B);
+  color: var(--velm-text-muted);
 }
-.velm-lib-folder svg { flex: none; color: var(--ink-faint, #8B959B); }
+.velm-lib-folder svg { flex: none; color: var(--velm-text-dim); }
 
-/* A pinned folder, at a card's own size — the size is the point: it shares the Pinned row with
-   starred boards, and a tile of another height would break the row the band exists to be. */
-.velm-lib-tile .velm-lib-well { background: var(--raised, #EBEEF0); color: var(--ink-muted, #5C656B); }
+/* A pinned folder, at a card's own size. */
+.velm-lib-tile .velm-lib-well { background: var(--velm-well); color: var(--velm-text-muted); }
 
-.velm-lib-list { display: flex; flex-direction: column; }
+.velm-lib-list {
+  display: flex; flex-direction: column;
+  border-radius: var(--velm-radius-md);
+  background: var(--velm-surface);
+  box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
+  overflow: hidden;
+}
 .velm-lib-row {
   display: flex; align-items: center; gap: 12px;
-  min-height: 32px; padding: 0 8px;
-  border-bottom: 1px solid var(--line, #E5EAED);
-  color: inherit; text-decoration: none; font-size: 13px;
+  min-height: 36px; padding: 0 12px;
+  border-bottom: 1px solid var(--velm-border);
+  color: inherit; text-decoration: none; font-size: var(--velm-size-body);
   -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+  transition: background-color var(--velm-duration-fast) var(--velm-ease-out);
 }
+.velm-lib-row:last-child { border-bottom: 0; }
 @media (pointer: coarse) { .velm-lib-row { min-height: 44px; } }
-@media (hover: hover) { a.velm-lib-row:hover { background: var(--hover, #DCEBEF); } }
-.velm-lib-row .velm-lib-title { flex: 1 1 auto; }
-.velm-lib-row .velm-lib-items, .velm-lib-row .velm-lib-when { flex: none; color: var(--ink-faint, #8B959B); }
-.velm-lib-row .velm-lib-folder { margin-left: 0; flex: none; width: 96px; }
+@media (hover: hover) { a.velm-lib-row:hover { background: var(--velm-hover); } }
+a.velm-lib-row:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
+.velm-lib-row .velm-lib-title { flex: 1 1 auto; padding: 0; }
+.velm-lib-row .velm-lib-items, .velm-lib-row .velm-lib-when { flex: none; color: var(--velm-text-muted); }
+.velm-lib-row .velm-lib-folder { margin-left: 0; flex: none; width: 120px; }
 .velm-lib-row .velm-lib-star {
   position: static; width: 16px; height: 16px; background: none; box-shadow: none;
-  color: var(--accent, #00A38C);
+  color: var(--velm-warning);
 }
-.velm-lib-row-icon { flex: none; color: var(--ink-faint, #8B959B); }
+.velm-lib-row-icon { flex: none; color: var(--velm-text-dim); }
 
-/* The Settings page. A column of facts, not a grid of cards — so it is capped at a reading
-   measure rather than filling the width a board grid needs. */
-.velm-settings { max-width: 60ch; }
-.velm-setting {
-  display: grid; grid-template-columns: 140px 1fr; gap: 2px 16px;
-  padding: 10px 0; border-bottom: 1px solid var(--line, #E5EAED);
+/* The Settings page. A column of facts, capped at a reading measure. */
+.velm-settings {
+  max-width: 64ch;
+  padding: 4px 20px;
+  border-radius: var(--velm-radius-md);
+  background: var(--velm-surface);
+  box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
 }
-.velm-setting-name { color: var(--ink-muted, #5C656B); font-size: 13px; }
-.velm-setting-value { font-size: 13px; word-break: break-word; }
-.velm-setting-note { grid-column: 2; color: var(--ink-faint, #8B959B); font-size: 11px; }
-.velm-settings-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 24px; }
+.velm-setting {
+  display: grid; grid-template-columns: 160px 1fr; gap: 2px 16px;
+  padding: 12px 0; border-bottom: 1px solid var(--velm-border);
+}
+.velm-setting:last-child { border-bottom: 0; }
+.velm-setting-name { color: var(--velm-text-muted); font-size: var(--velm-size-body); }
+.velm-setting-value { font-size: var(--velm-size-body); word-break: break-word; }
+.velm-setting-note { grid-column: 2; color: var(--velm-text-muted); font-size: var(--velm-size-meta); }
+.velm-settings-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 24px; }
 @media (max-width: 720px) {
-  /* One column. 140px of label beside a server address on a phone leaves the address in a
-     four-character gutter. */
+  /* One column: a label beside a server address on a phone leaves a four-character gutter. */
   .velm-setting { grid-template-columns: 1fr; }
   .velm-setting-note { grid-column: 1; }
 }
 
-.velm-lib-empty { margin: 24px 0 0; color: var(--ink-muted, #5C656B); font-size: 13px; }
-.velm-lib-note { margin: 4px 0 12px; color: var(--ink-muted, #5C656B); font-size: 12px; max-width: 68ch; }
+.velm-lib-empty {
+  margin: 8px 0 0; padding: 48px 24px;
+  border-radius: var(--velm-radius-md);
+  box-shadow: inset 0 0 0 1px var(--velm-border);
+  color: var(--velm-text-muted); font-size: var(--velm-size-body); text-align: center;
+}
+.velm-lib-note { margin: 4px 0 12px; color: var(--velm-text-muted); font-size: var(--velm-size-meta); max-width: 68ch; }
 
 @media (max-width: 720px) {
   .velm-lib { display: block; }
   .velm-lib-side { width: auto; margin: 0 0 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .velm-lib-card, .velm-lib-scope, .velm-lib-space { transition: none; }
+  a.velm-lib-card:hover, button.velm-lib-card:hover { translate: none; }
 }
 `;
 
@@ -1410,9 +1530,25 @@ export function mount(options = {}) {
   const doc = options.document ?? document;
   const win = options.window ?? window;
   const fetchImpl = options.fetch ?? ((...args) => win.fetch(...args));
+  // ⚠ **Inside a host application** (`embed: { apiBase }`, from `shell.js`) the API is the
+  // host's own velmd on the loopback interface, and its token lives in `embed.js`'s fetch
+  // wrapper — never here. So nothing is read from or written to storage, and there is no server
+  // to choose or forget, no account and no passphrase: those controls stay hidden.
+  const embed = options.embed && typeof options.embed.apiBase === 'string' ? options.embed : null;
+  /** What the shell wants to hear: a board to open in a tab, the library, a failure, a rename. */
+  const hooks = {
+    onOpenBoard: null,
+    onLibrary: null,
+    onFailed: null,
+    onRenamed: null,
+    onPurged: null,
+    ...(options.hooks || {}),
+  };
   const store =
     options.store ??
-    createStore({ local: safeStorage(win, 'localStorage'), session: safeStorage(win, 'sessionStorage') });
+    (embed
+      ? createStore({})
+      : createStore({ local: safeStorage(win, 'localStorage'), session: safeStorage(win, 'sessionStorage') }));
 
   const el = {};
   for (const [name, id] of Object.entries(IDS)) {
@@ -1426,12 +1562,15 @@ export function mount(options = {}) {
   }
 
   ensureStyle(doc);
+  ensureActionsStyle(doc);
   layOutTheLibrary();
 
   const params = new URLSearchParams(win.location.search);
-  let server = resolveServer(win, store, params.get('server'));
-  const storedToken = store.getToken(server.base) || null;
-  let token = params.get('token') || storedToken || null;
+  let server = embed
+    ? { base: embed.apiBase, local: false, implicit: false, fromQuery: false }
+    : resolveServer(win, store, params.get('server'));
+  const storedToken = embed ? null : store.getToken(server.base) || null;
+  let token = embed ? null : params.get('token') || storedToken || null;
   wireImport();
   wireNewBoard();
   wireInvites();
@@ -1459,7 +1598,7 @@ export function mount(options = {}) {
   //
   // A URL token still works for this visit; it simply does not replace something the user
   // typed. `connect` below is the only path that overwrites, and that one is a person typing.
-  if (params.get('token')) {
+  if (!embed && params.get('token')) {
     if (!storedToken) {
       store.setToken(server.base, token, store.isRemembered(server.base));
     }
@@ -1518,11 +1657,35 @@ export function mount(options = {}) {
   let columns = 1;
   /** Whether the filter's `input` listener is attached. It is attached exactly once. */
   let searchWired = false;
+  /**
+   * The words-inside-boards half of the search (VG's `search.js`, over `GET /api/v1/search`):
+   * `{query, results, partial, error, busy}` for what the field last asked, or `null`.
+   */
+  let inside = null;
+  let insideTimer = 0;
+  let insideAbort = null;
+  /** `search.js`, once loaded; `null` when this build does not have it. */
+  let searchModule;
   // ⚠ Whether a server has answered and the library is on screen. The resize listener and
   // nothing else reads it: without it a window dragged wider while the page is showing *"Could
   // not reach that server"* would re-band an empty library over the top of the failure, and the
   // reader would watch their error message be replaced by "No boards yet".
   let drawn = false;
+  /** Whether this server's own copy of the viewer was checked; once per `connect`. */
+  let remoteChecked = false;
+  /**
+   * The server's sentence once it refused a filing write (401/403), or `''`. From then on the
+   * filing controls are not drawn: a star that answers "only an admin may file boards here" on
+   * every press is a control that does nothing, said politely.
+   */
+  let filingRefused = '';
+  /** A passing sentence in the line under the heading, and its timer. */
+  let sayTimer = 0;
+  /**
+   * Thumbnails inside a host, by URL: a promise of a `blob:` URL. Kept for the page's life, so
+   * the redraw on every keystroke of the filter does not fetch every picture again.
+   */
+  const thumbnails = new Map();
 
   el.connect.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -1582,7 +1745,15 @@ export function mount(options = {}) {
 
   const remembered = store.getServer();
   const rememberedBase = remembered ? (normalizeServer(remembered, win.location.protocol).base ?? null) : null;
-  if (needsServerConfirmation(server, rememberedBase)) {
+  if (embed) {
+    for (const node of [el.change, el.forget, el.where]) node.hidden = true;
+    const note = doc.querySelector('.velm-main footer .note');
+    if (note) {
+      note.textContent =
+        'Your boards are kept on this computer, by Open Bot Code. Every change is saved as you make it.';
+    }
+  }
+  if (!embed && needsServerConfirmation(server, rememberedBase)) {
     el.sub.textContent = 'Not connected.';
     show(el.message, {
       title: `This link points Velm at ${label(server.base)}.`,
@@ -1669,8 +1840,10 @@ export function mount(options = {}) {
       hasToken: Boolean(token),
     };
 
-    // ⚠ Before any fetch. See `isMixedContent`.
-    if (isMixedContent(win.location.protocol, server.base)) {
+    remoteChecked = false;
+    // ⚠ Before any fetch. See `isMixedContent`. Not inside a host: the API is on the loopback
+    // interface by contract, and the host's own scheme says nothing about what it may reach.
+    if (!embed && isMixedContent(win.location.protocol, server.base)) {
       return failed({ ...context, phase: 'health', reason: 'network' });
     }
 
@@ -1763,8 +1936,41 @@ export function mount(options = {}) {
     if (state.scope.kind === 'space' && !library.spaces.some((space) => space.name === state.scope.name)) {
       state.scope = { kind: 'recent' };
     }
-    if (!server.implicit) store.setServer(server.base);
+    if (!embed && !server.implicit) store.setServer(server.base);
     render(version);
+    if (hooks.onLibrary) hooks.onLibrary(library);
+  }
+
+  /**
+   * Ask for the library again and redraw it in place — after an edit, or when the library tab
+   * comes back to the front. Unlike `connect` it leaves the page alone while it asks, so a
+   * star toggled does not flash *"Asking…"* over the grid. Answers whether it worked.
+   */
+  async function refresh() {
+    if (!drawn || library.legacy) return false;
+    const headers = token ? { authorization: `Bearer ${token}` } : undefined;
+    const list = await request(apiUrl(server.base, 'library'), { cache: 'no-store', headers }, BOARDS_TIMEOUT_MS);
+    if (list.error || !list.response.ok) return false;
+    let payload = null;
+    try {
+      payload = await readJson(list.response, BOARDS_TIMEOUT_MS, win);
+    } catch {
+      payload = null;
+    }
+    return adopt(payload);
+  }
+
+  /** Take a library answer (from `GET`, or the one purge and empty send back) and draw it. */
+  function adopt(payload) {
+    const parsed = normalizeLibrary(payload);
+    if (!parsed) return false;
+    library = parsed;
+    if (state.scope.kind === 'space' && !library.spaces.some((space) => space.name === state.scope.name)) {
+      state.scope = { kind: 'recent' };
+    }
+    render(serverVersion);
+    if (hooks.onLibrary) hooks.onLibrary(library);
+    return true;
   }
 
   async function request(url, init, timeoutMs) {
@@ -1809,6 +2015,17 @@ export function mount(options = {}) {
   // ── drawing ───────────────────────────────────────────────────────────────
 
   function failed(context) {
+    if (embed) {
+      // Inside a host there is nothing to type: no address, no passphrase. Say what happened,
+      // offer Try again, and tell the host — it shows its own state for a library that cannot
+      // start (`velm:error`, fatal).
+      const answer = describeHostedFailure(context);
+      show(el.message, answer);
+      el.sub.textContent = 'Not connected.';
+      el.retry.hidden = false;
+      if (hooks.onFailed) hooks.onFailed({ code: answer.code, message: `${answer.title} ${answer.detail}` });
+      return;
+    }
     const answer = describeFailure(context);
     show(el.message, answer);
     el.sub.textContent = 'Not connected.';
@@ -1834,16 +2051,25 @@ export function mount(options = {}) {
     // of its own. It is the same class of fact — *which server, which build, which account* —
     // and it is here because some cards now carry a Share button and some do not: without a
     // name on screen, which ones do is a mystery the page has no answer for.
-    el.where.textContent = me
-      ? `${label(server.base)} · velmd ${version} · signed in as ${me.username}`
-      : `${label(server.base)} · velmd ${version}`;
-    el.change.hidden = false;
-    el.forget.hidden = false;
+    if (embed) {
+      // The host knows where its own server is; an address and a build number in its tab are
+      // noise. Nothing to change and nothing to forget either.
+      el.where.textContent = '';
+      el.where.hidden = true;
+    } else {
+      el.where.textContent = me
+        ? `${label(server.base)} · velmd ${version} · signed in as ${me.username}`
+        : `${label(server.base)} · velmd ${version}`;
+    }
+    el.change.hidden = Boolean(embed);
+    el.forget.hidden = Boolean(embed);
+    el.retry.hidden = true;
+    hide(el.message);
     el.invitesOpen.hidden = !(me && me.admin);
 
     // ⚠ Named before it is discovered. The list is an ordinary fetch and the board is a GPU, so
     // an http server on a LAN lists perfectly and then opens to a blank canvas.
-    if (!viewerIsSecureContext(server.base)) {
+    if (!embed && !viewerIsSecureContext(server.base)) {
       show(el.warning, {
         title: 'A board opened from here will not draw.',
         detail: `Boards open at ${label(server.base)}, which is http. A browser only gives WebGPU to https and to localhost, so the page will load and the board will stay blank. Reaching that server over https, or over http://localhost on the machine running it, is what fixes it.`,
@@ -1858,7 +2084,10 @@ export function mount(options = {}) {
     if (el.importOpen) el.importOpen.hidden = false;
     if (el.newBoard) el.newBoard.hidden = false;
 
-    if (!server.local) checkRemoteClient();
+    if (!embed && !server.local && !remoteChecked) {
+      remoteChecked = true;
+      checkRemoteClient();
+    }
   }
 
   /** Everything the library draws, from `library` and `state`. */
@@ -1883,7 +2112,15 @@ export function mount(options = {}) {
    * with this handler calling `drawLibrary`, the field is still the same node. A comment that
    * credits the wrong line for a guarantee is how the next person removes the right one.
    */
+  /** The boards — and, under them while searching, the words inside boards that matched. */
   function drawBoards() {
+    drawBoardList();
+    if (inside && state.scope.kind !== 'settings' && state.search.trim() === inside.query) {
+      el.boards.append(insideSection());
+    }
+  }
+
+  function drawBoardList() {
     columns = columnsNow();
     drawn = true;
     el.boards.replaceChildren();
@@ -1916,7 +2153,9 @@ export function mount(options = {}) {
       // The whole library is empty, which is a different sentence from a scope that filtered to
       // nothing. `library.rs`'s `empty_state` puts the import steps here; this page already has
       // them, under a button that `render` has just revealed.
-      el.boards.append(noteLine('velm-lib-empty', 'No boards yet. Start one in Velm, or bring a Miro board across with the button below.'));
+      el.boards.append(noteLine('velm-lib-empty', el.newBoard && !el.newBoard.hidden
+        ? 'No boards yet. Press New board to start one, or bring one across from Miro.'
+        : 'No boards yet.'));
       return;
     }
 
@@ -1925,7 +2164,9 @@ export function mount(options = {}) {
       // *Delete permanently* are both desktop-only, and this is the one scope where leaving
       // them out silently would be confusing — a page of boards you deleted with nothing to do
       // about them reads as broken until somebody says so.
-      el.boards.append(noteLine('velm-lib-note', 'Nothing here has been removed. These boards are still on your server, and restoring one, or emptying this for good, are done in the Velm app.'));
+      el.boards.append(noteLine('velm-lib-note', canFile()
+        ? 'Deleted boards wait here until they are deleted permanently. Restoring one puts it back in its folder, with its star.'
+        : filingRefused || 'Restoring a board, or deleting one permanently, needs an admin on this server.'));
     }
 
     if (visible.length === 0) {
@@ -2167,6 +2408,33 @@ export function mount(options = {}) {
     // ⚠ Not on Settings. There is no grid there to lay out, and a pair of pressed-looking
     // toggles that change nothing on the page under them is the *"switch that did not work"*
     // the grouping pair above is kept off every other scope to avoid.
+    // The scope's own verbs. A folder's menu sits beside its name — the one place a touch
+    // screen can reach it, where a right-click on the sidebar row cannot — and Recently deleted
+    // gets Empty while there is something in it.
+    if (canFile() && state.scope.kind === 'space') {
+      const space = library.spaces.find((candidate) => candidate.name === state.scope.name);
+      if (space) {
+        const more = toggle('more', `Folder actions for ${space.name}`, false, (event) => {
+          folderMenu(space, { anchor: event.currentTarget });
+        });
+        more.removeAttribute('aria-pressed');
+        more.setAttribute('aria-haspopup', 'menu');
+        more.setAttribute('aria-expanded', 'false');
+        tools.append(more);
+      }
+    }
+    if (canFile() && state.scope.kind === 'trash') {
+      const deleted = library.boards.filter((board) => board.trashed);
+      if (deleted.length > 0) {
+        const empty = doc.createElement('button');
+        empty.type = 'button';
+        empty.className = 'btn btn-danger velm-lib-empty-trash';
+        empty.textContent = 'Empty Recently deleted…';
+        empty.addEventListener('click', () => emptyTrash());
+        tools.append(empty);
+      }
+    }
+
     if (state.scope.kind !== 'settings') {
       tools.append(
         toggle('list', 'List', state.layout === 'list', () => {
@@ -2255,7 +2523,22 @@ export function mount(options = {}) {
 
       const rule = doc.createElement('div');
       rule.className = 'velm-lib-rule';
-      host.append(rule, caption('Folders'));
+      const heading = caption('Folders');
+      if (canFile()) {
+        const row = doc.createElement('div');
+        row.className = 'velm-lib-caption-row';
+        const add = doc.createElement('button');
+        add.type = 'button';
+        add.className = 'velm-lib-add';
+        add.title = 'New folder';
+        add.setAttribute('aria-label', 'New folder');
+        add.append(icon(doc, 'plus', { size: 14 }));
+        add.addEventListener('click', () => newFolder());
+        row.append(heading, add);
+        host.append(rule, row);
+      } else {
+        host.append(rule, heading);
+      }
 
       // Pinned first, then the rest in the order the server supplied — which is the order the
       // user arranged them in, and is not ours to re-sort. A stable sort on a boolean, so both
@@ -2269,18 +2552,26 @@ export function mount(options = {}) {
 
     // Last, under its own rule, exactly where `library.rs` puts it. ⚠ **No count beside it**:
     // the desktop passes `None` there, and a **0** next to Settings reads as "nothing to set".
-    const floor = doc.createElement('div');
-    floor.className = 'velm-lib-rule';
-    host.append(floor, scopeRow({ kind: 'settings' }, 'Settings', null));
+    // Settings is about which server and which account — neither of which exists inside a
+    // host application, which chose the server and has no accounts.
+    if (!embed) {
+      const floor = doc.createElement('div');
+      floor.className = 'velm-lib-rule';
+      host.append(floor, scopeRow({ kind: 'settings' }, 'Settings', null));
+    }
 
-    host.append(
-      noteLine(
-        'velm-lib-note',
-        library.legacy
-          ? 'This server is an older velmd, so it cannot say which boards are starred or filed. Updating it fills in the rest of this list.'
-          : 'Starring a board, filing it in a folder and restoring one are done in the Velm app. This page reads them.',
-      ),
-    );
+    if (library.legacy) {
+      host.append(
+        noteLine(
+          'velm-lib-note',
+          'This server is an older velmd, so it cannot say which boards are starred or filed. Updating it fills in the rest of this list.',
+        ),
+      );
+    } else if (!canFile()) {
+      host.append(
+        noteLine('velm-lib-note', filingRefused || 'Starring and filing boards needs an admin on this server.'),
+      );
+    }
   }
 
   /**
@@ -2380,7 +2671,92 @@ export function mount(options = {}) {
       // so a keystroke has no rows to rebuild. The field itself is safe either way — see
       // `drawBoards`, and `sidebarBody`, which is the line that actually keeps it.
       drawBoards();
+      searchInsideSoon();
     });
+  }
+
+  async function loadSearch() {
+    if (searchModule === undefined) {
+      try {
+        searchModule = await import('./search.js');
+      } catch {
+        searchModule = null;
+      }
+      if (searchModule && (typeof searchModule.searchBoards !== 'function' || typeof searchModule.renderMatches !== 'function')) {
+        searchModule = null;
+      }
+    }
+    return searchModule;
+  }
+
+  /**
+   * The titles filter as you type; the words inside boards a moment after the typing stops, as
+   * the desktop's picker does. One request at a time: a newer query aborts the one in flight.
+   */
+  function searchInsideSoon() {
+    win.clearTimeout(insideTimer);
+    if (insideAbort) {
+      insideAbort.abort();
+      insideAbort = null;
+    }
+    const query = state.search.trim();
+    if (Array.from(query).length < INSIDE_MIN_CHARS) {
+      if (inside) {
+        inside = null;
+        drawBoards();
+      }
+      return;
+    }
+    insideTimer = win.setTimeout(() => void searchInside(query), INSIDE_DELAY_MS);
+  }
+
+  async function searchInside(query) {
+    const search = await loadSearch();
+    if (!search || state.search.trim() !== query) return;
+    const controller = new AbortController();
+    insideAbort = controller;
+    inside = { query, results: [], partial: false, error: null, busy: true };
+    drawBoards();
+    let next;
+    try {
+      const answer = await search.searchBoards({ base: server.base, token, query, signal: controller.signal });
+      next = { query, results: answer.results, partial: answer.partial, searched: answer.searched, error: null, busy: false };
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      next = { query, results: [], partial: false, error: (error && error.message) || 'The search did not answer.', busy: false };
+    }
+    if (controller.signal.aborted || state.search.trim() !== query) return;
+    insideAbort = null;
+    inside = next;
+    drawBoards();
+  }
+
+  /** "Inside boards": the words that matched, a row per hit, each opening its board on the item. */
+  function insideSection() {
+    const section = doc.createElement('section');
+    section.className = 'velm-lib-inside';
+    section.setAttribute('aria-label', 'Inside boards');
+    section.append(sectionHeader('Inside boards'));
+    const { query } = inside;
+    let sentence;
+    if (inside.busy) sentence = 'Searching inside every board…';
+    else if (inside.error) sentence = inside.error;
+    else if (!inside.results.length) sentence = 'No words inside any board match.';
+    else sentence = searchModule.matchesSentence ? `${searchModule.matchesSentence(inside.results)}.` : '';
+    if (sentence) section.append(noteLine('velm-lib-note', sentence));
+    if (inside.results.length) {
+      const list = doc.createElement('div');
+      list.className = 'velm-lib-inside-list';
+      searchModule.renderMatches(list, inside.results, {
+        doc,
+        onOpen: (hit) => openBoard({ id: hit.board, title: hit.title }, { item: hit.item, find: query }),
+      });
+      section.append(list);
+    }
+    if (inside.partial && searchModule.partialSearchSentence) {
+      section.append(noteLine('velm-lib-note', searchModule.partialSearchSentence(inside.searched || 0)));
+    }
+    return section;
   }
 
   function scopeRow(scope, name, count) {
@@ -2439,6 +2815,7 @@ export function mount(options = {}) {
       state.scope = { kind: 'space', name: space.name };
       drawLibrary();
     });
+    withMenu(button, (where) => folderMenu(space, where));
     return button;
   }
 
@@ -2466,16 +2843,25 @@ export function mount(options = {}) {
     const node = doc.createElement(trashed ? 'div' : 'a');
     node.className = trashed ? 'velm-lib-card velm-lib-card--flat' : 'velm-lib-card';
     node.id = cardDomId(band, board.id);
-    if (!trashed) {
-      node.href = buildViewerUrl(server, board.id, token, win.location.href);
-    }
+    if (!trashed) opensBoard(node, board);
     const exact = describeBoard(board);
     if (exact) node.title = `${board.title} · ${exact}`;
 
     node.append(well(board), titleLine(board.title), metaRow(board));
     // ⚠ Returns the card itself on every board that cannot be shared, so the common case is the
     // node it always was and the grid's own unit does not change.
-    return withShare(node, board, 'card');
+    if (!canFile()) return withShare(node, board, 'card');
+    // ⚠ The star and the menu sit **beside** the link, laid over its corner, never inside it: a
+    // button inside an `<a>` is invalid, and a click on it would also follow the link.
+    const cell = doc.createElement('div');
+    cell.className = 'velm-lib-cell';
+    const actions = doc.createElement('div');
+    actions.className = 'velm-lib-card-actions';
+    actions.append(moreButton(board));
+    if (!trashed) actions.append(starButton(board));
+    cell.append(node, actions);
+    withMenu(node, (where) => boardMenu(board, where));
+    return withShare(cell, board, 'card');
   }
 
   /** The picture, or the mark where there is none. */
@@ -2502,31 +2888,27 @@ export function mount(options = {}) {
       // rather than as an absence. Removing it on error puts the mark back.
       img.addEventListener('error', () => img.remove());
       img.addEventListener('load', () => mark.remove());
-      img.src = src;
+      if (embed) showThumbnail(img, src);
+      else img.src = src;
       box.append(img);
     }
 
-    // ⚠ **Every card carries a star, set or not — the unset one is the difference a reviewer
-    // called "the runner-up, and the one that repeats".** The Mac draws a faint outline star
-    // on every card and fills it on the starred ones, so what a full star *means* is legible
-    // from the card next to it. Drawing only the filled ones leaves a badge with nothing to be
-    // read against, and the page stops saying which boards are not starred — it just looks
-    // like some cards have a decoration.
+    // ⚠ **Every card carries a star, set or not** — the Mac draws a faint outline star on every
+    // card and fills it on the starred ones, so what a full star *means* is legible from the card
+    // next to it. The *fill* is the state and the colour merely agrees with it (`docs/05` §6).
     //
-    // **Shown, not settable**, both ways: there is no route that stars a board, so this is a
-    // `<span>` and not a button — it takes no focus and answers no click. The unset one says
-    // so on hover, because a star-shaped thing that does nothing when pressed is worth one
-    // sentence of explanation. The *fill* is the state and the colour merely agrees with it,
-    // which is `docs/05` §6's rule that the accent is never the only carrier of meaning.
-    const star = doc.createElement('span');
-    star.className = board.starred ? 'velm-lib-star' : 'velm-lib-star velm-lib-star-off';
-    star.title = board.starred
-      ? 'Starred in the Velm app'
-      : 'Not starred. Starring is done in the Velm app.';
-    star.setAttribute('role', 'img');
-    star.setAttribute('aria-label', board.starred ? 'Starred' : 'Not starred');
-    star.append(icon(doc, 'star', { filled: board.starred, size: 11 }));
-    box.append(star);
+    // Where the filing can be changed the star is a **button** laid over this corner by `card`
+    // (beside the link, never inside it). Here it is a picture of the state, for a server this
+    // page may only read: a `<span>` that takes no focus and answers no click.
+    if (!canFile()) {
+      const star = doc.createElement('span');
+      star.className = board.starred ? 'velm-lib-star' : 'velm-lib-star velm-lib-star-off';
+      star.title = board.starred ? 'Starred' : 'Not starred';
+      star.setAttribute('role', 'img');
+      star.setAttribute('aria-label', board.starred ? 'Starred' : 'Not starred');
+      star.append(icon(doc, 'star', { filled: board.starred, size: 11 }));
+      box.append(star);
+    }
     return box;
   }
 
@@ -2603,6 +2985,7 @@ export function mount(options = {}) {
       state.scope = { kind: 'space', name: space.name };
       drawLibrary();
     });
+    withMenu(node, (where) => folderMenu(space, where));
     return node;
   }
 
@@ -2615,7 +2998,7 @@ export function mount(options = {}) {
       const row = doc.createElement(trashed ? 'div' : 'a');
       row.className = 'velm-lib-row';
       row.id = cardDomId('list', board.id);
-      if (!trashed) row.href = buildViewerUrl(server, board.id, token, win.location.href);
+      if (!trashed) opensBoard(row, board);
 
       const glyph = icon(doc, 'frame', { size: 16 });
       glyph.classList.add('velm-lib-row-icon');
@@ -2637,16 +3020,28 @@ export function mount(options = {}) {
         : relativeTime(board.modified, Date.now());
       row.append(items, when);
 
-      if (board.starred) {
-        const star = doc.createElement('span');
-        star.className = 'velm-lib-star';
-        star.title = 'Starred in the Velm app';
-        star.setAttribute('role', 'img');
-        star.setAttribute('aria-label', 'Starred');
-        star.append(icon(doc, 'star', { filled: true, size: 14 }));
-        row.append(star);
+      if (!canFile()) {
+        if (board.starred) {
+          const star = doc.createElement('span');
+          star.className = 'velm-lib-star';
+          star.title = 'Starred';
+          star.setAttribute('role', 'img');
+          star.setAttribute('aria-label', 'Starred');
+          star.append(icon(doc, 'star', { filled: true, size: 14 }));
+          row.append(star);
+        }
+        list.append(withShare(row, board, 'row'));
+        continue;
       }
-      list.append(withShare(row, board, 'row'));
+      const wrap = doc.createElement('div');
+      wrap.className = 'velm-lib-rowwrap';
+      const actions = doc.createElement('div');
+      actions.className = 'velm-lib-row-actions';
+      if (!trashed) actions.append(starButton(board));
+      actions.append(moreButton(board));
+      wrap.append(row, actions);
+      withMenu(row, (where) => boardMenu(board, where));
+      list.append(withShare(wrap, board, 'row'));
     }
     return list;
   }
@@ -2715,9 +3110,9 @@ export function mount(options = {}) {
    *
    * ⚠ **The name is typed before anything is created, not after.** The desktop raises a dialog
    * with the title already selected (feedback 16), because a board called *Untitled* that you
-   * meant to name is a board you have to find again to rename. `prompt` is the only modal a
-   * page has without building one, and building one here would be a second dialog system for
-   * a single field.
+   * meant to name is a board you have to find again to rename. It is `library-ui.js`'s dialog,
+   * not `window.prompt`: a host application may suppress `prompt` entirely, and the dialog stays
+   * open with the server's reason when the create is refused.
    *
    * The body is the name as plain UTF-8 and nothing else: a request format with exactly one
    * field does not need a grammar. The answer carries the id, because the server chooses it —
@@ -2726,39 +3121,97 @@ export function mount(options = {}) {
    */
   function wireNewBoard() {
     if (!el.newBoard) return;
-    el.newBoard.addEventListener('click', async () => {
-      const name = (win.prompt('Name the new board', 'Untitled') || '').trim();
-      if (!name) return;
-      el.newBoard.disabled = true;
-      const headers = { 'content-type': 'text/plain; charset=utf-8' };
-      if (token) headers.authorization = `Bearer ${token}`;
-      const answer = await request(
-        apiUrl(server.base, 'boards'), { method: 'POST', headers, body: name }, BOARDS_TIMEOUT_MS,
-      );
-      el.newBoard.disabled = false;
-      if (answer.error || !answer.response.ok) {
-        // 405 means this server predates the create route — so the button goes away rather
-        // than staying to be pressed again. Everything else is worth reporting and retrying.
-        if (!answer.error && answer.response.status === 405) {
-          el.newBoard.hidden = true;
-          el.sub.textContent = 'This server is too old to make boards. Update velmd on it.';
-          return;
-        }
-        el.sub.textContent = answer.timedOut
-          ? 'That took too long. The board may still have been made, so reload to see.'
-          : 'Could not make the board.';
-        return;
-      }
-      let made = null;
-      made = await readJson(answer.response, BOARDS_TIMEOUT_MS, win);
-      if (!made || typeof made.id !== 'string') {
-        el.sub.textContent = 'Your server answered something this page could not read.';
-        return;
-      }
-      // Straight into it, which is what the desktop does — a New board button that leaves you
-      // looking at a list is a button that has made you find your own board.
-      win.location.href = buildViewerUrl(server, made.id, token, win.location.href);
+    el.newBoard.addEventListener('click', () => {
+      void askText({
+        doc,
+        title: 'New board',
+        label: 'Board name',
+        value: 'Untitled',
+        maxLength: 200,
+        confirm: 'Create',
+        submit: async (value) => {
+          const made = await createBoard(value);
+          if (made.error) return made.error;
+          // Straight into it, which is what the desktop does — a New board button that leaves
+          // you looking at a list is a button that has made you find your own board.
+          openBoard(made);
+          void refresh();
+          return null;
+        },
+      });
     });
+  }
+
+  /**
+   * `POST /api/v1/boards` — answers `{id, title}`, or `{error}` in a sentence. Also what the
+   * host's `velm:new-board` runs, through the object `mount` returns.
+   */
+  async function createBoard(raw) {
+    const name = String(raw ?? '').trim() || 'Untitled';
+    const headers = { 'content-type': 'text/plain; charset=utf-8' };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const answer = await request(apiUrl(server.base, 'boards'), { method: 'POST', headers, body: name }, BOARDS_TIMEOUT_MS);
+    if (answer.error) {
+      return {
+        error: answer.timedOut
+          ? 'That took too long. The board may still have been made; the list will show it.'
+          : 'Could not reach the server.',
+      };
+    }
+    if (!answer.response.ok) {
+      // 405 means this server predates the create route — so the button goes away rather than
+      // staying to be pressed again. Everything else is worth reporting and retrying.
+      if (answer.response.status === 405 && el.newBoard) {
+        el.newBoard.hidden = true;
+        return { error: 'This server is too old to make boards. Update velmd on it.' };
+      }
+      return { error: await refusalSentence(answer.response, 'Could not make the board') };
+    }
+    const made = await readJson(answer.response, BOARDS_TIMEOUT_MS, win);
+    if (!made || typeof made.id !== 'string') {
+      return { error: 'The server answered something this page could not read.' };
+    }
+    return { id: made.id, title: typeof made.title === 'string' && made.title ? made.title : name };
+  }
+
+  /** VG's panel (`import.js`): mounted once, or `null` when this build does not have it. */
+  let miroPanel;
+
+  /**
+   * The desktop's *Import from Miro* — its four steps, its optional `.rtb` backup, the name
+   * filled in from that backup, *Create and paste* — in place of this page's own older two-step
+   * form, when the build has `import.js`. `false` leaves the older form, which still works.
+   */
+  async function mountMiroPanel() {
+    if (miroPanel === undefined) {
+      let module = null;
+      try {
+        module = await import('./import.js');
+      } catch {
+        module = null;
+      }
+      miroPanel = null;
+      if (module && typeof module.mountImportPanel === 'function') {
+        const heading = el.importPanel.querySelector('h2');
+        el.importPanel.replaceChildren(...(heading ? [heading] : []));
+        miroPanel = module.mountImportPanel(el.importPanel, {
+          base: server.base,
+          token,
+          document: doc,
+          onCreated: async (board) => {
+            // Asked again rather than a card added by hand, as below; then opened, as the
+            // desktop does with a board it has just brought across.
+            if (!(await refresh())) {
+              win.setTimeout(() => win.location.reload(), 1200);
+              return;
+            }
+            if (board && typeof board.id === 'string') openBoard({ id: board.id, title: board.title || board.id });
+          },
+        });
+      }
+    }
+    if (miroPanel && typeof miroPanel.focus === 'function') miroPanel.focus();
+    return Boolean(miroPanel);
   }
 
   function wireImport() {
@@ -2768,9 +3221,10 @@ export function mount(options = {}) {
       el.importSaid.textContent = message;
       el.importSaid.dataset.bad = bad ? 'true' : 'false';
     };
-    el.importOpen.addEventListener('click', () => {
+    el.importOpen.addEventListener('click', async () => {
       el.importPanel.hidden = false;
       el.importOpen.hidden = true;
+      if (await mountMiroPanel()) return;
       if (el.importDrop) el.importDrop.focus();
     });
     if (el.importDrop) {
@@ -2829,12 +3283,15 @@ export function mount(options = {}) {
         const short = made.degraded
           ? `${made.items} items, ${made.degraded} of them simplified`
           : `${made.items} items`;
-        said(`Brought "${made.title}" across, ${short}. Reloading the list…`, false);
+        said(`Brought "${made.title}" across, ${short}.`, false);
         pasted = null;
-        // Reloaded rather than a card appended by hand: the list is drawn from the server's
+        // Asked again rather than a card appended by hand: the list is drawn from the server's
         // own answer, and building a second way to add a row to it is a second thing that can
-        // be wrong about what is on the server.
-        win.setTimeout(() => win.location.reload(), 1200);
+        // be wrong about what is on the server. ⚠ **In place, never a page reload** — inside the
+        // shell a reload throws away every open board tab and its undo history. Only a page that
+        // could not ask again falls back to reloading.
+        if (!(await refresh())) win.setTimeout(() => win.location.reload(), 1200);
+        else if (inTabs()) openBoard({ id: made.id, title: made.title });
       });
     }
   }
@@ -3290,6 +3747,494 @@ export function mount(options = {}) {
     el.shareUser.value = '';
   }
 
+  // ── filing and the board verbs ───────────────────────────────────────────
+
+  /**
+   * Whether this page may change the filing here: a server new enough to have one, an account
+   * that may file (or none — a token, or a server with no accounts), and no refusal yet.
+   */
+  function canFile() {
+    return !library.legacy && !filingRefused && (Boolean(embed) || !me || me.admin);
+  }
+
+  /**
+   * A passing sentence in the line under the heading — "Moved to Recently deleted." — that
+   * gives the line back after a few seconds. `aria-live` on that line reads it out.
+   */
+  function say(text) {
+    if (!el.sub) return;
+    win.clearTimeout(sayTimer);
+    el.sub.textContent = text;
+    sayTimer = win.setTimeout(() => {
+      if (el.sub.textContent === text) el.sub.textContent = boardsSentence;
+    }, 5000);
+  }
+
+  /** A refused request as one sentence: the server's own words when it sent any. */
+  async function refusalSentence(response, what) {
+    const said = serverSaid(await readText(response, HEALTH_TIMEOUT_MS, win));
+    return said ? `${what}: ${said}` : `${what} (the server answered ${response.status}).`;
+  }
+
+  /**
+   * Make a card or a row open its board: a link the browser follows on a page without tabs, a
+   * control that asks the shell for a tab on a page with them.
+   *
+   * ⚠ Inside a host there is no `href` at all — a modified click would otherwise open a new
+   * window of the host application at a board URL that has no token. Standalone, the `href`
+   * stays, so ⌘-click and a middle click still open the board in a browser tab of its own.
+   */
+  function opensBoard(node, board) {
+    if (!embed) node.href = buildViewerUrl(server, board.id, token, win.location.href);
+    if (!hooks.onOpenBoard) return;
+    if (embed) {
+      node.setAttribute('role', 'link');
+      node.tabIndex = 0;
+    }
+    node.addEventListener('click', (event) => {
+      if (event.defaultPrevented || event.button !== 0 || !inTabs()) return;
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        if (embed) event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      openBoard(board);
+    });
+    if (embed) {
+      node.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.defaultPrevented) return;
+        event.preventDefault();
+        openBoard(board);
+      });
+    }
+  }
+
+  /**
+   * A thumbnail inside a host. ⚠ Never `img.src = <the API>`: the token is a header only
+   * `fetch` carries (through `embed.js`), velmd refuses an `<img>` without it, and the page's
+   * policy allows pictures from itself, `data:` and `blob:` alone. So the bytes are fetched and
+   * shown from a `blob:` URL.
+   */
+  function showThumbnail(img, src) {
+    if (!thumbnails.has(src)) {
+      thumbnails.set(
+        src,
+        request(src, { cache: 'force-cache' }, BOARDS_TIMEOUT_MS).then(async (answer) => {
+          if (answer.error || !answer.response.ok) return null;
+          const bytes = await answer.response.blob();
+          return win.URL.createObjectURL(bytes);
+        }).catch(() => null),
+      );
+    }
+    void thumbnails.get(src).then((url) => {
+      if (url) img.src = url;
+      else {
+        thumbnails.delete(src);
+        img.remove();
+      }
+    });
+  }
+
+  /**
+   * Whether boards open in tabs of this page. Inside a host, always. Standalone, only while the
+   * server is this page's own origin: a remote server's boards open in **that server's** copy of
+   * the viewer (see the file header), and a tab framing another origin would be that origin's
+   * page inside this one — the cross-origin case that also costs WebGPU most of its speed.
+   */
+  function inTabs() {
+    return Boolean(hooks.onOpenBoard) && (Boolean(embed) || server.local);
+  }
+
+  /** Open a board: in a tab when the shell has tabs, by following the link when it has not. */
+  /** Open a board — in a tab where tabs are used — on `extra.item` with `extra.find` when given. */
+  function openBoard(board, extra = {}) {
+    if (inTabs()) {
+      hooks.onOpenBoard({ id: board.id, title: board.title || board.id }, extra);
+      return;
+    }
+    const url = new URL(buildViewerUrl(server, board.id, token, win.location.href), win.location.href);
+    if (typeof extra.item === 'string' && extra.item) url.searchParams.set('item', extra.item);
+    if (typeof extra.find === 'string' && extra.find) url.searchParams.set('find', extra.find);
+    win.location.href = url.href;
+  }
+
+  /**
+   * A right-click — or the keyboard's menu key, or Shift+F10 — opens `open`'s menu at the
+   * pointer or under the node. The other way in is a visible button (`moreButton`, the folder
+   * button in the head), so nothing here is reachable only by a gesture a touch screen lacks.
+   */
+  function withMenu(node, open) {
+    node.addEventListener('contextmenu', (event) => {
+      if (!canFile()) return;
+      event.preventDefault();
+      open({ point: { x: event.clientX, y: event.clientY }, anchor: null });
+    });
+    node.addEventListener('keydown', (event) => {
+      if (!canFile()) return;
+      if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
+        event.preventDefault();
+        open({ anchor: node });
+      }
+    });
+  }
+
+  function moreButton(board) {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'velm-lib-more';
+    button.title = 'More';
+    button.setAttribute('aria-label', `Actions for ${board.title}`);
+    button.setAttribute('aria-haspopup', 'menu');
+    button.setAttribute('aria-expanded', 'false');
+    button.append(icon(doc, 'more', { size: 16 }));
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      boardMenu(board, { anchor: button });
+    });
+    return button;
+  }
+
+  function starButton(board) {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = board.starred
+      ? 'velm-lib-star velm-lib-star-btn'
+      : 'velm-lib-star velm-lib-star-off velm-lib-star-btn';
+    button.title = board.starred ? 'Unstar' : 'Star';
+    button.setAttribute('aria-label', board.starred ? `Unstar ${board.title}` : `Star ${board.title}`);
+    button.setAttribute('aria-pressed', board.starred ? 'true' : 'false');
+    button.append(icon(doc, 'star', { filled: board.starred, size: 11 }));
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      button.disabled = true;
+      void runFiling((filing) => setStarred(filing, board.id, !board.starred)).finally(() => {
+        button.disabled = false;
+      });
+    });
+    return button;
+  }
+
+  function boardMenu(board, where) {
+    if (!canFile()) return;
+    const items = [];
+    if (board.trashed) {
+      items.push({
+        label: 'Restore',
+        run: () => runFiling((filing) => restore(filing, board.id), `Restored “${board.title}”.`),
+      });
+      items.push({ separator: true });
+      items.push({ label: 'Delete permanently…', danger: true, run: () => purgeBoard(board) });
+    } else {
+      items.push({ label: inTabs() ? 'Open in a tab' : 'Open', run: () => openBoard(board) });
+      items.push({ separator: true });
+      items.push({
+        label: board.starred ? 'Unstar' : 'Star',
+        run: () => runFiling((filing) => setStarred(filing, board.id, !board.starred)),
+      });
+      items.push({ label: 'Move to folder…', run: () => moveBoard(board) });
+      items.push({ separator: true });
+      items.push({ label: 'Rename…', run: () => renameBoard(board) });
+      items.push({ label: 'Duplicate', run: () => duplicateBoard(board) });
+      items.push({ separator: true });
+      items.push({
+        label: 'Delete',
+        danger: true,
+        run: () =>
+          runFiling(
+            (filing) => trash(filing, board.id, Math.floor(Date.now() / 1000)),
+            `Moved “${board.title}” to Recently deleted.`,
+          ),
+      });
+    }
+    openMenu({ doc, anchor: where.anchor || null, point: where.point || null, items, label: board.title });
+  }
+
+  function folderMenu(space, where) {
+    if (!canFile()) return;
+    openMenu({
+      doc,
+      anchor: where.anchor || null,
+      point: where.point || null,
+      label: space.name,
+      items: [
+        { label: 'Rename folder…', run: () => renameFolder(space) },
+        {
+          label: space.pinned ? 'Unpin' : 'Pin to the top',
+          run: () => runFiling((filing) => setSpacePinned(filing, space.name, !space.pinned)),
+        },
+        { separator: true },
+        { label: 'Delete folder…', danger: true, run: () => deleteFolder(space) },
+      ],
+    });
+  }
+
+  /**
+   * One filing change from a menu or a star, with no dialog to report into: a refusal goes in
+   * the message box at the top, a success says `done` in the line under the heading.
+   */
+  async function runFiling(operation, done = '') {
+    const refusal = await editFiling(operation);
+    if (refusal) {
+      show(el.message, { title: 'That did not change.', detail: refusal });
+      return false;
+    }
+    if (done) say(done);
+    return true;
+  }
+
+  /**
+   * Read, modify, write — the whole filing, guarded by `If-Match`.
+   *
+   * `operation(filing)` is one of `filing.js`'s, applied to the filing rebuilt from the library
+   * on screen. A 409 means the filing changed since it was read — the desktop app syncing, or
+   * another window — so the library is read again and the **same operation** is applied to
+   * what is there now; three tries, then a sentence. A server too old to send a revision is
+   * written without `If-Match`, as the desktop's own push is. Answers `null` on success (the
+   * library is redrawn from the server's answer) or a sentence saying why not.
+   */
+  async function editFiling(operation) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0 && !(await refresh())) return 'Could not read the library again. Try once more.';
+      const before = filingFromLibrary(library);
+      let after;
+      try {
+        after = operation(before);
+      } catch (error) {
+        if (error instanceof FilingRefusal) return error.message;
+        throw error;
+      }
+      if (sameFiling(before, after)) return null;
+      const headers = { 'content-type': 'application/json' };
+      if (token) headers.authorization = `Bearer ${token}`;
+      if (library.revision) headers['if-match'] = `"${library.revision}"`;
+      const answer = await request(
+        apiUrl(server.base, 'library'),
+        { method: 'POST', headers, body: JSON.stringify(filingBody(after)), cache: 'no-store' },
+        BOARDS_TIMEOUT_MS,
+      );
+      if (answer.error) {
+        return answer.timedOut
+          ? 'The server took too long to answer. The change may still have been made.'
+          : 'Could not reach the server.';
+      }
+      const status = answer.response.status;
+      if (status === 409) continue;
+      if (status === 401 || status === 403) {
+        filingRefused = await refusalSentence(answer.response, 'This server does not let this page file boards');
+        drawLibrary();
+        return filingRefused;
+      }
+      if (!answer.response.ok) return refusalSentence(answer.response, 'The server refused that');
+      hide(el.message);
+      await refresh();
+      return null;
+    }
+    return 'The library kept changing while this was being saved. Try again in a moment.';
+  }
+
+  function newFolder() {
+    void askText({
+      doc,
+      title: 'New folder',
+      label: 'Folder name',
+      placeholder: 'Folder name',
+      maxLength: MAX_SPACE_NAME,
+      confirm: 'Create',
+      submit: (value) => editFiling((filing) => createSpace(filing, value)),
+    });
+  }
+
+  function renameFolder(space) {
+    void askText({
+      doc,
+      title: 'Rename folder',
+      label: 'Folder name',
+      value: space.name,
+      maxLength: MAX_SPACE_NAME,
+      confirm: 'Rename',
+      submit: async (value) => {
+        const refusal = await editFiling((filing) => renameSpace(filing, space.name, value));
+        if (!refusal && state.scope.kind === 'space' && state.scope.name === space.name) {
+          state.scope = { kind: 'space', name: String(value).trim() };
+          drawLibrary();
+        }
+        return refusal;
+      },
+    });
+  }
+
+  function deleteFolder(space) {
+    const count = space.boards;
+    void confirmAction({
+      doc,
+      title: `Delete the folder “${space.name}”?`,
+      detail:
+        count === 0
+          ? 'It is empty.'
+          : `Its ${count === 1 ? 'board stays' : `${count} boards stay`}, in no folder. Nothing on ${count === 1 ? 'it' : 'them'} changes.`,
+      confirm: 'Delete folder',
+      danger: true,
+      submit: () => editFiling((filing) => deleteSpace(filing, space.name)),
+    });
+  }
+
+  function moveBoard(board) {
+    const options = [{ label: 'No folder', value: null, selected: !board.space }];
+    for (const space of library.spaces) {
+      options.push({ label: space.name, value: space.name, selected: board.space === space.name });
+    }
+    void chooseOne({
+      doc,
+      title: `Move “${board.title}”`,
+      label: 'Folder',
+      options,
+      create: { label: 'New folder', placeholder: 'Folder name' },
+      confirm: 'Move',
+      submit: (choice) =>
+        'create' in choice
+          ? editFiling((filing) => createSpaceWith(filing, choice.create, board.id))
+          : editFiling((filing) => moveToSpace(filing, board.id, choice.value)),
+    });
+  }
+
+  /** `POST /api/v1/boards/{id}/<verb>` with a body; answers `{response}` or `{error}`. */
+  async function boardRoute(id, verb, { body = '{}', type = 'application/json' } = {}) {
+    const headers = { 'content-type': type };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const answer = await request(
+      apiUrl(server.base, `boards/${encodeURIComponent(id)}/${verb}`),
+      { method: 'POST', headers, body, cache: 'no-store' },
+      BOARDS_TIMEOUT_MS,
+    );
+    if (answer.error) {
+      return {
+        error: answer.timedOut
+          ? 'The server took too long to answer. The change may still have been made.'
+          : 'Could not reach the server.',
+      };
+    }
+    return { response: answer.response };
+  }
+
+  /** A route this velmd does not have answers 404 or 405 — said as such, not as a fault. */
+  function tooOld(response) {
+    return response.status === 404 || response.status === 405;
+  }
+
+  function renameBoard(board) {
+    void askText({
+      doc,
+      title: 'Rename board',
+      label: 'Board name',
+      value: board.title,
+      maxLength: 200,
+      confirm: 'Rename',
+      submit: async (value) => {
+        const name = String(value).trim();
+        if (!name) return 'A board needs a name.';
+        if (name === board.title) return null;
+        const answer = await boardRoute(board.id, 'rename', { body: name, type: 'text/plain; charset=utf-8' });
+        if (answer.error) return answer.error;
+        if (!answer.response.ok) {
+          return tooOld(answer.response)
+            ? 'This server is too old to rename boards. Update velmd on it.'
+            : refusalSentence(answer.response, 'Could not rename the board');
+        }
+        const renamed = await readJson(answer.response, BOARDS_TIMEOUT_MS, win);
+        const title = renamed && typeof renamed.title === 'string' && renamed.title ? renamed.title : name;
+        if (hooks.onRenamed) hooks.onRenamed(board.id, title);
+        await refresh();
+        return null;
+      },
+    });
+  }
+
+  async function duplicateBoard(board) {
+    const answer = await boardRoute(board.id, 'duplicate');
+    let refusal = answer.error || null;
+    if (!refusal && !answer.response.ok) {
+      refusal = tooOld(answer.response)
+        ? 'This server is too old to duplicate boards. Update velmd on it.'
+        : await refusalSentence(answer.response, 'Could not duplicate the board');
+    }
+    if (refusal) {
+      show(el.message, { title: 'That did not change.', detail: refusal });
+      return;
+    }
+    const made = await readJson(answer.response, BOARDS_TIMEOUT_MS, win);
+    await refresh();
+    say(made && typeof made.title === 'string' ? `Made “${made.title}”.` : 'Made a copy.');
+  }
+
+  function purgeBoard(board) {
+    void confirmAction({
+      doc,
+      title: `Delete “${board.title}” permanently?`,
+      detail: purgeExplanation({ hosted: Boolean(embed), count: 1 }),
+      confirm: 'Delete permanently',
+      danger: true,
+      submit: async () => {
+        const answer = await boardRoute(board.id, 'purge');
+        if (answer.error) return answer.error;
+        if (!answer.response.ok) {
+          if (answer.response.status === 409) {
+            await refresh();
+            return 'That board is not in Recently deleted any more, so it was left alone.';
+          }
+          return tooOld(answer.response)
+            ? 'This server is too old to delete boards permanently. Update velmd on it.'
+            : refusalSentence(answer.response, 'Could not delete the board');
+        }
+        if (hooks.onPurged) hooks.onPurged([board.id]);
+        const payload = await readJson(answer.response, BOARDS_TIMEOUT_MS, win);
+        if (!adopt(payload)) await refresh();
+        say(`Deleted “${board.title}” permanently.`);
+        return null;
+      },
+    });
+  }
+
+  function emptyTrash() {
+    const doomed = library.boards.filter((board) => board.trashed);
+    if (doomed.length === 0) return;
+    void confirmAction({
+      doc,
+      title:
+        doomed.length === 1
+          ? `Delete “${doomed[0].title}” permanently?`
+          : `Delete all ${doomed.length} boards in Recently deleted permanently?`,
+      detail: purgeExplanation({ hosted: Boolean(embed), count: doomed.length }),
+      confirm: 'Empty Recently deleted',
+      danger: true,
+      submit: async () => {
+        const headers = { 'content-type': 'application/json' };
+        if (token) headers.authorization = `Bearer ${token}`;
+        const answer = await request(
+          apiUrl(server.base, 'library/empty-trash'),
+          { method: 'POST', headers, body: '{}', cache: 'no-store' },
+          BOARDS_TIMEOUT_MS,
+        );
+        if (answer.error) {
+          return answer.timedOut
+            ? 'The server took too long to answer. Some boards may already be gone.'
+            : 'Could not reach the server.';
+        }
+        if (!answer.response.ok) {
+          return tooOld(answer.response)
+            ? 'This server is too old to empty Recently deleted. Update velmd on it.'
+            : refusalSentence(answer.response, 'Could not empty Recently deleted');
+        }
+        if (hooks.onPurged) hooks.onPurged(doomed.map((board) => board.id));
+        const payload = await readJson(answer.response, BOARDS_TIMEOUT_MS, win);
+        if (!adopt(payload)) await refresh();
+        say('Recently deleted is empty.');
+        return null;
+      },
+    });
+  }
+
   function openConnectForm(opts = {}) {
     el.connect.hidden = false;
     if (!el.server.value) el.server.value = server.implicit ? '' : displayBase(server.base);
@@ -3326,10 +4271,17 @@ export function mount(options = {}) {
   // reconnect after a visibility change if it ever wants to.
   return {
     connect,
+    refresh,
+    createBoard,
+    openBoard,
+    get inTabs() { return inTabs(); },
     get server() { return server; },
+    /** The token the page holds for its server — `null` inside a host, where it never has one. */
+    get token() { return token; },
     get boards() { return library.boards; },
     get library() { return library; },
     get state() { return state; },
+    get canFile() { return canFile(); },
     /**
      * Change scope, grouping or layout the way a click does, so a harness can drive the page.
      *

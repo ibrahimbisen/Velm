@@ -59,6 +59,14 @@
 // word and pressing Enter straight away searches for the word that was typed and not for its
 // first six letters.
 //
+// # As the desktop's find bar behaves
+//
+// A settled query shows its first match and Enter steps on from it (`actions.rs` `find`), and
+// showing a match **selects** it (`show_match`), so the next key acts on what was found. A
+// board opened from a search across boards (`?find=<query>&item=<document id>`, which
+// `search.js` builds) opens this bar on that query with the item's row marked; `viewer.js` has
+// already put the item itself on screen.
+//
 // # Colours are the page's, not the theme's
 //
 // `#22282C`, `#656D73`, `#E2E7EA`, `#00A38C` are `index.html`'s and `chrome.js`'s own tokens,
@@ -107,6 +115,11 @@ const MIN_PANEL_HEIGHT = 160;
 /// byte-slicing that aborted the desktop app on an Alibaba title written in Chinese.
 const MAX_EXCERPT_CHARS = 300;
 
+/// How long the field rests before **All boards** asks the server. Longer than the board's own
+/// 180ms: each settled query is a request that reads every board's index on the server, and a
+/// word typed at speed should be one request, not four.
+const ALL_DEBOUNCE_MS = 300;
+
 /// The surfaces currently on the page, so a second `mountFind` can take the first down.
 ///
 /// ⚠ Idempotent for `chrome.js`'s reason and with its stakes: this file installs a window
@@ -115,62 +128,76 @@ const MAX_EXCERPT_CHARS = 300;
 let mounted = null;
 
 const CSS = `
+/* Every colour, size and radius here is a var(--velm-*) from tokens.css, the one file in
+   web/ that spells a colour: the same island as chrome.js, tools.js and inspect.js, in light
+   and dark, in the host app's accent. */
 .velm-find {
   position: fixed;
   /* Overwritten by place() on the first pass, which runs synchronously at mount. These are
-     what is drawn if it is ever skipped: the top-right row, one 44px target and one gap
-     clear of inspect.js's toggle.
+     what is drawn if it is ever skipped: the top-right row, one island and one gap clear of
+     inspect.js's toggle.
      ⚠ A right anchor here and a left one from place(), never both at once — a fixed box
      given both stretches between them instead of sitting at its own width, so place()
      writes right:auto before the first left it writes. */
-  top: max(12px, env(safe-area-inset-top));
-  right: calc(max(12px, env(safe-area-inset-right)) + 52px);
+  top: max(var(--velm-inset), env(safe-area-inset-top));
+  right: calc(max(var(--velm-inset), env(safe-area-inset-right)) + var(--velm-control) + 2 * var(--velm-island-pad) + 8px);
   display: flex;
   /* ⚠ The whole reason this can sit over the board at all. Taken back by the toggle, the
      panel and — explicitly, see below — the results list. */
   pointer-events: none;
-  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-  color: #22282C;
+  color: var(--velm-text);
+  font: var(--velm-weight-regular) var(--velm-size-body)/var(--velm-leading) var(--velm-font-sans);
+  -webkit-font-smoothing: antialiased;
   -webkit-user-select: none;
   user-select: none;
 }
 
+/* The toggle: an island holding one control — inspect.js's toggle, rule for rule. The inset
+   shadows repaint the island's padding over the wash, so hover tints only the inner square,
+   at the inner radius. Without this control there is no find on a tablet at all: ⌘F needs a
+   keyboard. */
 .velm-find-toggle {
   pointer-events: auto;
   appearance: none;
   -webkit-appearance: none;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  /* 44px, Apple's own minimum, and the number chrome.js and inspect.js both use. Without
-     this control there is no find on a tablet at all: ⌘F needs a keyboard, and the device
-     this port exists for has not got one. */
-  min-width: 44px;
-  height: 44px;
+  width: calc(var(--velm-control) + 2 * var(--velm-island-pad));
+  height: calc(var(--velm-control) + 2 * var(--velm-island-pad));
   padding: 0;
-  border-radius: 10px;
-  border: 1px solid #E2E7EA;
-  background: #fff;
-  color: #22282C;
-  box-shadow: 0 1px 2px rgba(26, 29, 31, .06), 0 2px 8px rgba(26, 29, 31, .08);
-  cursor: pointer;
-  transition: background-color 120ms ease-out;
+  margin: 0;
+  border: 0;
+  border-radius: var(--velm-radius-lg);
+  background: var(--velm-float);
+  --velm-find-wash: transparent;
+  box-shadow:
+    inset 0 1px 0 var(--velm-highlight),
+    inset 0 0 0 var(--velm-island-pad) var(--velm-float),
+    inset 0 0 0 999px var(--velm-find-wash),
+    0 0 0 1px var(--velm-edge),
+    var(--velm-shadow-float);
+  color: var(--velm-text-secondary);
+  cursor: default;
+  transition-property: box-shadow, color;
+  transition-duration: var(--velm-duration-fast);
+  transition-timing-function: var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
 @media (hover: hover) {
-  .velm-find-toggle:hover { background: #F2F5F6; }
+  .velm-find-toggle:hover:not([disabled]) { --velm-find-wash: var(--velm-hover); color: var(--velm-text); }
 }
-.velm-find-toggle:active { background: #E9EEF0; }
-.velm-find-toggle:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-find-toggle[disabled] { color: #8B959B; cursor: default; }
-.velm-find-toggle[disabled]:hover { background: #fff; }
-.velm-find-toggle svg { display: block; width: 20px; height: 20px; }
+.velm-find-toggle:active:not([disabled]) { --velm-find-wash: var(--velm-pressed); }
+.velm-find-toggle:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 2px; }
+.velm-find-toggle[disabled] { color: var(--velm-text-dim); }
+.velm-find-toggle svg { display: block; width: var(--velm-icon); height: var(--velm-icon); }
 
 .velm-find-panel {
   pointer-events: auto;
   box-sizing: border-box;
-  width: min(${PANEL_WIDTH}px, calc(100vw - 24px));
+  width: min(${PANEL_WIDTH}px, calc(100vw - 2 * var(--velm-inset)));
   /* place() writes the exact figures; this is the fallback if it never runs. */
   max-height: calc(100vh - 96px);
   /* ⚠ A column, so the list scrolls and the field does not. Scrolling the *panel* puts the
@@ -178,51 +205,60 @@ const CSS = `
      reader needs while they are reading the list. */
   display: flex;
   flex-direction: column;
-  border-radius: 10px;
-  border: 1px solid #E2E7EA;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(26, 29, 31, .06), 0 2px 8px rgba(26, 29, 31, .08);
+  border-radius: var(--velm-radius-lg);
+  background: var(--velm-float);
+  box-shadow: 0 0 0 1px var(--velm-edge), inset 0 1px 0 var(--velm-highlight),
+    var(--velm-shadow-menu);
+  animation: velm-find-in var(--velm-duration) var(--velm-ease-out);
 }
+@keyframes velm-find-in { from { opacity: 0; translate: 0 -4px; } }
 .velm-find-panel[hidden], .velm-find-toggle[hidden] { display: none; }
 
 .velm-find-row {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px;
+  gap: var(--velm-island-gap);
+  padding: var(--velm-island-pad);
 }
 
 .velm-find-input {
   flex: 1 1 auto;
   min-width: 0;
   box-sizing: border-box;
-  height: 36px;
-  padding: 0 8px;
-  border: 1px solid #E2E7EA;
-  border-radius: 6px;
-  background: #fff;
-  color: inherit;
-  /* ⚠ **16px, and it is not a taste decision.** iOS zooms the whole page in when a field
-     with a font under 16px takes focus, and this port's first device is an iPad: a find bar
-     that magnifies the board every time it is used has taken the board away to show you a
-     text box. The rest of this interface is 13px and this field is the exception. */
-  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  height: var(--velm-control);
+  margin-right: var(--velm-space-1);
+  padding: 0 var(--velm-space-2);
+  border: 0;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+  color: var(--velm-text);
+  font: var(--velm-size-body)/1.4 var(--velm-font-sans);
   /* The container turns selection off for the chrome around it; a field is text. */
   -webkit-user-select: text;
   user-select: text;
 }
-.velm-find-input:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-find-input::placeholder { color: #8B959B; }
+/* ⚠ **16px under a finger, and it is not a taste decision.** iOS zooms the whole page in
+   when a field with a font under 16px takes focus: a find bar that magnifies the board every
+   time it is used has taken the board away to show you a text box. A mouse gets the 13px the
+   rest of the interface uses. */
+@media (pointer: coarse) {
+  .velm-find-input { font-size: 16px; }
+}
+@supports (-webkit-touch-callout: none) {
+  .velm-find-input { font-size: 16px; }
+}
+.velm-find-input:focus { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
+.velm-find-input::placeholder { color: var(--velm-text-dim); }
 
 .velm-find-count {
   flex: none;
-  padding: 0 2px;
+  padding: 0 var(--velm-space-1);
   /* §3: monospace and tabular figures for anything numeric, so "9 of 12" and "10 of 12" do
      not shuffle the buttons beside them. */
-  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: var(--velm-size-meta)/1.4 var(--velm-font-mono);
   font-variant-numeric: tabular-nums;
-  color: #656D73;
+  color: var(--velm-text-muted);
   white-space: nowrap;
 }
 
@@ -230,75 +266,79 @@ const CSS = `
   pointer-events: auto;
   appearance: none;
   -webkit-appearance: none;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 44px;
-  height: 44px;
+  min-width: var(--velm-control);
+  height: var(--velm-control);
   /* ⚠ The controls never give. A narrow window has to take the difference out of something,
-     and min-width 0 on the field makes the field the only candidate — without this the
-     squeeze is shared and every button drops under the touch minimum at once. */
+     and min-width 0 on the field makes the field the only candidate. */
   flex: none;
   padding: 0;
   margin: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--velm-radius-sm);
   background: transparent;
-  color: inherit;
+  color: var(--velm-text-secondary);
   font: inherit;
-  cursor: pointer;
-  transition: background-color 120ms ease-out;
+  cursor: default;
+  transition: background-color var(--velm-duration-fast) var(--velm-ease-out),
+    color var(--velm-duration-fast) var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
 @media (hover: hover) {
-  .velm-find-btn:hover { background: #F2F5F6; }
-  .velm-find-btn[disabled]:hover { background: transparent; }
+  .velm-find-btn:hover:not([disabled]) { background: var(--velm-hover); color: var(--velm-text); }
 }
-.velm-find-btn:active { background: #E9EEF0; }
-.velm-find-btn:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-find-btn[disabled] { color: #8B959B; cursor: default; }
-.velm-find-btn svg { display: block; width: 20px; height: 20px; }
+.velm-find-btn:active:not([disabled]) { background: var(--velm-pressed); }
+.velm-find-btn:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
+.velm-find-btn[disabled] { color: var(--velm-text-dim); }
+.velm-find-btn svg { display: block; width: var(--velm-icon); height: var(--velm-icon); }
 
 /* ⚠ **The board was searched in part, and this is the sentence that says so.** Amber
    reinforces it; the words carry it. §6 is explicit that colour is never the only carrier of
-   a meaning, and there is no tint that means "17,000 of your items were not looked at". */
+   a meaning. */
 .velm-find-partial {
   flex: none;
-  margin: 0;
-  padding: 0 10px 8px;
-  font-size: 12px;
+  margin: 0 var(--velm-space-2) var(--velm-space-2);
+  padding: 6px var(--velm-space-2);
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-warning-soft);
+  font-size: var(--velm-size-meta);
   line-height: 1.45;
-  color: #A8620E;
+  color: var(--velm-warning-text);
 }
 /* A transient sentence: a refusal, or a module that stopped answering. Separate from the
    partial notice on purpose — one is a standing property of the board and the other is a
-   thing that just happened, and a single element means each one silently deletes the other. */
+   thing that just happened. */
 .velm-find-note {
   flex: none;
   margin: 0;
-  padding: 0 10px 8px;
-  font-size: 12px;
+  padding: 0 var(--velm-space-3) var(--velm-space-2);
+  font-size: var(--velm-size-meta);
   line-height: 1.45;
-  color: #656D73;
+  color: var(--velm-text-muted);
 }
 .velm-find-partial[hidden], .velm-find-note[hidden] { display: none; }
 
 .velm-find-list {
   /* ⚠ Explicitly, and this is the line the container's own pointer-events: none is written
-     against: a list that cannot be touched cannot be scrolled, and a long result list on a
-     tablet is exactly the case this feature is for. */
+     against: a list that cannot be touched cannot be scrolled. */
   pointer-events: auto;
-  /* min-height: 0 is what lets a flex child shrink below its content and scroll. Without it
-     the list grows the panel past its max-height and the page gets a scrollbar instead. */
+  /* min-height: 0 is what lets a flex child shrink below its content and scroll. */
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  /* Stops a flick that reaches the end of the list carrying on into the page — the same
-     rubber-band index.html turns off for the body, arriving by a second door. */
+  /* Stops a flick that reaches the end of the list carrying on into the page. */
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  border-top: 1px solid #E2E7EA;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: var(--velm-island-pad);
+  border-top: 1px solid var(--velm-border);
 }
 .velm-find-list[hidden] { display: none; }
 
@@ -306,35 +346,34 @@ const CSS = `
   appearance: none;
   -webkit-appearance: none;
   display: block;
+  flex: none;
   box-sizing: border-box;
   width: 100%;
   /* A row is two lines of text and a finger has to land on it. */
-  min-height: 44px;
-  padding: 7px 10px;
+  min-height: var(--velm-control);
+  padding: 6px var(--velm-space-2);
   border: 0;
-  border-bottom: 1px solid #F2F5F6;
+  border-radius: var(--velm-radius-sm);
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms ease-out;
+  cursor: default;
+  transition: background-color var(--velm-duration-fast) var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
 @media (hover: hover) {
-  .velm-find-item:hover { background: #F2F5F6; }
-  .velm-find-item[disabled]:hover { background: transparent; }
+  .velm-find-item:hover:not([disabled]) { background: var(--velm-hover); }
 }
-.velm-find-item:active { background: #E9EEF0; }
-.velm-find-item:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-find-item[disabled] { cursor: default; }
+.velm-find-item:active:not([disabled]) { background: var(--velm-pressed); }
+.velm-find-item:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
 /* The current match. The accent is what "you are here" means everywhere else in Velm — and
    the row is *also* the only one carrying aria-current, so a reader who cannot see the tint
    is told the same thing. */
-.velm-find-item[aria-current='true'] { background: rgba(0, 163, 140, .12); }
+.velm-find-item[aria-current='true'] { background: var(--velm-selected); }
 @media (hover: hover) {
-  .velm-find-item[aria-current='true']:hover { background: rgba(0, 163, 140, .18); }
+  .velm-find-item[aria-current='true']:hover { background: var(--velm-accent-strong); }
 }
 
 .velm-find-where {
@@ -342,9 +381,10 @@ const CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
-  color: #656D73;
+  font-size: var(--velm-size-meta);
+  color: var(--velm-text-muted);
 }
+.velm-find-item[aria-current='true'] .velm-find-where { color: var(--velm-accent-text); }
 .velm-find-excerpt {
   display: block;
   /* Two lines, then ellipsed. A four-line excerpt makes one row taller than the three rows
@@ -353,18 +393,59 @@ const CSS = `
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  font-size: 13px;
-  color: #22282C;
+  font-size: var(--velm-size-body);
+  color: var(--velm-text);
 }
 .velm-find-empty {
-  padding: 10px;
-  font-size: 12px;
-  color: #656D73;
+  padding: var(--velm-space-3);
+  font-size: var(--velm-size-meta);
+  color: var(--velm-text-muted);
+  text-align: center;
 }
+`;
 
-@media (prefers-reduced-motion: reduce) {
-  .velm-find-toggle, .velm-find-btn, .velm-find-item { transition: none; }
+/* The scope switch, *This board* / *All boards*, shown only where a server can search every
+   board. Its own sheet (VG's logic, VH's to restyle freely): tokens only. The rows of an All
+   boards answer are search.js's, styled by its own sheet. */
+const SCOPE_STYLE_ID = 'velm-find-scope-style';
+const SCOPE_CSS = `
+.velm-find-scope {
+  pointer-events: auto;
+  flex: none;
+  display: flex;
+  gap: 2px;
+  margin: 0 var(--velm-space-2) var(--velm-space-2);
+  padding: 2px;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
 }
+.velm-find-scope[hidden] { display: none; }
+.velm-find-scope-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 1 1 0;
+  min-height: 28px;
+  margin: 0;
+  padding: 0 var(--velm-space-2);
+  border: 0;
+  border-radius: var(--velm-radius-xs);
+  background: transparent;
+  color: var(--velm-text-secondary);
+  font: inherit;
+  font-size: var(--velm-size-meta);
+  cursor: default;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+@media (hover: hover) {
+  .velm-find-scope-btn:hover:not([aria-checked='true']) { color: var(--velm-text); }
+}
+.velm-find-scope-btn[aria-checked='true'] {
+  background: var(--velm-surface-raised);
+  color: var(--velm-text);
+  box-shadow: 0 0 0 1px var(--velm-border);
+}
+.velm-find-scope-btn:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
 `;
 
 // Icons: line drawings on a 20 grid, 1.5px stroke, square caps — drawn as a set, exactly as
@@ -387,7 +468,15 @@ const CSS = `
 const EXPORTS = {
   find: ['find', 'velm_find'],
   focus_match: ['focus_match', 'velm_focus_match'],
+  select_match: ['velm_select_match'],
+  scene_of: ['velm_scene_of'],
 };
+
+/** A document id as `search.js` and the URL carry it: `42@7`. */
+const ITEM_ID = /^\d+@\d+$/;
+
+/** The server's bound on a query (`velmd` `search.rs`), and so the longest one a link carries. */
+const MAX_ARRIVAL_CHARS = 256;
 
 /** The name this module actually exports for a verb, or `null`. */
 function bound(mod, name) {
@@ -403,11 +492,13 @@ function bound(mod, name) {
 // regenerate. Nothing here draws an icon of its own.
 
 function ensureStyle(doc) {
-  if (doc.getElementById(STYLE_ID)) return;
-  const style = doc.createElement('style');
-  style.id = STYLE_ID;
-  style.textContent = CSS;
-  doc.head.append(style);
+  for (const [id, css] of [[STYLE_ID, CSS], [SCOPE_STYLE_ID, SCOPE_CSS]]) {
+    if (doc.getElementById(id)) continue;
+    const style = doc.createElement('style');
+    style.id = id;
+    style.textContent = css;
+    doc.head.append(style);
+  }
 }
 
 function el(doc, tag, className) {
@@ -499,6 +590,66 @@ export function countLabel(total, current) {
   return total === 1 ? '1 match' : `${total} matches`;
 }
 
+/**
+ * What a board was opened to show: `?find=<query>&item=<document id>`, which a search across
+ * boards (`search.js`, in the library) puts on the board's address — `{ find, item }`, either
+ * one `null`, or `null` for neither.
+ *
+ * The item is kept only when it is a document id, and the query is cut to the server's own
+ * bound by code point — both have come in through a URL anybody can type.
+ */
+export function arrivalFrom(location) {
+  if (!location || typeof location.href !== 'string') return null;
+  let params;
+  try {
+    params = new URL(location.href).searchParams;
+  } catch {
+    return null;
+  }
+  const find = Array.from((params.get('find') || '').trim()).slice(0, MAX_ARRIVAL_CHARS).join('').trim();
+  const raw = (params.get('item') || '').trim();
+  const item = ITEM_ID.test(raw) ? raw : null;
+  if (!find && !item) return null;
+  return { find: find || null, item };
+}
+
+/**
+ * Where **All boards** searches — `{ base, board, token }` — or `null` when no server can search
+ * every board from this page. `apiBase` is `viewer.js`'s: the API root with no trailing slash,
+ * `''` when the API is this page's own origin, which only means a server when the page has a
+ * `?board=` (a static development board has neither). The board and the token are read from the
+ * page's address when not given: a standalone page's `?token=` is its sign-in, and in a host the
+ * address carries none, because `embed.js` authorises every request itself.
+ */
+export function allBoardsTarget({ apiBase, boardId = null, token = null, location = null } = {}) {
+  if (typeof apiBase !== 'string' || !location || typeof location.href !== 'string') return null;
+  let params;
+  try {
+    params = new URL(location.href).searchParams;
+  } catch {
+    return null;
+  }
+  const board = boardId || params.get('board') || null;
+  let base;
+  try {
+    if (apiBase.trim()) {
+      const url = new URL(apiBase.trim(), location.href);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+      url.search = '';
+      url.hash = '';
+      if (!url.pathname.endsWith('/')) url.pathname += '/';
+      base = url.href;
+    } else if (board) {
+      base = new URL('/', location.href).href;
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return { base, board, token: token || params.get('token') || null };
+}
+
 /** Take down whatever `mountFind` last put on the page. Safe to call twice. */
 export function unmountFind() {
   if (mounted) mounted.unmount();
@@ -515,13 +666,24 @@ export function unmountFind() {
  *                 fixture can drive this file without a browser — `tools.js`'s arrangement,
  *                 and the reason its own A/B could be written at all.
  *   - `open`      whether to open the panel at mount. Defaults to `false`.
+ *   - `apiBase`   `viewer.js`'s API root (`''` for this page's origin). With it, and a server
+ *                 behind it, the panel offers **All boards** (`GET /api/v1/search`).
+ *   - `boardId`, `token`  this board and the standalone sign-in; read from the address when
+ *                 not given. In a host the token is `null` and `embed.js` adds it.
  *
  * Returns a handle — `{ container, toggle, panel, input, list, open, close, isOpen, search,
  * step, results, current, place, unmount }` — or `null` when there is no canvas. An object
  * rather than `mountChrome`'s single element because this mounts two surfaces and three
  * window listeners, and a caller that wants them gone should not have to know that.
  */
-export function mountFind(mod, { canvas, document: docOption, open: openAtMount = false } = {}) {
+export function mountFind(mod, {
+  canvas,
+  document: docOption,
+  open: openAtMount = false,
+  apiBase,
+  boardId = null,
+  token = null,
+} = {}) {
   if (!mod || !canvas) return null;
   const doc = docOption || canvas.ownerDocument;
   if (!doc) return null;
@@ -539,6 +701,13 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
   const focusName = bound(mod, 'focus_match');
   const canFind = Boolean(findName);
   const canFocus = Boolean(focusName);
+  // Optional, and nothing is disabled without them: a build without `velm_select_match` shows
+  // a match without selecting it, and one without `velm_scene_of` cannot mark the row of the
+  // item a board was opened on — it still opens on it.
+  const selectName = bound(mod, 'select_match');
+  const sceneName = bound(mod, 'scene_of');
+  // Where *All boards* searches, or `null`: no server behind this page, no switch at all.
+  const everywhere = allBoardsTarget({ apiBase, boardId, token, location: win.location });
 
   const container = el(doc, 'div', CONTAINER_CLASS);
 
@@ -650,9 +819,40 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
     return node;
   };
 
+  // ------------------------------------------------------------------ where to look
+
+  // *This board* or *All boards*: a radio pair rather than a checkbox, because the two are two
+  // places, and a reader should be able to tell which one a list of results came from.
+  const scopes = el(doc, 'div', 'velm-find-scope');
+  scopes.setAttribute('role', 'radiogroup');
+  scopes.setAttribute('aria-label', 'Where to find');
+  scopes.hidden = !everywhere;
+  const scopeButton = (label, value) => {
+    const node = el(doc, 'button', 'velm-find-scope-btn');
+    node.type = 'button';
+    node.textContent = label;
+    node.setAttribute('role', 'radio');
+    node.setAttribute('aria-checked', String(value === 'board'));
+    node.addEventListener('click', () => {
+      setScope(value);
+      restoreKeyboard();
+    });
+    return keepsKeyboard(node);
+  };
+  const thisBoard = scopeButton('This board', 'board');
+  const allBoards = scopeButton('All boards', 'all');
+  scopes.append(thisBoard, allBoards);
+
   // ------------------------------------------------------------------ state
 
   const state = {
+    /// `'board'` or `'all'`. See `setScope`.
+    scope: 'board',
+    /// The All boards answer: `{ query, results, ordered, searched, partial, busy, error,
+    /// current }`, or `null` while this board is the scope.
+    all: null,
+    allTimer: 0,
+    allController: null,
     live: true,
     open: false,
     /// The last query actually sent to `find()`, so Enter can tell "step through what is
@@ -679,6 +879,9 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
   };
 
   const rows = [];
+  /// The All boards rows, in the order they are drawn (grouped by board) — `state.all.ordered`
+  /// holds the hits in the same order.
+  const allButtons = [];
 
   const setNote = (text) => {
     if (text === state.shownNote) return;
@@ -816,7 +1019,7 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
    * every export throws — and the case where the page is most broken is the case where this
    * is least able to say so. `chrome.js` records the same trap on its sync indicator.
    */
-  const runSearch = (query) => {
+  const runSearch = (query, { jump = true } = {}) => {
     if (!canFind) return;
     win.clearTimeout(state.timer);
     state.timer = 0;
@@ -860,18 +1063,26 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
     state.matches = answer.matches;
     state.indexed = answer.indexed;
     state.partial = answer.partial;
-    // ⚠ **Typing does not move the camera**, and that is a decision rather than an omission.
-    // A browser's find bar jumps to the first hit per character; every jump here is a
-    // `fit_to_rect` and a repaint of a board, and it would take the reader off the thing they
-    // were looking at while they were still typing what to look for. Enter goes to the first.
     state.current = -1;
     setPartial(answer.partial ? partialSentence(answer.indexed) : '');
     setNote('');
     draw();
+    // ⚠ **A new query shows its first match, as the desktop does** (`actions.rs` `find`:
+    // `FindEvent::Query` resets to the first match and calls `show_match`), so the readout says
+    // "1 of 12" and Enter goes on to the second. Once per settled query rather than per
+    // keystroke — the debounce above is what keeps that from being a camera move per letter.
+    // `jump: false` is for the two callers that must not move the camera: a re-run after a
+    // match vanished (which would otherwise chase the board in a loop) and a board opened on
+    // an item, which is already on screen.
+    if (jump && canFocus && state.matches.length) go(0, { rerun: false });
   };
 
   /** Search after `SEARCH_DEBOUNCE_MS` of quiet. See the header for the number. */
   const searchSoon = () => {
+    if (state.scope === 'all') {
+      searchAllSoon();
+      return;
+    }
     win.clearTimeout(state.timer);
     const query = input.value;
     // An emptied field answers immediately: there is nothing to send and nothing to wait
@@ -901,8 +1112,8 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
 
   // ------------------------------------------------------------------ stepping
 
-  /** Take the camera to match `index`, and mark the row. */
-  const go = (index) => {
+  /** Take the camera to match `index`, select it, and mark the row. */
+  const go = (index, { rerun = true } = {}) => {
     if (!canFocus || !state.matches.length) return;
     const total = state.matches.length;
     // Wrapped, both ways: `((i % n) + n) % n` rather than `i % n`, because JS's remainder
@@ -927,17 +1138,39 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
       // ⚠ **The sentence is written after the re-run, not before it.** `runSearch` clears the
       // transient note on its way out — which is right, a new answer is a new situation — so
       // setting it first is setting it and then deleting it in the same call.
+      //
+      // ⚠ `rerun: false` from a search's own first jump, and `jump: false` on the re-run:
+      // `focus_match` also answers `false` while a frame holds the board, and a re-run that
+      // jumped again would chase that answer round in a loop.
       const query = state.searched;
-      if (query) runSearch(query);
+      if (!rerun) {
+        mark();
+        return;
+      }
+      if (query) runSearch(query, { jump: false });
       setNote('That object is no longer on the board. These results are from a moment ago, '
         + 'so they have been searched again.');
       return;
+    }
+    // Selected as well as shown, as the desktop's `show_match` does (`editor.select([id])`): the
+    // next key press acts on what was found, not on whatever was selected before. A board that
+    // cannot be edited has no selection and answers `false`; shown is all it can be.
+    if (selectName) {
+      try {
+        mod[selectName](hit.item);
+      } catch {
+        // Shown and not selected. The camera move above is the part the reader asked for.
+      }
     }
     setNote('');
     mark();
   };
 
   const step = (delta) => {
+    if (state.scope === 'all') {
+      moveAll(delta);
+      return;
+    }
     if (!canFocus) return;
     flush();
     if (!state.matches.length) return;
@@ -966,6 +1199,8 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
     // about to have document text written into it.
     list.textContent = '';
     rows.length = 0;
+    allButtons.length = 0;
+    list.setAttribute('aria-label', 'Matches');
 
     if (!state.matches.length) {
       list.hidden = !state.searched;
@@ -1018,6 +1253,240 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
     place();
   }
 
+  // ------------------------------------------------------------------ all boards
+
+  /** `search.js`, loaded on the first All boards search; `null` when this build has none. */
+  let searchModule;
+  const loadSearch = async () => {
+    if (searchModule === undefined) {
+      try {
+        searchModule = await import('./search.js');
+      } catch {
+        searchModule = null;
+      }
+      if (searchModule && (typeof searchModule.searchBoards !== 'function'
+        || typeof searchModule.renderMatches !== 'function')) searchModule = null;
+    }
+    return searchModule;
+  };
+
+  const emptyAll = (query = '') => ({
+    query, results: [], ordered: [], searched: 0, partial: false, busy: false, error: null, current: -1,
+  });
+
+  const cancelAll = () => {
+    win.clearTimeout(state.allTimer);
+    state.allTimer = 0;
+    if (state.allController) {
+      state.allController.abort();
+      state.allController = null;
+    }
+  };
+
+  /**
+   * Ask the server for `query` across every board, now. A newer query aborts this one, and the
+   * rows of the last answer stay up until the new one arrives — a list that blanks on every
+   * pause in the typing reads as flicker, not as progress.
+   */
+  const runAll = async (query) => {
+    cancelAll();
+    if (!everywhere || !state.live) return;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      state.all = emptyAll();
+      drawAll();
+      return;
+    }
+    const controller = new AbortController();
+    state.allController = controller;
+    state.all = { ...(state.all || emptyAll()), query: trimmed, busy: true };
+    drawAll();
+    const search = await loadSearch();
+    if (controller.signal.aborted || !state.live) return;
+    let next;
+    if (!search) {
+      next = { ...emptyAll(trimmed), error: 'Searching every board is not in this build.' };
+    } else {
+      try {
+        const answer = await search.searchBoards({
+          base: everywhere.base, token: everywhere.token, query: trimmed, signal: controller.signal,
+        });
+        next = { ...emptyAll(trimmed), results: answer.results, searched: answer.searched, partial: answer.partial };
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        next = { ...emptyAll(trimmed), error: (error && error.message) || 'The search did not answer.' };
+      }
+    }
+    if (controller.signal.aborted || !state.live || state.scope !== 'all') return;
+    state.allController = null;
+    state.all = next;
+    drawAll();
+  };
+
+  const searchAllSoon = () => {
+    win.clearTimeout(state.allTimer);
+    state.allTimer = 0;
+    if (!input.value.trim()) {
+      void runAll('');
+      return;
+    }
+    state.allTimer = win.setTimeout(() => {
+      state.allTimer = 0;
+      void runAll(input.value);
+    }, ALL_DEBOUNCE_MS);
+  };
+
+  /** The current All boards row: its tint, its `aria-current`, and the counter. */
+  const markAll = () => {
+    const all = state.all;
+    if (!all) return;
+    allButtons.forEach((node, index) => node.setAttribute('aria-current', String(index === all.current)));
+    count.textContent = countLabel(all.ordered.length, all.current);
+    const row = allButtons[all.current];
+    if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' });
+  };
+
+  /** The All boards answer, in the list, with `search.js`'s rows: a heading per board. */
+  const drawAll = () => {
+    const all = state.all || emptyAll();
+    if (all.busy) {
+      count.textContent = 'Searching…';
+      return;
+    }
+    list.textContent = '';
+    rows.length = 0;
+    allButtons.length = 0;
+    setNote(all.error || '');
+    setPartial(all.partial && searchModule && typeof searchModule.partialSearchSentence === 'function'
+      ? searchModule.partialSearchSentence(all.searched) : '');
+    if (!all.query || all.error) {
+      list.hidden = true;
+      count.textContent = '';
+      place();
+      return;
+    }
+    if (!all.results.length) {
+      const empty = el(doc, 'div', 'velm-find-empty');
+      empty.textContent = 'Nothing in any board matches that.';
+      list.append(empty);
+      list.hidden = false;
+      count.textContent = countLabel(0, -1);
+      place();
+      return;
+    }
+    all.ordered = typeof searchModule.groupByBoard === 'function'
+      ? searchModule.groupByBoard(all.results).flatMap((group) => group.matches)
+      : all.results.slice();
+    const buttons = searchModule.renderMatches(list, all.results, {
+      doc,
+      currentBoard: everywhere.board,
+      onOpen: (hit) => {
+        all.current = all.ordered.indexOf(hit);
+        markAll();
+        void openHit(hit);
+        restoreKeyboard();
+      },
+    });
+    for (const button of buttons) allButtons.push(keepsKeyboard(button));
+    if (typeof searchModule.matchesSentence === 'function') {
+      list.setAttribute('aria-label', searchModule.matchesSentence(all.results));
+    }
+    list.hidden = false;
+    markAll();
+    place();
+  };
+
+  /** Arrow keys and the stepper: move the current row, wrapping both ways. */
+  const moveAll = (delta) => {
+    const all = state.all;
+    if (!all || all.busy || !all.ordered.length) return;
+    const total = all.ordered.length;
+    all.current = all.current < 0
+      ? (delta >= 0 ? 0 : total - 1)
+      : (((all.current + (delta >= 0 ? 1 : -1)) % total) + total) % total;
+    markAll();
+  };
+
+  /**
+   * Enter in All boards: a query still being typed is searched now; the first Enter on an
+   * answer marks its best row, and the next opens the row that is marked — opening another
+   * board is a bigger step than moving a camera, so it is never the first thing Enter does.
+   */
+  const enterAll = () => {
+    const all = state.all;
+    if (state.allTimer || !all || all.query !== input.value.trim()) {
+      void runAll(input.value);
+      return;
+    }
+    if (all.busy || !all.ordered.length) return;
+    if (all.current < 0) {
+      all.current = 0;
+      markAll();
+      return;
+    }
+    void openHit(all.ordered[all.current]);
+  };
+
+  /**
+   * Take the reader to a hit: on this board it is shown and selected here (`velm_reveal_item`,
+   * asked again while a frame holds the board); on another board, whoever holds this page opens
+   * that board on the item (`search.js` `openBoardElsewhere`).
+   */
+  const openHit = async (hit) => {
+    if (!hit || !everywhere) return;
+    if (hit.board === everywhere.board) {
+      if (typeof mod.velm_reveal_item !== 'function') {
+        setNote('Showing a match needs velm_reveal_item(), which this build has not got.');
+        return;
+      }
+      let answer = 'busy';
+      for (let tries = 0; tries < 50 && answer === 'busy' && state.live; tries += 1) {
+        try {
+          answer = mod.velm_reveal_item(hit.item);
+        } catch (error) {
+          setNote(`Could not show that match: ${String(error)}`);
+          return;
+        }
+        if (answer === 'busy') await new Promise((resolve) => win.setTimeout(resolve, 20));
+      }
+      if (answer === 'ok') setNote('');
+      else if (answer === 'missing') setNote('That item is no longer on this board. Search again to see the board as it is now.');
+      else setNote('That match could not be shown.');
+      return;
+    }
+    const query = state.all ? state.all.query : '';
+    const where = searchModule.openBoardElsewhere(win, {
+      id: hit.board, title: hit.title, item: hit.item, find: query,
+    }, { token: everywhere.token });
+    if (where === 'unanswered') {
+      setNote(`This tab cannot open another board by itself. Open “${hit.title}” from the library.`);
+    }
+  };
+
+  /** Search this board or every board; the field keeps its words and is searched again. */
+  const setScope = (value) => {
+    if (value === state.scope || (value === 'all' && !everywhere)) return;
+    state.scope = value;
+    thisBoard.setAttribute('aria-checked', String(value === 'board'));
+    allBoards.setAttribute('aria-checked', String(value === 'all'));
+    const label = value === 'all' ? 'Find in all boards' : 'Find on this board';
+    input.placeholder = label;
+    input.setAttribute('aria-label', label);
+    panel.setAttribute('aria-label', label);
+    win.clearTimeout(state.timer);
+    state.timer = 0;
+    setNote('');
+    setPartial('');
+    if (value === 'all') {
+      void runAll(input.value);
+      return;
+    }
+    cancelAll();
+    state.all = null;
+    // Not moved: changing where to look is not asking to be taken anywhere.
+    runSearch(input.value, { jump: false });
+  };
+
   // ------------------------------------------------------------------ opening and closing
 
   const openPanel = ({ focus = true } = {}) => {
@@ -1055,6 +1524,17 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
   // ------------------------------------------------------------------ keys
 
   const onFieldKeyDown = (event) => {
+    if (state.scope === 'all') {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        moveAll(event.key === 'ArrowDown' ? 1 : -1);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        if (event.shiftKey) moveAll(-1);
+        else enterAll();
+      }
+      return;
+    }
     if (event.key === 'Enter') {
       // Bound only when there is somewhere to be taken. A key that silently does nothing is
       // the same broken promise as a button that does — `chrome.js` states the rule and
@@ -1125,7 +1605,7 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
     closePanel, true, '');
 
   row.append(input, count, prev, next, close);
-  panel.append(row, partialNote, note, list);
+  panel.append(row, scopes, partialNote, note, list);
   container.append(toggle, panel);
 
   toggle.addEventListener('click', () => openPanel());
@@ -1174,6 +1654,69 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
     win.requestAnimationFrame(poll);
   };
 
+  /**
+   * A board opened from a search across boards: the bar opens on the same query, and the row
+   * of the item it was opened on is marked, so Enter carries on from there.
+   *
+   * ⚠ **The camera is not moved here.** `viewer.js` has already put the item on screen and
+   * selected it (`velm_reveal_item`) before this file was mounted, and a search that jumped to
+   * its own first match would take the reader off the very thing they came for. Only when the
+   * item has gone since the search — or the link named none — is the first match shown instead,
+   * which is what a new query does anyway.
+   */
+  function arrive(arrival) {
+    if (!arrival) return;
+    if (arrival.find && canFind) {
+      input.value = arrival.find;
+      openPanel({ focus: false });
+      runSearch(arrival.find, { jump: !arrival.item });
+    }
+    if (!arrival.item || !sceneName) return;
+    let tries = 0;
+    const look = () => {
+      if (!state.live) return;
+      let scene;
+      try {
+        scene = Number(mod[sceneName](arrival.item));
+      } catch {
+        return;
+      }
+      // -2: a frame holds the board. Asked again a few frames later; a board that stays busy
+      // for a second keeps its camera where `viewer.js` left it, which is the right failure.
+      if (scene === -2) {
+        if (++tries < 50) win.setTimeout(look, 20);
+        return;
+      }
+      const searched = Boolean(arrival.find) && state.searched === arrival.find;
+      if (scene >= 0) {
+        // ⚠ **Selected here too.** `viewer.js` reveals the item as soon as the board has drawn,
+        // which is before it can be edited — and a selection is an editing state, so that
+        // half of its reveal does not take. This file is mounted after the board can be
+        // edited, so it selects the item without moving the camera a second time.
+        if (selectName) {
+          try {
+            mod[selectName](scene);
+          } catch {
+            // On screen and not selected: the part the reader came for still happened.
+          }
+        }
+        const index = searched ? state.matches.findIndex((hit) => hit.item === scene) : -1;
+        if (index >= 0) {
+          state.current = index;
+          mark();
+        }
+        return;
+      }
+      if (searched && state.matches.length) {
+        // Gone since the search was run: the board shows the query's first match instead, and
+        // says why it is not the one that was asked for.
+        go(0, { rerun: false });
+        setNote('The item that was found is no longer on this board. These are the matches as it is now.');
+      }
+    };
+    look();
+  }
+
   const session = {
     container,
     toggle,
@@ -1194,6 +1737,11 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
     results: () => state.matches.slice(),
     /** The index of the match the camera was last taken to, or -1. */
     current: () => state.current,
+    /** `'board'` or `'all'`, and the way to change it — for a fixture. */
+    scope: () => state.scope,
+    setScope: (value) => setScope(value),
+    /** The All boards answer as drawn, for a fixture. */
+    everywhere: () => (state.all ? { ...state.all, results: state.all.results.slice() } : null),
     place,
     unmount() {
       if (!state.live) return;
@@ -1204,6 +1752,7 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
       // first one's timer writing into an element that had left the document.
       win.clearTimeout(state.timer);
       state.timer = 0;
+      cancelAll();
       win.removeEventListener('keydown', onKeyDown, true);
       win.removeEventListener('resize', onResize);
       win.removeEventListener('orientationchange', onResize);
@@ -1215,5 +1764,7 @@ export function mountFind(mod, { canvas, document: docOption, open: openAtMount 
 
   place();
   if (openAtMount) openPanel({ focus: false });
+  arrive(arrivalFrom(win.location));
   return session;
+
 }

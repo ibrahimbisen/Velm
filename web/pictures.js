@@ -57,22 +57,27 @@ const CSS = `
   position: fixed;
   left: 50%;
   transform: translateX(-50%);
-  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 12px);
-  max-width: min(420px, calc(100vw - 24px));
+  /* status.js's toast, to the pixel: one message surface, wherever the words come from. */
+  bottom: max(var(--velm-inset), env(safe-area-inset-bottom));
+  z-index: var(--velm-layer-toast);
+  max-width: min(480px, calc(100vw - 2 * var(--velm-inset)));
   box-sizing: border-box;
-  padding: 10px 14px;
-  border-radius: 10px;
-  border: 1px solid #E2E7EA;
-  background: #fff;
-  color: #22282C;
-  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-  box-shadow: 0 1px 2px rgba(26, 29, 31, .06), 0 2px 8px rgba(26, 29, 31, .08);
+  padding: var(--velm-space-2) var(--velm-space-4);
+  border-radius: var(--velm-radius-lg);
+  background: var(--velm-float);
+  color: var(--velm-text);
+  font: var(--velm-weight-regular) var(--velm-size-body)/var(--velm-leading) var(--velm-font-sans);
+  -webkit-font-smoothing: antialiased;
+  box-shadow: 0 0 0 1px var(--velm-edge), inset 0 1px 0 var(--velm-highlight),
+    var(--velm-shadow-menu);
+  animation: velm-pictures-in var(--velm-duration) var(--velm-ease-out);
   /* The board runs underneath it — tools.js's rule, and this one takes nothing back
      because there is nothing here to press. */
   pointer-events: none;
   -webkit-user-select: none;
   user-select: none;
 }
+@keyframes velm-pictures-in { from { opacity: 0; translate: 0 6px; } }
 .velm-pictures-note[hidden] { display: none; }
 /* ⚠ Off-screen and not display:none. A file input that is not rendered cannot be opened by
    click() in Safari, which is the one browser this client exists for. */
@@ -111,7 +116,34 @@ const EXPORTS = {
   picture_hash: ['velm_picture_hash', 'picture_hash'],
   place_picture: ['velm_place_picture', 'place_picture'],
   note_paste_aim: ['velm_note_paste_aim', 'note_paste_aim'],
+  // VF2's `place_pasted_text`, exported as `velm_paste_text`.
+  paste_text: ['velm_paste_text', 'paste_text'],
+  // The board's own clipboard (`clip.rs`), for ⌘C / ⌘X / ⌘V.
+  copy: ['velm_copy_selection', 'copy_selection'],
+  cut: ['velm_cut_selection', 'cut_selection'],
+  paste_own: ['velm_paste', 'paste'],
+  selection_count: ['velm_selection_count', 'selection_count'],
+  selection_text: ['velm_selection_text', 'selection_text'],
 };
+
+/**
+ * The type a copy from a board writes beside its words: this page's own marker, so a paste can
+ * tell "the items this tab just copied" from words that merely look like them. Items live in
+ * the tab's own clipboard (`clip.rs`), which only this page load can paste.
+ */
+export const CLIP_TYPE = 'application/x-velm';
+
+/** A marker no other page load will produce. */
+export function clipMarker(crypto = globalThis.crypto) {
+  if (crypto && typeof crypto.randomUUID === 'function') return `velm:${crypto.randomUUID()}`;
+  return `velm:${Date.now().toString(36)}:${Math.random().toString(36).slice(2)}`;
+}
+
+/** Whether a key or clipboard event is for a field being typed in, which handles its own. */
+export function isTypingTarget(target) {
+  const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(target && target.isContentEditable);
+}
 
 /** The name this module actually exports for a verb, or `null`. */
 function bound(mod, name) {
@@ -190,7 +222,7 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
   const placeFn = bound(mod, 'place_picture');
   if (!hashFn || !placeFn) return null;
   // A route, not a directory. See the header: a static board has nowhere to put bytes.
-  if (typeof blobBase !== 'string' || !blobBase.startsWith('/api/')) return null;
+  if (!isUploadRoute(blobBase)) return null;
 
   if (mounted) mounted.unmount();
   ensureStyle(doc);
@@ -209,6 +241,30 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
   file.accept = 'image/*';
 
   const state = { live: true, timer: 0, busy: false };
+  const marker = clipMarker(win.crypto);
+
+  // Where a keyboard paste lands: under the pointer while it is over the board — the desktop's
+  // `PasteAim::Pointer` — and in the middle of the board otherwise. Said on every paste, so an
+  // aim left over from a context menu long ago is never the one used.
+  const pointer = { x: 0, y: 0, over: false };
+  const onPointerMove = (event) => {
+    pointer.x = event.clientX;
+    pointer.y = event.clientY;
+    pointer.over = true;
+  };
+  const onPointerLeave = () => {
+    pointer.over = false;
+  };
+  const aimForKeyboard = () => {
+    const aim = bound(mod, 'note_paste_aim');
+    if (!aim) return;
+    if (pointer.over) {
+      mod[aim](pointer.x, pointer.y);
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    mod[aim](rect.left + rect.width / 2, rect.top + rect.height / 2);
+  };
 
   const say = (text) => {
     if (!state.live) return;
@@ -310,16 +366,57 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
    * pasted a word into a sticky. The same test covers the find field and any input a later
    * surface adds.
    */
+  /**
+   * ⌘C / ⌘X on the board: the selected items go to the tab's own clipboard and their words to
+   * the system's, with this page's marker beside them. Nothing selected — or a field being
+   * typed in, the caret's included — leaves the event to the page.
+   */
+  const onCopyOrCut = (event) => {
+    if (!state.live || event.defaultPrevented || isTypingTarget(event.target)) return;
+    const count = bound(mod, 'selection_count');
+    const verb = bound(mod, event.type === 'cut' ? 'cut' : 'copy');
+    if (!count || !verb || !(mod[count]() > 0)) return;
+    // Read before the cut takes the items away.
+    const text = bound(mod, 'selection_text');
+    const words = text ? mod[text]() : '';
+    mod[verb]();
+    event.preventDefault();
+    if (event.clipboardData) {
+      if (words) event.clipboardData.setData('text/plain', words);
+      event.clipboardData.setData(CLIP_TYPE, marker);
+    }
+  };
+
   const onPaste = (event) => {
     if (!state.live || event.defaultPrevented) return;
-    const target = event.target;
-    const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
-    if (tag === 'input' || tag === 'textarea' || (target && target.isContentEditable)) return;
+    if (isTypingTarget(event.target)) return;
+    // This tab's own copy: the items themselves, not their words.
+    const own = bound(mod, 'paste_own');
+    if (own && event.clipboardData && event.clipboardData.getData(CLIP_TYPE) === marker) {
+      event.preventDefault();
+      aimForKeyboard();
+      mod[own]();
+      return;
+    }
     const picture = pictureIn(event.clipboardData);
-    if (!picture) return;
+    if (!picture) {
+      // Words, not a picture: the desktop's `place_pasted_text` — a lone address becomes a
+      // link card, a short line a sticky, anything longer a text item, landing at the paste
+      // aim and selected as one undo step. Only when the build has the export, and only for
+      // text that is not blank: an empty paste is not a request for an empty sticky.
+      const text = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
+      const paste = bound(mod, 'paste_text');
+      if (text && text.trim() && paste) {
+        event.preventDefault();
+        aimForKeyboard();
+        mod[paste](text);
+      }
+      return;
+    }
     // Claimed only once there is a picture in it, so a paste carrying text still reaches
     // `velm_paste` and this tab's own clipboard.
     event.preventDefault();
+    aimForKeyboard();
     void take(picture);
   };
 
@@ -339,7 +436,19 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
   const onDrop = (event) => {
     if (!state.live) return;
     const picture = pictureIn(event.dataTransfer);
-    if (!picture) return;
+    if (!picture) {
+      // A link dragged in from a browser's address bar or a page: the same card a pasted
+      // address makes, under the pointer.
+      const link = droppedLink(event.dataTransfer);
+      const paste = bound(mod, 'paste_text');
+      if (link && paste) {
+        event.preventDefault();
+        const aim = bound(mod, 'note_paste_aim');
+        if (aim) mod[aim](event.clientX, event.clientY);
+        mod[paste](link);
+      }
+      return;
+    }
     event.preventDefault();
     // Where it lands. The same door `tools.js` uses for a right-click paste, so a dropped
     // picture arrives under the pointer rather than in the middle of the screen.
@@ -356,6 +465,10 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
   };
 
   win.addEventListener('paste', onPaste);
+  win.addEventListener('copy', onCopyOrCut);
+  win.addEventListener('cut', onCopyOrCut);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerleave', onPointerLeave);
   win.addEventListener('dragover', onDragOver);
   win.addEventListener('drop', onDrop);
   file.addEventListener('change', onPicked);
@@ -378,6 +491,10 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
       state.live = false;
       win.clearTimeout(state.timer);
       win.removeEventListener('paste', onPaste);
+      win.removeEventListener('copy', onCopyOrCut);
+      win.removeEventListener('cut', onCopyOrCut);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
       win.removeEventListener('dragover', onDragOver);
       win.removeEventListener('drop', onDrop);
       file.removeEventListener('change', onPicked);
@@ -388,6 +505,52 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
   };
   mounted = session;
   return session;
+}
+
+/**
+ * Whether `blobBase` is an upload route — `velmd`'s `/api/v1/blobs/` — rather than a directory.
+ *
+ * Relative (`/api/v1/blobs/`, the page and the server on one origin) or absolute
+ * (`http://127.0.0.1:<port>/api/v1/blobs/`, inside a host application, where the page is on the
+ * host's origin and the API is not). `./blobs/` beside a static `board.bin` is neither, and a
+ * board with nowhere to put bytes mounts no picker.
+ */
+export function isUploadRoute(blobBase) {
+  if (typeof blobBase !== 'string') return false;
+  if (blobBase.startsWith('/api/')) return true;
+  try {
+    const url = new URL(blobBase);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.pathname.includes('/api/v1/blobs/');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The address a drop carries, if it carries exactly one web address and no picture.
+ *
+ * `text/uri-list` is one URI per line with `#` comments; only an http(s) one is taken, because
+ * a `file:` or `javascript:` URI out of a drag is not something to put on a board.
+ */
+export function droppedLink(transfer) {
+  if (!transfer || typeof transfer.getData !== 'function') return null;
+  let list = '';
+  try {
+    list = transfer.getData('text/uri-list') || '';
+  } catch {
+    return null;
+  }
+  const first = list
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line && !line.startsWith('#'));
+  if (!first) return null;
+  try {
+    const url = new URL(first);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+  } catch {
+    return null;
+  }
 }
 
 /** What a refused upload is called, in a sentence rather than a number. */

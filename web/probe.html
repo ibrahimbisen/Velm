@@ -2,45 +2,50 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Velm WebGPU probe</title>
+<link rel="stylesheet" href="tokens.css">
 <style>
-  :root { color-scheme: light; }
+  /* A diagnostic page, not shipped — but it wears the same tokens as everything else, so a
+     screenshot of it beside the app reads as one product, in either theme. */
   body {
     margin: 0; padding: 24px 20px 64px;
-    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-    background: #F2F2F2; color: #23282C;
+    font: 15px/1.55 var(--velm-font-sans);
+    background: var(--velm-bg); color: var(--velm-text);
+    -webkit-font-smoothing: antialiased;
     -webkit-text-size-adjust: 100%;
   }
-  h1 { font-size: 20px; margin: 0 0 4px; letter-spacing: -0.01em; }
-  .sub { color: #6B7379; margin: 0 0 20px; font-size: 13px; }
+  h1 { font-size: var(--velm-size-heading); font-weight: var(--velm-weight-semibold); margin: 0 0 4px; letter-spacing: var(--velm-tracking-tight); }
+  .sub { color: var(--velm-text-muted); margin: 0 0 20px; font-size: var(--velm-size-body); }
   .card {
-    background: #fff; border: 1px solid #E5EAED; border-radius: 10px;
+    background: var(--velm-surface); border-radius: var(--velm-radius-lg);
+    box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
     padding: 14px 16px; margin: 0 0 10px; max-width: 760px;
   }
   .row { display: flex; gap: 10px; align-items: baseline; padding: 5px 0; }
-  .row + .row { border-top: 1px solid #F0F3F5; }
+  .row + .row { border-top: 1px solid var(--velm-border); }
   .badge {
-    flex: 0 0 auto; width: 62px; text-align: center; border-radius: 5px;
-    font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 3px 0;
+    flex: 0 0 auto; width: 62px; text-align: center; border-radius: var(--velm-radius-xs);
+    font-size: var(--velm-size-caption); font-weight: 700; letter-spacing: var(--velm-tracking-caps); padding: 3px 0;
   }
-  .pass { background: #D6F2EC; color: #00614F; }
-  .fail { background: #FBDDDD; color: #8C1D1D; }
-  .warn { background: #FDEFD4; color: #7A5200; }
-  .skip { background: #ECEFF1; color: #6B7379; }
+  .pass { background: var(--velm-success-soft); color: var(--velm-success-text); }
+  .fail { background: var(--velm-danger-soft); color: var(--velm-danger-text); }
+  .warn { background: var(--velm-warning-soft); color: var(--velm-warning-text); }
+  .skip { background: var(--velm-hover); color: var(--velm-text-muted); }
   .name { flex: 1 1 auto; }
-  .val  { flex: 0 0 auto; color: #4A5257; font-variant-numeric: tabular-nums;
-          font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+  .val  { flex: 0 0 auto; color: var(--velm-text-secondary); font-variant-numeric: tabular-nums;
+          font-family: var(--velm-font-mono); font-size: 12.5px;
           text-align: right; max-width: 46%; overflow-wrap: anywhere; }
-  .note { color: #6B7379; font-size: 12.5px; margin: 3px 0 0 72px; }
-  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em;
-       color: #6B7379; margin: 22px 0 8px; }
-  #summary { font-size: 16px; font-weight: 600; padding: 14px 16px; border-radius: 10px;
+  .note { color: var(--velm-text-muted); font-size: 12.5px; margin: 3px 0 0 72px; }
+  h2 { font-size: var(--velm-size-meta); font-weight: var(--velm-weight-semibold); text-transform: uppercase; letter-spacing: var(--velm-tracking-caps);
+       color: var(--velm-text-muted); margin: 22px 0 8px; }
+  #summary { font-size: 16px; font-weight: 600; padding: 14px 16px; border-radius: var(--velm-radius-lg);
              max-width: 760px; margin-bottom: 18px; }
-  #summary.ok   { background: #D6F2EC; color: #00614F; }
-  #summary.bad  { background: #FBDDDD; color: #8C1D1D; }
-  #summary.busy { background: #ECEFF1; color: #4A5257; }
-  pre#verdict { background: #23282C; color: #E5EAED; padding: 14px 16px; border-radius: 10px;
-                max-width: 760px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
-  canvas { border: 1px solid #E5EAED; border-radius: 6px; image-rendering: pixelated; }
+  #summary.ok   { background: var(--velm-success-soft); color: var(--velm-success-text); }
+  #summary.bad  { background: var(--velm-danger-soft); color: var(--velm-danger-text); }
+  #summary.busy { background: var(--velm-hover); color: var(--velm-text-secondary); }
+  pre#verdict { background: var(--velm-well); color: var(--velm-text); padding: 14px 16px; border-radius: var(--velm-radius-lg);
+                max-width: 760px; overflow-x: auto; font: 12px/1.5 var(--velm-font-mono);
+                box-shadow: inset 0 0 0 1px var(--velm-border); }
+  canvas { border: 1px solid var(--velm-border); border-radius: var(--velm-radius-sm); image-rendering: pixelated; }
 </style>
 
 <h1>Velm WebGPU probe</h1>

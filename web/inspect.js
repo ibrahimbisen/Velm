@@ -55,6 +55,18 @@
 // they are pressed, which is one better than the desktop can do -- `inspect.rs` can only
 // answer at `apply_style` time.
 //
+// Five more, from `crates/vellum-web/src/caret/panel.rs` and `caret.rs`, for what is *inside*
+// an item, each as optional as the three above:
+//
+//   velm_widget_describe()  -> the lone table, kanban board, mind map or chart as
+//                              `caret/model.rs`'s `describe` reads it, the selected link
+//                              cards, `null`, or `busy` (keep the last reading)
+//   velm_widget_edit(json)  -> one `WidgetEdit`, `{"op":"insert_row","at":2,"scene":7}`;
+//                              "" or the reason, like `style_selection`
+//   velm_widget_focus(json) -> points the per-field rows at `{"part":{"cell":[1,2]}}`
+//   velm_link_mode(mode)    -> `link`, `card` or `large` for the selected cards
+//   velm_caret_notice()     -> the caret's last notice, taken: shown as a toast
+//
 // # The panel is off by default, and it is not drawn for an empty selection
 //
 // `properties.rs`'s own header carries the user's verdict — *"i dont need this panels i dont
@@ -96,12 +108,12 @@
 //    for one item into another. The field records the selection's identity when it takes
 //    focus and drops the edit if it has changed by the time it commits.
 //
-// # Colours are the page's, not `theme.rs`'s
+// # Colours are tokens
 //
-// `#22282C`, `#656D73`, `#E2E7EA`, `#00A38C` — `index.html`'s and `chrome.js`'s own tokens.
-// `chrome.js` states the reason and it holds here: this design draws structure with hairlines
-// (`docs/05` §2), so two nearly-identical hairlines on one screen read as a mistake rather
-// than as a system.
+// Every colour, size and radius below is a `var(--velm-*)` from `web/tokens.css`, the one
+// file in web/ that spells a colour, so this panel wears the same island as `chrome.js`'s and
+// `tools.js`'s in light and dark and follows the host app's accent. `docs/05` §2 still
+// rules: structure is drawn with hairlines and fills, never with boxes inside boxes.
 
 import { ICONS, svg } from './icons.js';
 
@@ -127,6 +139,10 @@ const PANEL_WIDTH = 264;
 /// caused it, and it is 9 wasted string compares a second rather than 60.
 const POLL_MS = 150;
 
+/// How long one of the caret's notices stays up: `pictures.js`'s `MESSAGE_MS`, so the two
+/// toasts that share a corner also share a pace.
+const NOTICE_MS = 4000;
+
 /// The panel currently on the page, so a second `mountInspector` can take the first down.
 let mounted = null;
 
@@ -134,70 +150,94 @@ let mounted = null;
 let nextId = 0;
 
 const CSS = `
+/* ── The toggle: an island holding one control ──
+   One button, drawn as an island with a 32px control inside it: the inset shadows paint the
+   island's 4px padding in the island's own colour over the wash, so hover and pressed tint
+   only the inner square, at the inner radius, exactly as a button inside chrome.js's islands
+   does. */
 .velm-inspect-toggle {
   position: fixed;
-  top: max(12px, env(safe-area-inset-top));
-  right: max(12px, env(safe-area-inset-right));
+  top: max(var(--velm-inset), env(safe-area-inset-top));
+  right: max(var(--velm-inset), env(safe-area-inset-right));
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  /* 44px, Apple's own minimum — the same number and the same reason as chrome.js's. */
-  min-width: 44px;
-  height: 44px;
+  width: calc(var(--velm-control) + 2 * var(--velm-island-pad));
+  height: calc(var(--velm-control) + 2 * var(--velm-island-pad));
   padding: 0;
-  border-radius: 10px;
-  border: 1px solid #E2E7EA;
-  background: #fff;
-  color: #22282C;
-  box-shadow: 0 1px 2px rgba(26, 29, 31, .06), 0 2px 8px rgba(26, 29, 31, .08);
+  margin: 0;
+  border: 0;
+  border-radius: var(--velm-radius-lg);
+  background: var(--velm-float);
+  --velm-inspect-wash: transparent;
+  box-shadow:
+    inset 0 1px 0 var(--velm-highlight),
+    inset 0 0 0 var(--velm-island-pad) var(--velm-float),
+    inset 0 0 0 999px var(--velm-inspect-wash),
+    0 0 0 1px var(--velm-edge),
+    var(--velm-shadow-float);
+  color: var(--velm-text-secondary);
   appearance: none;
   -webkit-appearance: none;
-  cursor: pointer;
-  transition: background-color 120ms ease-out;
+  cursor: default;
+  transition-property: box-shadow, color;
+  transition-duration: var(--velm-duration-fast);
+  transition-timing-function: var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
 @media (hover: hover) {
-  .velm-inspect-toggle:hover { background: #F2F5F6; }
+  .velm-inspect-toggle:hover { --velm-inspect-wash: var(--velm-hover); color: var(--velm-text); }
 }
-.velm-inspect-toggle:active { background: #E9EEF0; }
-.velm-inspect-toggle:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-/* Pressed is the accent, which is what it means everywhere else in Velm: *this is on*. */
-.velm-inspect-toggle[aria-pressed='true'] { border-color: #00A38C; color: #00A38C; }
-.velm-inspect-toggle svg { display: block; width: 20px; height: 20px; }
+.velm-inspect-toggle:active { --velm-inspect-wash: var(--velm-pressed); }
+.velm-inspect-toggle:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 2px; }
+/* Pressed is the accent tint, which is what it means everywhere else in Velm: *this is on*. */
+.velm-inspect-toggle[aria-pressed='true'] { --velm-inspect-wash: var(--velm-selected); color: var(--velm-accent-text); }
+.velm-inspect-toggle svg { display: block; width: var(--velm-icon); height: var(--velm-icon); }
 
+/* ── The panel ── */
 .velm-inspect {
   position: fixed;
-  /* Clear of the toggle, which keeps its own corner. */
-  top: calc(max(12px, env(safe-area-inset-top)) + 52px);
-  right: max(12px, env(safe-area-inset-right));
+  /* Clear of the toggle, which keeps its own corner: one island and an 8px gap below it. */
+  top: calc(max(var(--velm-inset), env(safe-area-inset-top)) + var(--velm-control) + 2 * var(--velm-island-pad) + 8px);
+  right: max(var(--velm-inset), env(safe-area-inset-right));
   /* ⚠ Never wider than the window. On a phone a fixed 264 puts a quarter of the panel off
      the right edge, where there is no way to scroll to it — the board scrolls, not the page. */
-  width: min(${PANEL_WIDTH}px, calc(100vw - 24px));
-  max-height: calc(100vh - max(12px, env(safe-area-inset-top)) - env(safe-area-inset-bottom) - 76px);
+  width: min(${PANEL_WIDTH}px, calc(100vw - 2 * var(--velm-inset)));
+  /* Down to the view island in the bottom-right corner (chrome.js) and no further. */
+  max-height: calc(100vh
+    - max(var(--velm-inset), env(safe-area-inset-top))
+    - max(var(--velm-inset), env(safe-area-inset-bottom))
+    - 2 * (var(--velm-control) + 2 * var(--velm-island-pad) + 8px));
   overflow-y: auto;
   /* ⚠ Stops a flick that reaches the end of the panel from carrying on into the page — which
      on iOS is the rubber-band index.html already turns off for the body, arriving by a
      second door. */
   overscroll-behavior: contain;
+  scrollbar-width: thin;
   box-sizing: border-box;
-  padding: 10px 12px 12px;
-  border-radius: 10px;
-  border: 1px solid #E2E7EA;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(26, 29, 31, .06), 0 2px 8px rgba(26, 29, 31, .08);
-  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-  color: #22282C;
+  padding: var(--velm-space-2) var(--velm-space-3) var(--velm-space-3);
+  border-radius: var(--velm-radius-lg);
+  background: var(--velm-float);
+  box-shadow: 0 0 0 1px var(--velm-edge), inset 0 1px 0 var(--velm-highlight),
+    var(--velm-shadow-menu);
+  color: var(--velm-text);
+  font: var(--velm-weight-regular) var(--velm-size-body)/var(--velm-leading) var(--velm-font-sans);
+  -webkit-font-smoothing: antialiased;
   -webkit-user-select: none;
   user-select: none;
+  animation: velm-inspect-in var(--velm-duration) var(--velm-ease-out);
 }
+@keyframes velm-inspect-in { from { opacity: 0; translate: 0 -4px; } }
 
 .velm-inspect-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid #E2E7EA;
+  gap: var(--velm-space-2);
+  min-height: var(--velm-control);
+  padding-bottom: var(--velm-space-2);
+  border-bottom: 1px solid var(--velm-border);
 }
 .velm-inspect-headline {
   flex: 1 1 auto;
@@ -205,106 +245,144 @@ const CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 600;
+  font-weight: var(--velm-weight-semibold);
 }
 
 /* A section is a small muted heading and its rows. §2: a hairline where other designs use a
    shadow, and no boxes inside boxes. */
 .velm-inspect-section {
-  margin-top: 12px;
-  font: 11px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-  font-weight: 600;
-  letter-spacing: .04em;
+  margin-top: var(--velm-space-4);
+  margin-bottom: var(--velm-space-1);
+  font-size: var(--velm-size-caption);
+  font-weight: var(--velm-weight-semibold);
+  letter-spacing: var(--velm-tracking-caps);
   text-transform: uppercase;
-  color: #8B959B;
+  color: var(--velm-text-muted);
 }
 
 .velm-inspect-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  /* 36 rather than 44: a *row* is not a hit target, its control is, and the controls below
-     each carry their own minimum. Stacking sixteen 44px rows would make the panel taller than
-     an iPad in landscape and put the position fields below the fold. */
+  gap: var(--velm-space-2);
+  /* A *row* is not a hit target, its control is, and the controls carry their own minimum.
+     36 under a finger: sixteen 44px rows would put the position fields below an iPad's fold. */
   min-height: 36px;
 }
+@media (pointer: fine) {
+  .velm-inspect-row { min-height: var(--velm-row); }
+}
 .velm-inspect-label {
-  flex: 1 1 auto;
+  /* Keeps its whole word: a lone number field used to squeeze "Rotation" to "Rotati…". */
+  flex: 1 0 auto;
+  max-width: 60%;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #656D73;
+  color: var(--velm-text-muted);
 }
 .velm-inspect-control { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+/* A row whose control is one number field (numberField wraps the input in a .velm-inspect-cell),
+   perhaps with a button beside it: the field takes the right-hand column, the same width on
+   every such row, and shrinks before the label does — at the panel's 264px a longer label
+   (Header columns, Column width) used to push the field past the panel's edge. */
+.velm-inspect-row > .velm-inspect-control:has(> .velm-inspect-cell > .velm-inspect-num) { flex: 0 1 58%; min-width: 0; }
+.velm-inspect-control > .velm-inspect-cell { flex: 1 1 auto; min-width: 0; }
+.velm-inspect-cell > .velm-inspect-num { min-width: 0; }
 
-/* *Mixed*, where a multi-selection disagrees. Two em dashes would be quieter and would also
-   read as "nothing"; the word is what properties.rs puts here and it is the honest one. */
+/* *Mixed*, where a multi-selection disagrees. The word is what properties.rs puts here and it
+   is the honest one. */
 .velm-inspect-mixed {
-  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: #8B959B;
+  font: var(--velm-size-caption)/1.4 var(--velm-font-mono);
+  color: var(--velm-text-muted);
 }
 
+/* ── Controls: filled, borderless, Open Bot Code's field ── */
 .velm-inspect-btn {
   appearance: none;
   -webkit-appearance: none;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-width: 32px;
-  height: 32px;
-  padding: 0 8px;
+  gap: var(--velm-space-1);
+  min-width: var(--velm-control);
+  height: var(--velm-control);
+  padding: 0 var(--velm-space-2);
   margin: 0;
-  border: 1px solid #E2E7EA;
-  border-radius: 6px;
-  background: #fff;
-  color: inherit;
+  border: 0;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+  color: var(--velm-text-secondary);
   font: inherit;
-  cursor: pointer;
-  transition: background-color 120ms ease-out;
+  cursor: default;
+  transition: background-color var(--velm-duration-fast) var(--velm-ease-out),
+    color var(--velm-duration-fast) var(--velm-ease-out);
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
 @media (hover: hover) {
-  .velm-inspect-btn:hover:not([disabled]) { background: #F2F5F6; }
+  .velm-inspect-btn:hover:not([disabled]) { background: var(--velm-pressed); color: var(--velm-text); }
 }
-.velm-inspect-btn:active:not([disabled]) { background: #E9EEF0; }
-.velm-inspect-btn:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-inspect-btn[disabled] { color: #8B959B; border-color: #EEF1F3; cursor: default; }
-.velm-inspect-btn[aria-pressed='true'] { border-color: #00A38C; color: #00A38C; }
-.velm-inspect-btn svg { display: block; width: 18px; height: 18px; }
+.velm-inspect-btn:active:not([disabled]) { background: var(--velm-pressed); }
+.velm-inspect-btn:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
+.velm-inspect-btn[disabled] { color: var(--velm-text-dim); background: transparent; box-shadow: inset 0 0 0 1px var(--velm-border); }
+.velm-inspect-btn[aria-pressed='true'] { background: var(--velm-selected); color: var(--velm-accent-text); }
+.velm-inspect-btn svg { display: block; width: var(--velm-icon-sm); height: var(--velm-icon-sm); }
 
-/* The lock, in the header, where properties.rs puts it. */
-.velm-inspect-head .velm-inspect-btn { min-width: 32px; padding: 0 6px; }
+/* The lock, in the header, where properties.rs puts it: quiet until it is on. */
+.velm-inspect-head .velm-inspect-btn { background: transparent; padding: 0; }
+@media (hover: hover) {
+  .velm-inspect-head .velm-inspect-btn:hover:not([disabled]) { background: var(--velm-hover); }
+}
+.velm-inspect-head .velm-inspect-btn[aria-pressed='true'] { background: var(--velm-selected); }
 
-/* Segmented: alignment's three buttons, joined into one control so they read as one choice. */
-.velm-inspect-seg { display: inline-flex; }
-.velm-inspect-seg .velm-inspect-btn { border-radius: 0; margin-left: -1px; min-width: 34px; padding: 0; }
-.velm-inspect-seg .velm-inspect-btn:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
-.velm-inspect-seg .velm-inspect-btn:last-child { border-radius: 0 6px 6px 0; }
-/* The pressed one must paint its own left border over its neighbour's, or the accent edge is
-   half-hidden by the -1px overlap above. */
-.velm-inspect-seg .velm-inspect-btn[aria-pressed='true'] { position: relative; z-index: 1; }
+/* Segmented: alignment's three buttons in one well, the chosen one raised — one choice. */
+.velm-inspect-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+}
+.velm-inspect-seg .velm-inspect-btn {
+  min-width: 30px;
+  height: calc(var(--velm-control) - 4px);
+  padding: 0;
+  border-radius: var(--velm-radius-xs);
+  background: transparent;
+}
+@media (hover: hover) {
+  .velm-inspect-seg .velm-inspect-btn:hover:not([disabled]) { background: var(--velm-hover); }
+}
+.velm-inspect-seg .velm-inspect-btn[aria-pressed='true'] {
+  background: var(--velm-surface-raised);
+  color: var(--velm-accent-text);
+  box-shadow: 0 0 0 1px var(--velm-border), var(--velm-shadow-card);
+}
 
 .velm-inspect-num {
   box-sizing: border-box;
   width: 100%;
-  height: 32px;
-  padding: 0 6px;
-  border: 1px solid #E2E7EA;
-  border-radius: 6px;
-  background: #fff;
-  color: inherit;
+  height: var(--velm-control);
+  padding: 0 var(--velm-space-2);
+  border: 0;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+  color: var(--velm-text);
   /* §3: monospace for anything numeric, tabular figures so a board coordinate's five digits
      do not make the field breathe as they change. */
-  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: var(--velm-size-meta)/1.4 var(--velm-font-mono);
   font-variant-numeric: tabular-nums;
   -webkit-user-select: text;
   user-select: text;
+  transition: box-shadow var(--velm-duration-fast) var(--velm-ease-out);
 }
-.velm-inspect-num:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-inspect-num[disabled] { color: #8B959B; border-color: #EEF1F3; background: #FAFBFB; }
+@media (hover: hover) {
+  .velm-inspect-num:hover:not([disabled]):not(:focus) { box-shadow: inset 0 0 0 1px var(--velm-border-strong); }
+}
+.velm-inspect-num:focus { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
+.velm-inspect-num[disabled] { color: var(--velm-text-dim); background: transparent; box-shadow: inset 0 0 0 1px var(--velm-border); }
 /* The spinners are 20px of hit target aimed at a value that changes by one world unit. A
    finger cannot use them and a mouse has the keyboard; the width they cost is the field's. */
 .velm-inspect-num::-webkit-outer-spin-button,
@@ -314,68 +392,75 @@ const CSS = `
 .velm-inspect-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px 8px;
-  margin-top: 4px;
+  gap: 6px var(--velm-space-2);
+  margin-top: var(--velm-space-1);
 }
 .velm-inspect-cell { display: flex; align-items: center; gap: 6px; }
 .velm-inspect-cell label {
   flex: none;
   width: 1.6ch;
-  color: #656D73;
-  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--velm-text-muted);
+  font: var(--velm-size-meta)/1.4 var(--velm-font-mono);
 }
 
 /* A colour is shown as the swatch itself — the whole content of the choice, which is the
-   argument feedback 24 makes for the accent picker's rows. 32 rather than 44 for the same
-   reason the rows are 36. */
+   argument feedback 24 makes for the accent picker's rows. */
 .velm-inspect-swatch {
   appearance: none;
   -webkit-appearance: none;
+  box-sizing: border-box;
   width: 44px;
-  height: 32px;
+  height: var(--velm-control);
   padding: 0;
-  border: 1px solid #E2E7EA;
-  border-radius: 6px;
-  background: #fff;
-  cursor: pointer;
+  border: 0;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+  cursor: default;
   touch-action: manipulation;
 }
-.velm-inspect-swatch::-webkit-color-swatch-wrapper { padding: 2px; }
-.velm-inspect-swatch::-webkit-color-swatch { border: 0; border-radius: 4px; }
-.velm-inspect-swatch::-moz-color-swatch { border: 0; border-radius: 4px; }
-.velm-inspect-swatch:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
-.velm-inspect-swatch[disabled] { cursor: default; opacity: .5; }
+.velm-inspect-swatch::-webkit-color-swatch-wrapper { padding: 4px; }
+.velm-inspect-swatch::-webkit-color-swatch {
+  border: 0;
+  border-radius: var(--velm-radius-xs);
+  box-shadow: inset 0 0 0 1px var(--velm-border-strong);
+}
+.velm-inspect-swatch::-moz-color-swatch { border: 0; border-radius: var(--velm-radius-xs); }
+.velm-inspect-swatch:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
+.velm-inspect-swatch[disabled] { opacity: .5; }
 
 .velm-inspect-range {
   width: 108px;
   /* The thumb is the target and it is already ~28px on every platform; the track is not. */
-  height: 32px;
+  height: var(--velm-control);
+  margin: 0;
   touch-action: manipulation;
-  accent-color: #00A38C;
+  accent-color: var(--velm-accent);
 }
-.velm-inspect-range[disabled] { opacity: .5; cursor: default; }
+.velm-inspect-range:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; border-radius: var(--velm-radius-xs); }
+.velm-inspect-range[disabled] { opacity: .5; }
 .velm-inspect-readout {
   flex: none;
   min-width: 4ch;
   text-align: right;
-  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: var(--velm-size-meta)/1.4 var(--velm-font-mono);
   font-variant-numeric: tabular-nums;
-  color: #656D73;
+  color: var(--velm-text-muted);
 }
 
 .velm-inspect-select {
+  box-sizing: border-box;
   max-width: 132px;
-  height: 32px;
-  padding: 0 4px;
-  border: 1px solid #E2E7EA;
-  border-radius: 6px;
-  background: #fff;
-  color: inherit;
+  height: var(--velm-control);
+  padding: 0 var(--velm-space-1) 0 var(--velm-space-2);
+  border: 0;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+  color: var(--velm-text);
   font: inherit;
   touch-action: manipulation;
 }
-.velm-inspect-select[disabled] { color: #8B959B; border-color: #EEF1F3; background: #FAFBFB; }
-.velm-inspect-select:focus-visible { outline: 2px solid #6FD6E6; outline-offset: -2px; }
+.velm-inspect-select[disabled] { color: var(--velm-text-dim); background: transparent; box-shadow: inset 0 0 0 1px var(--velm-border); }
+.velm-inspect-select:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
 
 .velm-inspect-url {
   display: block;
@@ -383,27 +468,115 @@ const CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: #656D73;
+  font: var(--velm-size-meta)/1.4 var(--velm-font-mono);
+  color: var(--velm-text-muted);
   -webkit-user-select: text;
   user-select: text;
 }
 
-.velm-inspect-empty { padding: 6px 0 2px; color: #656D73; }
+.velm-inspect-empty { padding: var(--velm-space-2) 0 2px; color: var(--velm-text-muted); }
 
 /* Why an edit did not land. inspect.rs answers Applied::Unsupported(reason) rather than
    dropping a control's edit, and a reason nobody is shown is a reason nobody has. */
 .velm-inspect-note {
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid #E2E7EA;
-  font-size: 12px;
-  color: #A8620E;
+  margin-top: var(--velm-space-3);
+  padding: var(--velm-space-2) var(--velm-space-3);
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-warning-soft);
+  font-size: var(--velm-size-meta);
+  color: var(--velm-warning-text);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .velm-inspect-toggle, .velm-inspect-btn { transition: none; }
+/* ── The structured widgets' rows (tableSection and its siblings) and the caret's notice ── */
+/* A one-line text field: .velm-inspect-num's well, in the reading face. */
+.velm-inspect-text {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--velm-control);
+  padding: 0 var(--velm-space-2);
+  border: 0;
+  border-radius: var(--velm-radius-sm);
+  background: var(--velm-field);
+  color: var(--velm-text);
+  font: inherit;
+  -webkit-user-select: text;
+  user-select: text;
+  transition: box-shadow var(--velm-duration-fast) var(--velm-ease-out);
 }
+.velm-inspect-text::placeholder,
+.velm-inspect-num::placeholder { color: var(--velm-text-dim); }
+@media (hover: hover) {
+  .velm-inspect-text:hover:not([disabled]):not(:focus) { box-shadow: inset 0 0 0 1px var(--velm-border-strong); }
+}
+.velm-inspect-text:focus { outline: 2px solid var(--velm-focus); outline-offset: -2px; }
+.velm-inspect-text[disabled] { color: var(--velm-text-dim); background: transparent; box-shadow: inset 0 0 0 1px var(--velm-border); }
+
+/* A row whose control takes the rest of the width: a text field or a picker. */
+.velm-inspect-row > .velm-inspect-control.velm-inspect-grow { flex: 1 1 auto; min-width: 0; }
+.velm-inspect-row:has(> .velm-inspect-grow) > .velm-inspect-label { flex: 0 0 auto; max-width: 45%; }
+.velm-inspect-grow > .velm-inspect-select { flex: 1 1 auto; width: 100%; max-width: none; min-width: 0; }
+
+/* Words on a segmented control rather than icons: Row, Card, Large. */
+.velm-inspect-seg-text .velm-inspect-btn { min-width: 0; padding: 0 var(--velm-space-2); }
+
+.velm-inspect-btn.velm-inspect-bold { font-weight: var(--velm-weight-semibold); }
+.velm-inspect-btn.velm-inspect-italic { font-style: italic; }
+
+/* Buttons under a section, wrapping on a narrow panel. */
+.velm-inspect-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: var(--velm-space-1) 0; }
+
+/* One kanban column: its line of controls, then its count and limit. */
+.velm-inspect-block { padding: var(--velm-space-1) 0; border-bottom: 1px solid var(--velm-border); }
+.velm-inspect-item { display: flex; align-items: center; gap: 6px; min-height: 36px; }
+@media (pointer: fine) {
+  .velm-inspect-item { min-height: var(--velm-row); }
+}
+.velm-inspect-item > .velm-inspect-text { flex: 1 1 auto; }
+.velm-inspect-item > .velm-inspect-label { flex: 0 0 auto; margin-left: auto; }
+.velm-inspect-item > .velm-inspect-num { flex: 0 1 64px; width: 64px; }
+.velm-inspect-readout.velm-inspect-over { color: var(--velm-warning-text); }
+
+.velm-inspect-hint { padding: 2px 0; font-size: var(--velm-size-meta); color: var(--velm-text-muted); }
+
+/* A chart's numbers, as the grid they are; it scrolls sideways when there are many series. */
+.velm-inspect-data {
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.velm-inspect-data-grid { display: grid; gap: 4px; align-items: center; margin: var(--velm-space-1) 0; }
+.velm-inspect-data-grid > .velm-inspect-num,
+.velm-inspect-data-grid > .velm-inspect-text { width: 100%; min-width: 0; }
+.velm-inspect-data-corner { font-size: var(--velm-size-caption); color: var(--velm-text-muted); }
+.velm-inspect-data-tool { display: flex; justify-content: center; }
+.velm-inspect-data-grid .velm-inspect-btn { min-width: 0; width: var(--velm-control); padding: 0; }
+
+/* The caret's passing notices — a branch folded, a last column kept. status.js's toast, to
+   the pixel, as pictures.js's is: one message surface, wherever the words come from. */
+.velm-inspect-toast {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: max(var(--velm-inset), env(safe-area-inset-bottom));
+  z-index: var(--velm-layer-toast);
+  max-width: min(480px, calc(100vw - 2 * var(--velm-inset)));
+  box-sizing: border-box;
+  padding: var(--velm-space-2) var(--velm-space-4);
+  border-radius: var(--velm-radius-lg);
+  background: var(--velm-float);
+  color: var(--velm-text);
+  font: var(--velm-weight-regular) var(--velm-size-body)/var(--velm-leading) var(--velm-font-sans);
+  -webkit-font-smoothing: antialiased;
+  box-shadow: 0 0 0 1px var(--velm-edge), inset 0 1px 0 var(--velm-highlight),
+    var(--velm-shadow-menu);
+  animation: velm-inspect-toast-in var(--velm-duration) var(--velm-ease-out);
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+@keyframes velm-inspect-toast-in { from { opacity: 0; translate: 0 6px; } }
+.velm-inspect-toast[hidden] { display: none; }
 `;
 
 // The icons are `vellum_ui::icon`'s, through the generated `icons.js` — see
@@ -416,6 +589,15 @@ const CSS = `
 // `aria-pressed` already colours below.
 const ICON_PANEL = 'M3.5 4.5h13v11h-13zM12 4.5v11';
 const ICON_OPEN = 'M10.5 4.5H15.5V9.5M15.5 4.5L9 11M13 11.5v4h-9v-9h4';
+
+// Four more, for the structured widgets' rows: the four ways a card, a column, an idea or a
+// row is moved, and nothing else. `icons.js`'s `prev`/`next` are a list's chevrons and its
+// `plus` is the zoom glass, so neither reads as *move this there*; these are the same 20-grid
+// strokes, so a row of them is drawn by one hand.
+const ICON_UP = 'M6 12L10 8L14 12';
+const ICON_DOWN = 'M6 8L10 12L14 8';
+const ICON_LEFT = 'M12 6L8 10L12 14';
+const ICON_RIGHT = 'M8 6L12 10L8 14';
 
 // `svg` comes from `icons.js` and takes either a generated subpath list or one of the two
 // legacy path strings above. `innerHTML` is used for its answer and for nothing else in this
@@ -732,6 +914,12 @@ function numberField(ctx, parent, spec) {
     const commit = () => {
       const typed = input.value.trim();
       if (typed === '') return revert();
+      // ⚠ **Untouched is compared as text, against what the field was showing.** The field
+      // shows `num1(shown)` — one decimal — so a value of 100.25 is drawn as `100.3`, and a
+      // blur that changed nothing used to read that back as 100.3 ≠ 100.25 and commit it: a
+      // click into X and out again moved the item by a twentieth of a unit and spent an undo
+      // step on it. Only a field somebody typed into may commit.
+      if (typed === num1(shown)) return;
       const next = Number(typed);
       if (!Number.isFinite(next)) return revert();
       if (next === shown) return;
@@ -1087,38 +1275,67 @@ function textSection(ctx, body, model) {
  * only ever writes characters, and a `mailto:` card's address is exactly what somebody
  * pressing Copy on it wants.
  */
-function isOpenable(url) {
+export function isOpenable(url) {
   return typeof url === 'string' && /^https?:/i.test(url.trim());
 }
 
 /**
- * A card's address, with Open and Copy.
+ * A link card's own controls — `properties.rs`'s `link`, row for row: **Show** (how much of
+ * the card to draw), the *No preview image fetched yet* line, and **Page** with Open.
  *
- * ⚠ **Built, tested, and drawing nothing today**, and it is named here rather than left to be
- * discovered: `style.rs`'s `Summary` has no `link_url` key, so this section is never reached
- * on the current build. It is one field away — a `link_url: Option<String>` filled for a
- * single-selection `LinkPreview` or `Embed`, exactly as `PanelModel::link_url` is — and the
- * two verbs need no Rust at all, because opening and copying are things a browser does.
+ * Fed by `velm_widget_describe`'s `{"kind":"link",…}`, which is the one place the browser
+ * says what a card holds: `style.rs`'s `Summary` carries no address, so the earlier version
+ * of this section, written against a `link_url` key that never came, drew nothing at all.
  *
- * Kept rather than deleted because the alternative is worse in both directions: a card is
- * most of the reference board, and the tests below pin the scheme filter, which is the part
- * that must be right before it is ever switched on rather than after.
+ * Copy and the address line are this panel's own, kept from that version: a browser has a
+ * clipboard to hand a link to and the desktop's hover text has no touch equivalent.
  */
-function linkSection(ctx, body, model) {
-  const url = model.link_url;
-  if (typeof url !== 'string' || url === '') return;
+function linkSection(ctx, body, link) {
+  if (!link || link.kind !== 'link') return;
 
   section(body, 'Link');
-  // ⚠ `textContent`, and the reason is this line specifically: the string is a page address
-  // out of a board file. As markup it is an injection; as text it is an address.
-  body.append(el('span', 'velm-inspect-url', url));
 
-  const control = el('div', 'velm-inspect-control');
-  const line = el('div', 'velm-inspect-row');
-  line.append(control);
+  let can = { enabled: true, why: null };
+  if (!ctx.canLinkMode) can = { enabled: false, why: missing('velm_link_mode') };
+  else if (!link.editable) can = { enabled: false, why: READ_ONLY };
+  else if (link.locked) can = { enabled: false, why: 'Everything selected is locked.' };
 
-  const open = iconButton('Open page', 'Open the page in a new tab', ICON_OPEN);
-  if (!isOpenable(url)) {
+  const show = row(body, 'Show');
+  segmentedText(ctx, show, {
+    aria: 'How much of the card to show',
+    key: 'link-mode',
+    // `CardMode::tag` on both sides. The desktop names the one-line mode *Row*.
+    value: link.mode === 'mixed' ? null : link.mode,
+    options: [
+      { value: 'link', label: 'Row', hint: 'One line: the site and the title' },
+      { value: 'card', label: 'Card', hint: 'The title and the description' },
+      { value: 'large', label: 'Large', hint: 'The card with its preview picture' },
+    ],
+    enabled: can.enabled,
+    why: can.why,
+    commit: (mode) => ctx.linkMode(mode),
+  });
+  if (link.mode === 'mixed') mixedTag(show);
+
+  // Said rather than left to be discovered, for the desktop's reason: *Large* is the only
+  // mode that draws the picture, so choosing it before one has been fetched looks like a mode
+  // that does nothing. `has_image` is `false`, not absent, only for one card with none.
+  if (link.mode === 'large' && link.has_image === false) {
+    row(body, '').append(el('span', 'velm-inspect-hint', 'No preview image fetched yet'));
+  }
+
+  // Single selection only: *Open* acts on one page, and three tabs is not what anybody means
+  // by pressing it once. The reasons are `properties.rs`'s own.
+  const url = typeof link.url === 'string' ? link.url.trim() : '';
+  let reach = null;
+  if (link.count > 1) reach = 'Select one card to open its page';
+  else if (!url) reach = 'This card has no address recorded';
+
+  const page = row(body, 'Page');
+  const open = keyed(textButton('Open', url || 'Open the page in a new tab'), 'link-open');
+  if (reach) {
+    refuse(open, reach);
+  } else if (!isOpenable(url)) {
     refuse(open, 'Only http and https pages can be opened from here');
   } else {
     open.addEventListener('click', () => {
@@ -1127,15 +1344,20 @@ function linkSection(ctx, body, model) {
       window.open(url, '_blank', 'noopener,noreferrer');
     });
   }
-  control.append(open);
+  page.append(open);
 
-  const copy = iconButton('Copy link', 'Copy the address', ICONS.duplicate);
+  const copy = keyed(iconButton('Copy link', 'Copy the address', ICONS.duplicate), 'link-copy');
   const clipboard = typeof navigator !== 'undefined' && navigator.clipboard;
-  if (!clipboard) {
+  if (reach) {
+    refuse(copy, reach);
+  } else if (!clipboard) {
     // WebGPU already requires a secure context, so this should be unreachable in a working
     // client — which is exactly why it says so rather than throwing on the press.
     refuse(copy, 'This browser will not give the page a clipboard');
   } else {
+    // **Not filtered by scheme**, unlike Open: the desktop's `copy_link` records why — this
+    // path only ever writes characters, and a `mailto:` card's address is exactly what
+    // somebody pressing Copy on it wants.
     copy.addEventListener('click', () => {
       // A promise nobody awaits still rejects, and an unhandled rejection is a console line
       // on a page whose reader may be holding a tablet with no console.
@@ -1145,9 +1367,1139 @@ function linkSection(ctx, body, model) {
       );
     });
   }
-  control.append(copy);
+  page.append(copy);
 
-  body.append(line);
+  // ⚠ `textContent`, and the reason is this line specifically: the string is a page address
+  // out of a board file. As markup it is an injection; as text it is an address.
+  if (url && !reach) {
+    const line = el('span', 'velm-inspect-url', url);
+    line.title = url;
+    body.append(line);
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Structured widgets: a table, a kanban board, a mind map, a chart
+//
+// `velm_widget_describe` says what the lone selection holds — `caret/model.rs`'s `describe`
+// is the shape — and `velm_widget_edit` takes one `WidgetEdit` back, `{"op":…}`, as one undo
+// step. Every edit carries `scene`, the item this panel was built for, and the Rust refuses
+// it when the selection has moved since: the stamp rule from the top of this file, made exact
+// because a widget's description does carry its id.
+//
+// ⚠ **The desktop's panel has none of these sections**, and saying so is the point of this
+// note. Native edits a widget's words with the caret and grows it with Tab, ⌘⌫ and ⌥⏎ — all
+// of which the browser's caret now does too (`caret.rs`). Rows, columns, cell formats, WIP
+// limits, card and branch moves and a chart's numbers have no native control at all, so the
+// verbs below are each one call into the widget crate's own tested API (`tests/structured.rs`)
+// and `docs/embed/vf2.md` lists them as beyond-native. Nothing here re-derives a rule: what
+// may be removed, what a move clamps to, what a scatter refuses — the Rust decides and its
+// sentence is shown. The panel only greys what it can see is pointless *before* the press.
+//
+// Per-field controls act on the field the panel is pointed at — the cell, card or node the
+// caret was last in, or the one chosen from a picker here (`velm_widget_focus`).
+// ---------------------------------------------------------------------------------------
+
+/** The kinds `velm_widget_describe` has anything to say about. */
+const DESCRIBED_KINDS = new Set(['table', 'kanban', 'mindmap', 'chart', 'link_preview', 'embed']);
+
+/** The sentence on every control of a board the browser may only look at. */
+const READ_ONLY = 'This board cannot be edited here';
+
+/**
+ * Whether the summary's selection is one `velm_widget_describe` could describe.
+ *
+ * ⚠ **The reason this exists is cost, not correctness.** The describe decodes a widget's
+ * whole token — a large table is tens of kilobytes of JSON — and the poll runs every 150ms.
+ * Asking only while the panel is open and the selection could be a widget or a link card is
+ * what keeps that decode off every other selection, and off every tick of a closed panel.
+ */
+export function mayDescribe(model) {
+  if (!model || !model.count) return false;
+  const kinds = Array.isArray(model.kinds) ? model.kinds : [];
+  return kinds.length > 0 && kinds.every((kind) => DESCRIBED_KINDS.has(kind));
+}
+
+/**
+ * `velm_widget_describe`'s answer, read.
+ *
+ * `{ busy: true }` when a frame held the viewer — keep the last reading, `selection_summary`'s
+ * rule. Otherwise `{ key, model }`: `key` is the string compared to decide a rebuild and
+ * `model` is the parsed object, or `null` for *nothing to describe*. Anything that does not
+ * parse is nothing rather than a throw: this runs inside the poll.
+ */
+export function readWidgetReply(raw) {
+  if (raw === null || raw === undefined) return { key: 'null', model: null };
+  const text = String(raw);
+  if (text === 'busy') return { busy: true };
+  if (text === '' || text === 'null') return { key: 'null', model: null };
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && typeof parsed.kind === 'string') {
+      return { key: text, model: parsed };
+    }
+  } catch (error) {
+    // Not JSON: nothing to describe, and the panel goes on without the section.
+  }
+  return { key: 'null', model: null };
+}
+
+/** A count and its noun: `1 row`, `3 rows`. */
+export function counted(n, one, many) {
+  return n + ' ' + (n === 1 ? one : many);
+}
+
+/**
+ * A typed number as a whole count in `[low, high]`.
+ *
+ * `Math.max`/`Math.min` rather than one clamp helper, and in that order, so a `high` below
+ * `low` — a table with no rows to make headers of — answers `low` rather than something
+ * outside both.
+ */
+export function wholeIn(n, low, high) {
+  const v = Math.round(Number(n));
+  if (!Number.isFinite(v)) return low;
+  return Math.max(low, Math.min(high, v));
+}
+
+/** The first letter up: the Rust's refusals are clauses, the panel's note is a sentence. */
+export function capitalised(text) {
+  const s = String(text || '');
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
+
+/** Stable identity for a control, so a rebuild can hand focus back to it. */
+function keyed(node, key) {
+  node.dataset.velmKey = key;
+  return node;
+}
+
+function textButton(label, hint) {
+  const node = el('button', 'velm-inspect-btn', label);
+  node.type = 'button';
+  node.title = hint;
+  return node;
+}
+
+/** Wires a button to `run`, or refuses it with the gate's sentence. */
+function press(button, can, run) {
+  if (!can.enabled) {
+    refuse(button, can.why);
+  } else {
+    button.addEventListener('click', run);
+  }
+  return button;
+}
+
+/** A row of buttons under a section, wrapping when the panel is narrow. */
+function actions(parent) {
+  const line = el('div', 'velm-inspect-actions');
+  parent.append(line);
+  return line;
+}
+
+/** A labelled row whose control takes the rest of the width: a text field, a picker. */
+function wideRow(parent, label) {
+  const control = row(parent, label);
+  control.classList.add('velm-inspect-grow');
+  return control;
+}
+
+function hint(parent, text) {
+  parent.append(el('div', 'velm-inspect-hint', text));
+}
+
+/**
+ * Whether a widget's controls may be pressed, and the sentence if not.
+ *
+ * Three refusals, in the order a reader can do something about them: this build has no verb
+ * (nothing to do), the board is read-only here (nothing to do), the item is locked (the
+ * padlock in the header above is the way out).
+ */
+function widgetGate(ctx, w) {
+  if (!ctx.canWidget) return { enabled: false, why: missing('velm_widget_edit') };
+  if (!w.editable) return { enabled: false, why: READ_ONLY };
+  if (w.locked) return { enabled: false, why: 'It is locked. Unlock it in the header to change it' };
+  return { enabled: true, why: null };
+}
+
+/** `can` unless `ok` is false, in which case the button says `why` instead. */
+function unless(can, ok, why) {
+  if (!can.enabled) return can;
+  return ok ? can : { enabled: false, why };
+}
+
+/**
+ * One line of words, committed on Enter and on blur.
+ *
+ * `numberField`'s rules, for text: no `input` listener, because a cell rewritten per keystroke
+ * is a CRDT write and an undo step per letter; Escape puts back what was shown. Every widget
+ * field is one line by definition (`EditPart::is_single_line`), which is why this is an
+ * `<input>` and not a `<textarea>`.
+ *
+ * ⚠ **Compared against what the field showed, not against the model's string.** An `<input>`
+ * strips line breaks from the value it is given, so a cell imported with a break in it would
+ * otherwise read as *changed* on the first blur and be rewritten without its break by nobody's
+ * decision. Comparing against the sanitised value commits only what somebody typed.
+ */
+function textField(ctx, parent, spec) {
+  const input = el('input', 'velm-inspect-text');
+  input.type = 'text';
+  input.setAttribute('aria-label', spec.aria);
+  input.autocomplete = 'off';
+  if (spec.key) keyed(input, spec.key);
+  if (spec.placeholder) input.placeholder = spec.placeholder;
+  input.value = typeof spec.value === 'string' ? spec.value : '';
+  let shown = input.value;
+
+  if (!spec.enabled) {
+    refuse(input, spec.why);
+  } else {
+    let focusStamp = null;
+    input.addEventListener('focus', () => {
+      focusStamp = ctx.stampNow();
+    });
+    const revert = () => {
+      input.value = shown;
+    };
+    const commit = () => {
+      const typed = input.value;
+      if (typed === shown) return;
+      if (focusStamp !== null && focusStamp !== ctx.stampNow()) {
+        ctx.note('The selection changed before those words were committed, so they were not applied.');
+        return revert();
+      }
+      shown = typed;
+      spec.commit(typed);
+    };
+    input.addEventListener('blur', commit);
+    input.addEventListener('keydown', (event) => {
+      // ⚠ Not while an input method is composing: Enter there picks a candidate, and a
+      // commit on it would write half a Japanese word.
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        commit();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        revert();
+        input.blur();
+      }
+    });
+  }
+
+  parent.append(input);
+  return input;
+}
+
+/**
+ * A bare number box for a grid: a chart value, a WIP limit, a point's coordinate.
+ *
+ * `numberField` without its label cell, and with one rule it does not have: when
+ * `spec.allowEmpty`, an emptied box commits `null` — *a gap* for a chart value, *no limit*
+ * for a column — because there both are real states the document keeps apart from zero.
+ * Text the browser cannot read as a number (`validity.badInput`) is put back, not taken as
+ * empty, so a typo cannot turn a value into a gap.
+ */
+function bareNumber(ctx, parent, spec) {
+  const input = el('input', 'velm-inspect-num');
+  input.type = 'number';
+  input.inputMode = 'decimal';
+  input.step = 'any';
+  input.setAttribute('aria-label', spec.aria);
+  if (spec.key) keyed(input, spec.key);
+  if (spec.placeholder) input.placeholder = spec.placeholder;
+  const present = typeof spec.value === 'number' && Number.isFinite(spec.value);
+  // Every digit the document holds — a chart's 12.75 is not to be shown as 12.8, because
+  // committing what is shown would then round the data.
+  let shown = present ? String(spec.value) : '';
+  input.value = shown;
+
+  if (!spec.enabled) {
+    refuse(input, spec.why);
+  } else {
+    let focusStamp = null;
+    input.addEventListener('focus', () => {
+      focusStamp = ctx.stampNow();
+    });
+    const revert = () => {
+      input.value = shown;
+    };
+    const commit = () => {
+      if (input.validity && input.validity.badInput) return revert();
+      const typed = input.value.trim();
+      let next = null;
+      if (typed === '') {
+        if (!spec.allowEmpty || shown === '') return revert();
+      } else {
+        next = Number(typed);
+        if (!Number.isFinite(next)) return revert();
+        if (shown !== '' && next === Number(shown)) return;
+      }
+      if (focusStamp !== null && focusStamp !== ctx.stampNow()) {
+        ctx.note('The selection changed before that number was committed, so it was not applied.');
+        return revert();
+      }
+      shown = next === null ? '' : String(next);
+      spec.commit(next);
+    };
+    input.addEventListener('blur', commit);
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        commit();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        revert();
+        input.blur();
+      }
+    });
+  }
+
+  parent.append(input);
+  return input;
+}
+
+/**
+ * A drop-down over a fixed set of choices. Emits on `change`, which a `<select>` fires once,
+ * when the choice is made.
+ *
+ * `options` holds `{value, label, disabled?, title?}`, or `{group, options}` for an
+ * `<optgroup>`. `placeholder` adds a first, unselectable line for *nothing chosen yet*.
+ */
+function selectControl(ctx, parent, spec) {
+  const select = el('select', 'velm-inspect-select');
+  select.setAttribute('aria-label', spec.aria);
+  if (spec.key) keyed(select, spec.key);
+  const add = (into, option) => {
+    // `textContent` and the `label` property: the words are a card's or a node's, out of a
+    // board, so they are text and never markup.
+    const node = el('option', null, option.label);
+    node.value = String(option.value);
+    if (option.disabled) node.disabled = true;
+    if (option.title) node.title = option.title;
+    into.append(node);
+  };
+  if (spec.placeholder !== undefined) {
+    const none = el('option', null, spec.placeholder);
+    none.value = '';
+    none.disabled = true;
+    select.append(none);
+  }
+  for (const entry of spec.options) {
+    if (entry.group !== undefined) {
+      const group = document.createElement('optgroup');
+      group.label = entry.group;
+      for (const option of entry.options) add(group, option);
+      select.append(group);
+    } else {
+      add(select, entry);
+    }
+  }
+  select.value = spec.value === null || spec.value === undefined ? '' : String(spec.value);
+
+  if (!spec.enabled) {
+    refuse(select, spec.why);
+  } else {
+    select.addEventListener('change', () => {
+      if (select.value !== '') spec.commit(select.value);
+    });
+  }
+  parent.append(select);
+  return select;
+}
+
+/** `segmented`, with words instead of icons: Row/Card/Large, Curve/Elbow/Straight, On/Off. */
+function segmentedText(ctx, parent, spec) {
+  const group = el('div', 'velm-inspect-seg velm-inspect-seg-text');
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', spec.aria);
+  for (const option of spec.options) {
+    const button = textButton(option.label, option.hint || option.label);
+    if (spec.key) keyed(button, spec.key + ':' + option.value);
+    button.setAttribute('aria-pressed', String(option.value === spec.value));
+    if (!spec.enabled) {
+      refuse(button, spec.why);
+    } else {
+      button.addEventListener('click', () => spec.commit(option.value));
+    }
+    group.append(button);
+  }
+  parent.append(group);
+  return group;
+}
+
+/** A pressed-or-not button: bold, italic, a branch folded. */
+function toggleButton(label, hint, pressed) {
+  const button = textButton(label, hint);
+  button.setAttribute('aria-pressed', String(Boolean(pressed)));
+  return button;
+}
+
+// --- Table -----------------------------------------------------------------------------
+
+/**
+ * A table: its size and header bands, then the cell the panel is pointed at — its words,
+ * its own format, its column's width and its row's height, and the row and column it is in.
+ *
+ * The cell's format shows what the cell **resolves** to, so a header row's bold reads as on,
+ * while a press writes the cell's **own** setting — `vellum_table::CellStyle`'s layering. The
+ * *Default* buttons clear the cell's own setting so it shows its row, column and table again.
+ */
+function tableSection(ctx, body, w) {
+  const can = widgetGate(ctx, w);
+  const send = (edit) => ctx.widget(w.scene, edit);
+
+  section(body, 'Table');
+  const size = row(body, 'Size');
+  size.append(el('span', 'velm-inspect-readout',
+    counted(w.rows, 'row', 'rows') + ' × ' + counted(w.cols, 'column', 'columns')));
+
+  const headRows = row(body, 'Header rows');
+  numberField(ctx, headRows, {
+    label: '',
+    aria: 'Header rows',
+    value: w.header_rows,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (n) => send({ op: 'header_rows', count: wholeIn(n, 0, w.rows) }),
+  });
+  const headCols = row(body, 'Header columns');
+  numberField(ctx, headCols, {
+    label: '',
+    aria: 'Header columns',
+    value: w.header_cols,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (n) => send({ op: 'header_columns', count: wholeIn(n, 0, w.cols) }),
+  });
+
+  const cell = w.cell;
+  if (!cell) {
+    const line = actions(body);
+    line.append(
+      press(keyed(textButton('Add row', 'Add a row at the bottom'), 'table:add-row'), can,
+        () => send({ op: 'insert_row', at: w.rows })),
+      press(keyed(textButton('Add column', 'Add a column on the right'), 'table:add-col'), can,
+        () => send({ op: 'insert_column', at: w.cols })),
+    );
+    hint(body, 'Double-click a cell to type in it. Its format, row and column are then here.');
+    return;
+  }
+
+  const at = { row: cell.row, col: cell.col };
+  const own = cell.own || {};
+  const resolved = cell.resolved || {};
+  const style = (key, value) => send({ op: 'cell_style', ...at, key, value });
+
+  section(body, 'Cell · row ' + (cell.row + 1) + ', column ' + (cell.col + 1));
+
+  textField(ctx, wideRow(body, 'Text'), {
+    aria: 'Cell text',
+    key: 'table:text',
+    value: cell.text,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (text) => send({ op: 'cell_text', ...at, text }),
+  });
+
+  const look = row(body, 'Style');
+  const bold = keyed(toggleButton('B', 'Bold', resolved.bold), 'table:bold');
+  bold.classList.add('velm-inspect-bold');
+  bold.setAttribute('aria-label', 'Bold');
+  const italic = keyed(toggleButton('I', 'Italic', resolved.italic), 'table:italic');
+  italic.classList.add('velm-inspect-italic');
+  italic.setAttribute('aria-label', 'Italic');
+  look.append(
+    press(bold, can, () => style('bold', !resolved.bold)),
+    press(italic, can, () => style('italic', !resolved.italic)),
+  );
+  segmented(ctx, look, {
+    aria: 'Cell alignment',
+    value: resolved.align,
+    options: ALIGN_OPTIONS,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (next) => style('align', next),
+  });
+
+  cellColour(ctx, body, {
+    label: 'Fill',
+    key: 'fill',
+    own: own.fill,
+    resolved: resolved.fill,
+    fallback: { hex: '#ffffff', alpha: 255 },
+    can,
+    style,
+  });
+  cellColour(ctx, body, {
+    label: 'Text colour',
+    key: 'text_color',
+    own: own.text_color,
+    resolved: resolved.text_color,
+    fallback: { hex: '#22282c', alpha: 255 },
+    can,
+    style,
+  });
+
+  const font = row(body, 'Font size');
+  const fontField = numberField(ctx, font, {
+    label: '',
+    aria: 'Cell font size in world units',
+    value: typeof own.font_size === 'number' ? own.font_size : '',
+    enabled: can.enabled,
+    why: can.why,
+    commit: (n) => style('font_size', n),
+  });
+  // The size it inherits, as the placeholder: grey, so it reads as *what this cell gets* and
+  // not as a number the cell sets.
+  if (typeof own.font_size !== 'number' && typeof resolved.font_size === 'number') {
+    fontField.placeholder = num1(resolved.font_size);
+  } else if (typeof own.font_size === 'number') {
+    font.append(press(keyed(textButton('Default', 'Use the row, column and table size'),
+      'table:font-default'), can, () => style('font_size', null)));
+  }
+
+  trackRow(ctx, body, {
+    label: 'Column width',
+    key: 'table:width',
+    aria: 'Column width in world units',
+    fixed: cell.column && typeof cell.column.fixed === 'number' ? cell.column.fixed : null,
+    autoHint: 'Fit the column to its words',
+    can,
+    commit: (width) => send({ op: 'column_width', col: cell.col, width }),
+  });
+  trackRow(ctx, body, {
+    label: 'Row height',
+    key: 'table:height',
+    aria: 'Row height in world units',
+    fixed: cell.row_size && typeof cell.row_size.fixed === 'number' ? cell.row_size.fixed : null,
+    autoHint: 'Fit the row to its words',
+    can,
+    commit: (height) => send({ op: 'row_height', row: cell.row, height }),
+  });
+
+  const rowsLine = row(body, 'Row');
+  rowsLine.append(
+    press(keyed(textButton('Above', 'Insert a row above this one'), 'table:row-above'), can,
+      () => send({ op: 'insert_row', at: cell.row })),
+    press(keyed(textButton('Below', 'Insert a row below this one'), 'table:row-below'), can,
+      () => send({ op: 'insert_row', at: cell.row + 1 })),
+    press(keyed(iconButton('Delete row', 'Delete this row', ICONS.trash), 'table:row-delete'),
+      unless(can, w.rows > 1, 'A table keeps at least one row'),
+      () => send({ op: 'remove_row', at: cell.row })),
+  );
+  const colsLine = row(body, 'Column');
+  colsLine.append(
+    press(keyed(textButton('Left', 'Insert a column to the left'), 'table:col-left'), can,
+      () => send({ op: 'insert_column', at: cell.col })),
+    press(keyed(textButton('Right', 'Insert a column to the right'), 'table:col-right'), can,
+      () => send({ op: 'insert_column', at: cell.col + 1 })),
+    press(keyed(iconButton('Delete column', 'Delete this column', ICONS.trash), 'table:col-delete'),
+      unless(can, w.cols > 1, 'A table keeps at least one column'),
+      () => send({ op: 'remove_column', at: cell.col })),
+  );
+
+  const tidy = actions(body);
+  tidy.append(
+    press(keyed(textButton('Clear text', 'Empty this cell and keep its format'), 'table:clear'),
+      unless(can, Boolean(cell.text), 'This cell is already empty'),
+      () => send({ op: 'clear_cell', ...at })),
+    press(keyed(textButton('Reset format', 'Show what the row, column and table say again'),
+      'table:reset'), unless(can, hasOwnStyle(own), 'This cell sets nothing of its own'),
+    () => send({ op: 'reset_cell_style', ...at })),
+  );
+}
+
+/** Whether a cell sets any property itself, rather than inheriting all of them. */
+function hasOwnStyle(own) {
+  return Object.keys(own).some((key) => own[key] !== null && own[key] !== undefined);
+}
+
+/** A cell's colour row: the swatch shows what it resolves to; Default clears its own. */
+function cellColour(ctx, body, spec) {
+  const control = row(body, spec.label);
+  const shown = spec.own || spec.resolved || spec.fallback;
+  colorControl(ctx, control, {
+    label: spec.label,
+    value: shown,
+    alpha: shown.alpha,
+    enabled: spec.can.enabled,
+    why: spec.can.why,
+    commit: (next) => spec.style(spec.key, next),
+  });
+  if (spec.own) {
+    control.append(press(keyed(textButton('Default', 'Use the row, column and table colour'),
+      'table:' + spec.key + '-default'), spec.can, () => spec.style(spec.key, null)));
+  } else {
+    control.append(el('span', 'velm-inspect-mixed', 'Default'));
+  }
+}
+
+/** A column width or a row height: a number when it is fixed, *Auto* when it fits. */
+function trackRow(ctx, body, spec) {
+  const control = row(body, spec.label);
+  const field = numberField(ctx, control, {
+    label: '',
+    aria: spec.aria,
+    value: spec.fixed === null ? '' : spec.fixed,
+    enabled: spec.can.enabled,
+    why: spec.can.why,
+    // Sent as typed: `caret/model.rs` refuses a width that is not above zero with a sentence,
+    // and one rule in one place beats a second copy of it here.
+    commit: (n) => spec.commit(n),
+  });
+  field.min = '8';
+  if (spec.fixed === null) {
+    field.placeholder = 'Auto';
+  } else {
+    control.append(press(keyed(textButton('Auto', spec.autoHint), spec.key + '-auto'), spec.can,
+      () => spec.commit(null)));
+  }
+}
+
+// --- Kanban ----------------------------------------------------------------------------
+
+/** Where a card is: its column, the column's index, and the card's index in it. */
+export function cardPlace(columns, cardId) {
+  const list = Array.isArray(columns) ? columns : [];
+  for (let c = 0; c < list.length; c += 1) {
+    const cards = Array.isArray(list[c].cards) ? list[c].cards : [];
+    const index = cards.findIndex((card) => card.id === cardId);
+    if (index >= 0) return { column: list[c], columnIndex: c, index, card: cards[index] };
+  }
+  return null;
+}
+
+/** A column's name in a picker: its title, or what it is when it has none. */
+function columnName(column, index) {
+  const title = typeof column.title === 'string' ? column.title.trim() : '';
+  return title || 'Column ' + (index + 1);
+}
+
+/** A card's name in a picker. */
+function cardName(card) {
+  const label = typeof card.label === 'string' ? card.label.trim() : '';
+  return label || '(empty card)';
+}
+
+/**
+ * A kanban board: its title; every column with its name, place, WIP limit and an *Add card*;
+ * then the card the panel is pointed at — its words, which column it is in and where.
+ */
+function kanbanSection(ctx, body, w) {
+  const can = widgetGate(ctx, w);
+  const send = (edit) => ctx.widget(w.scene, edit);
+  const columns = Array.isArray(w.columns) ? w.columns : [];
+
+  section(body, 'Kanban board');
+  textField(ctx, wideRow(body, 'Title'), {
+    aria: 'Board title',
+    key: 'kanban:title',
+    value: w.title,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (text) => send({ op: 'board_title', text }),
+  });
+
+  section(body, 'Columns');
+  columns.forEach((column, index) => {
+    const block = el('div', 'velm-inspect-block');
+    const head = el('div', 'velm-inspect-item');
+    textField(ctx, head, {
+      aria: 'Name of column ' + (index + 1),
+      key: 'kanban:column-title:' + column.id,
+      value: column.title,
+      placeholder: 'Column ' + (index + 1),
+      enabled: can.enabled,
+      why: can.why,
+      commit: (title) => send({ op: 'rename_column', column: column.id, title }),
+    });
+    head.append(
+      press(keyed(iconButton('Move column left', 'Move this column left', ICON_LEFT),
+        'kanban:column-left:' + column.id), unless(can, index > 0, 'Already the first column'),
+      () => send({ op: 'move_kanban_column', column: column.id, to: index - 1 })),
+      press(keyed(iconButton('Move column right', 'Move this column right', ICON_RIGHT),
+        'kanban:column-right:' + column.id),
+      unless(can, index + 1 < columns.length, 'Already the last column'),
+      () => send({ op: 'move_kanban_column', column: column.id, to: index + 1 })),
+      press(keyed(iconButton('Delete column', 'Delete this column and its cards', ICONS.trash),
+        'kanban:column-delete:' + column.id),
+      unless(can, columns.length > 1, 'A kanban board keeps its last column'),
+      () => send({ op: 'remove_kanban_column', column: column.id })),
+    );
+
+    const meta = el('div', 'velm-inspect-item');
+    const limited = typeof column.limit === 'number';
+    // Over its limit is the one state of a column that matters at a glance, and the board
+    // already marks it; the count here says so in words.
+    const over = limited && column.count > column.limit;
+    const tally = el('span', 'velm-inspect-readout', counted(column.count, 'card', 'cards'));
+    if (over) {
+      tally.classList.add('velm-inspect-over');
+      tally.title = 'Over its limit of ' + column.limit;
+    }
+    const limitId = 'velm-i-' + (nextId += 1);
+    const limitLabel = el('label', 'velm-inspect-label', 'Limit');
+    limitLabel.htmlFor = limitId;
+    meta.append(tally, limitLabel);
+    const limit = bareNumber(ctx, meta, {
+      aria: 'Card limit of column ' + (index + 1) + ', empty for none',
+      key: 'kanban:limit:' + column.id,
+      value: limited ? column.limit : null,
+      placeholder: 'None',
+      // ⚠ Empty is *no limit* and `0` is a limit — `vellum-flow` keeps a zero limit as a
+      // holding column that should stay empty, and the two must not be folded together.
+      allowEmpty: true,
+      enabled: can.enabled,
+      why: can.why,
+      commit: (n) => {
+        if (n !== null && n < 0) {
+          // Not clamped to 0, which would quietly turn a typo into a holding column.
+          ctx.note('A limit is a number of cards, or empty for none.');
+          ctx.redraw();
+          return;
+        }
+        send({ op: 'wip_limit', column: column.id, limit: n === null ? null : wholeIn(n, 0, 9999) });
+      },
+    });
+    limit.id = limitId;
+    limit.min = '0';
+    limit.step = '1';
+    meta.append(press(keyed(textButton('Add card', 'Add a card at the bottom of this column'),
+      'kanban:add-card:' + column.id), can,
+    () => send({ op: 'add_card', column: column.id, label: '', at: null })));
+
+    block.append(head, meta);
+    body.append(block);
+  });
+  actions(body).append(press(keyed(textButton('Add column', 'Add a column on the right'),
+    'kanban:add-column'), can, () => send({ op: 'add_column', title: '', at: null })));
+
+  // The card the panel is pointed at: the caret's, or the one picked here.
+  const cardId = w.focus && typeof w.focus.card === 'number' ? w.focus.card : null;
+  const place = cardId === null ? null : cardPlace(columns, cardId);
+  const total = columns.reduce((sum, column) => sum + (column.count || 0), 0);
+
+  section(body, 'Card');
+  if (!total) {
+    hint(body, 'No cards yet. Add one to a column above.');
+    return;
+  }
+  selectControl(ctx, wideRow(body, 'Card'), {
+    aria: 'The card these controls change',
+    key: 'kanban:pick',
+    placeholder: 'Choose a card…',
+    value: place ? place.card.id : null,
+    options: columns.map((column, index) => ({
+      group: columnName(column, index),
+      options: (column.cards || []).map((card) => ({ value: card.id, label: cardName(card) })),
+    })),
+    enabled: ctx.canFocus,
+    why: missing('velm_widget_focus'),
+    commit: (value) => ctx.focusPart(w.scene, { card: Number(value) }),
+  });
+  if (!place) {
+    hint(body, 'Double-click a card, or choose one above.');
+    return;
+  }
+
+  const id = place.card.id;
+  textField(ctx, wideRow(body, 'Words'), {
+    aria: 'Card words',
+    key: 'kanban:card-label',
+    value: place.card.label,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (label) => send({ op: 'rename_card', card: id, label }),
+  });
+  selectControl(ctx, wideRow(body, 'Column'), {
+    aria: 'The column this card is in',
+    key: 'kanban:card-column',
+    value: place.column.id,
+    options: columns.map((column, index) => ({ value: column.id, label: columnName(column, index) })),
+    enabled: can.enabled,
+    why: can.why,
+    // To the bottom of the column it is moved to — where a dropped card lands when nothing
+    // says otherwise, and where it is easiest to find again.
+    commit: (value) => {
+      const to = columns.find((column) => String(column.id) === value);
+      if (to && to.id !== place.column.id) {
+        send({ op: 'move_card', card: id, column: to.id, index: to.count || 0 });
+      }
+    },
+  });
+  const order = row(body, 'Order');
+  const count = place.column.count || 0;
+  order.append(
+    press(keyed(iconButton('Move card up', 'Move this card up', ICON_UP), 'kanban:card-up'),
+      unless(can, place.index > 0, 'Already the first card in its column'),
+      () => send({ op: 'move_card', card: id, column: place.column.id, index: place.index - 1 })),
+    press(keyed(iconButton('Move card down', 'Move this card down', ICON_DOWN), 'kanban:card-down'),
+      unless(can, place.index + 1 < count, 'Already the last card in its column'),
+      () => send({ op: 'move_card', card: id, column: place.column.id, index: place.index + 1 })),
+  );
+  actions(body).append(
+    press(keyed(textButton('Add card below', 'Add a card under this one'), 'kanban:card-add'), can,
+      () => send({ op: 'add_card', column: place.column.id, label: '', at: place.index + 1 })),
+    press(keyed(textButton('Delete card', 'Delete this card'), 'kanban:card-delete'), can,
+      () => send({ op: 'remove_card', card: id })),
+  );
+}
+
+// --- Mind map --------------------------------------------------------------------------
+
+/** `caret/model.rs`'s `layout_tag`, with the words for each. Seven: every shape it draws. */
+const MINDMAP_LAYOUTS = [
+  { value: 'tree-right', label: 'Tree, to the right' },
+  { value: 'tree-left', label: 'Tree, to the left' },
+  { value: 'tree-down', label: 'Tree, downwards' },
+  { value: 'tree-up', label: 'Tree, upwards' },
+  { value: 'balanced-horizontal', label: 'Both sides' },
+  { value: 'balanced-vertical', label: 'Above and below' },
+  { value: 'radial', label: 'Radial' },
+];
+
+const MINDMAP_LINES = [
+  { value: 'curve', label: 'Curve', hint: 'Curved branches' },
+  { value: 'elbow', label: 'Elbow', hint: 'Right-angled branches' },
+  { value: 'straight', label: 'Straight', hint: 'Straight branches' },
+];
+
+/**
+ * A node's line in the picker: indented by its depth with no-break spaces — a `<select>`
+ * drops ordinary leading spaces — and named by its words, or by what it is when it has none.
+ */
+export function nodeOptionLabel(node) {
+  const depth = Math.max(0, Math.min(12, Number(node.depth) || 0));
+  const words = typeof node.text === 'string' ? node.text.trim() : '';
+  const name = words || (depth === 0 ? '(central idea)' : '(empty idea)');
+  const folded = node.collapsed && node.children > 0 ? ' ▸' : '';
+  return '   '.repeat(depth) + name + folded;
+}
+
+/**
+ * A mind map: its layout and its lines, then the node the panel is pointed at — the caret's,
+ * one picked here, or the central idea — with its words, a child or a sibling to add, its
+ * place among its siblings, its branch, and Delete.
+ */
+function mindmapSection(ctx, body, w) {
+  const can = widgetGate(ctx, w);
+  const send = (edit) => ctx.widget(w.scene, edit);
+  const node = w.node || null;
+
+  section(body, 'Mind map');
+  selectControl(ctx, wideRow(body, 'Layout'), {
+    aria: 'Mind map layout',
+    key: 'mindmap:layout',
+    value: w.layout,
+    options: MINDMAP_LAYOUTS,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (kind) => send({ op: 'layout', kind }),
+  });
+  segmentedText(ctx, row(body, 'Lines'), {
+    aria: 'Branch lines',
+    key: 'mindmap:lines',
+    value: w.connectors,
+    options: MINDMAP_LINES,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (shape) => send({ op: 'connectors', shape }),
+  });
+
+  if (!node) return;
+
+  section(body, 'Idea');
+  const nodes = Array.isArray(w.nodes) ? w.nodes : [];
+  selectControl(ctx, wideRow(body, 'Idea'), {
+    aria: 'The idea these controls change',
+    key: 'mindmap:pick',
+    value: node.id,
+    options: nodes.map((each) => ({ value: each.id, label: nodeOptionLabel(each) })),
+    enabled: ctx.canFocus,
+    why: missing('velm_widget_focus'),
+    commit: (value) => ctx.focusPart(w.scene, { node: value }),
+  });
+  textField(ctx, wideRow(body, 'Words'), {
+    aria: 'Idea words',
+    key: 'mindmap:text',
+    value: node.text,
+    enabled: can.enabled,
+    why: can.why,
+    commit: (text) => send({ op: 'rename_node', node: node.id, text }),
+  });
+
+  actions(body).append(
+    press(keyed(textButton('Add child', 'Add an idea under this one (Tab while typing)'),
+      'mindmap:child'), can, () => send({ op: 'add_child', node: node.id, text: '' })),
+    press(keyed(textButton('Add sibling', 'Add an idea beside this one'), 'mindmap:sibling'),
+      unless(can, !node.root, 'The central idea has no siblings'),
+      () => send({ op: 'add_sibling', node: node.id, text: '' })),
+  );
+
+  const move = row(body, 'Move');
+  move.append(
+    press(keyed(iconButton('Move up', 'Before the idea above it', ICON_UP), 'mindmap:up'),
+      unless(can, node.can_up, node.root ? 'The central idea does not move' : 'Already first'),
+      () => send({ op: 'shift_node', node: node.id, by: -1 })),
+    press(keyed(iconButton('Move down', 'After the idea below it', ICON_DOWN), 'mindmap:down'),
+      unless(can, node.can_down, node.root ? 'The central idea does not move' : 'Already last'),
+      () => send({ op: 'shift_node', node: node.id, by: 1 })),
+    // Out, then in: a left chevron before a right one, as every indent pair is read.
+    press(keyed(iconButton('Outdent', 'Out one level, after its parent', ICON_LEFT),
+      'mindmap:outdent'), unless(can, node.can_outdent, 'Already as far out as it goes'),
+    () => send({ op: 'outdent', node: node.id })),
+    press(keyed(iconButton('Indent', 'Under the idea above it', ICON_RIGHT), 'mindmap:indent'),
+      unless(can, node.can_indent, 'There is no idea above it to go under'),
+      () => send({ op: 'indent', node: node.id })),
+  );
+
+  // A verb that names what it will do, rather than a pressed state: *Fold* and *Unfold* read
+  // at a glance, where a lit *Folded* has to be decoded.
+  const branch = row(body, 'Branch');
+  branch.append(press(keyed(textButton(node.collapsed ? 'Unfold' : 'Fold',
+    (node.collapsed ? 'Show' : 'Hide') + ' the ideas under it (⌥⏎ while typing)'),
+  'mindmap:fold'), unless(can, node.children > 0, 'This idea has no branch to fold'),
+  () => send({ op: 'toggle_fold', node: node.id })));
+  if (node.children > 0) {
+    branch.append(el('span', 'velm-inspect-readout', counted(node.children, 'idea', 'ideas')));
+  }
+
+  actions(body).append(press(keyed(textButton('Delete idea', 'Delete this idea and everything under it'),
+    'mindmap:delete'), unless(can, !node.root, 'A mind map’s central idea cannot be removed'),
+  () => send({ op: 'remove_node', node: node.id })));
+}
+
+// --- Chart -----------------------------------------------------------------------------
+
+/**
+ * `caret/model.rs`'s `chart_tag`, with words. `points` marks the one form that plots x/y
+ * pairs: a chart's data is one shape or the other, and the Rust refuses a change of type
+ * that would have to invent numbers or drop names — so the picker greys those before the
+ * press, with the same reason.
+ */
+const CHART_TYPES = [
+  { value: 'bar', label: 'Bars' },
+  { value: 'stacked-bar', label: 'Stacked bars' },
+  { value: 'horizontal-bar', label: 'Horizontal bars' },
+  { value: 'stacked-horizontal-bar', label: 'Stacked horizontal bars' },
+  { value: 'line', label: 'Line with points' },
+  { value: 'line-plain', label: 'Line' },
+  { value: 'area', label: 'Area' },
+  { value: 'stacked-area', label: 'Stacked area' },
+  { value: 'pie', label: 'Pie' },
+  { value: 'donut', label: 'Donut' },
+  { value: 'scatter', label: 'Scatter', points: true },
+];
+
+/** The chart types, each disabled with the reason when this chart's data cannot show it. */
+export function chartTypeOptions(shape) {
+  const points = shape === 'points';
+  return CHART_TYPES.map((type) => {
+    const fits = Boolean(type.points) === points;
+    return {
+      value: type.value,
+      label: type.label,
+      disabled: !fits,
+      title: fits ? undefined
+        : points ? 'This chart’s data is x/y points, which only a scatter can show'
+          : 'A scatter needs x/y points, and this chart’s data is named categories',
+    };
+  });
+}
+
+/** A chart: its type and gridlines, then its numbers — categories by series, or x/y points. */
+function chartSection(ctx, body, w) {
+  const can = widgetGate(ctx, w);
+  const send = (edit) => ctx.widget(w.scene, edit);
+  const data = w.data || {};
+
+  section(body, 'Chart');
+  selectControl(ctx, wideRow(body, 'Type'), {
+    aria: 'Chart type',
+    key: 'chart:type',
+    value: w.type,
+    options: chartTypeOptions(data.shape),
+    enabled: can.enabled,
+    why: can.why,
+    commit: (kind) => send({ op: 'chart_kind', kind }),
+  });
+  segmentedText(ctx, row(body, 'Gridlines'), {
+    aria: 'Gridlines',
+    key: 'chart:grid',
+    value: Boolean(w.gridlines),
+    options: [{ value: true, label: 'On' }, { value: false, label: 'Off' }],
+    enabled: can.enabled,
+    why: can.why,
+    commit: (on) => send({ op: 'gridlines', on }),
+  });
+
+  section(body, 'Data');
+  if (data.shape === 'points') {
+    pointsData(ctx, body, data, can, send);
+  } else {
+    categoryData(ctx, body, data, can, send);
+  }
+}
+
+/**
+ * A bar, line, area or pie chart's numbers, as the grid they are: a category per row, a
+ * series per column, a name field at the head of each. An empty box is **a gap** — no bar, a
+ * break in the line — which the document keeps apart from zero.
+ */
+function categoryData(ctx, body, data, can, send) {
+  const categories = Array.isArray(data.categories) ? data.categories : [];
+  const series = Array.isArray(data.series) ? data.series : [];
+  const scroll = el('div', 'velm-inspect-data');
+  const grid = el('div', 'velm-inspect-data-grid');
+  // Per chart, because the column count is the series count. Scrolls sideways past four.
+  grid.style.gridTemplateColumns =
+    'minmax(72px, 1.3fr) repeat(' + series.length + ', minmax(60px, 1fr)) var(--velm-control)';
+
+  grid.append(el('span', 'velm-inspect-data-corner', 'Category'));
+  series.forEach((one, s) => {
+    textField(ctx, grid, {
+      aria: 'Name of series ' + (s + 1),
+      key: 'chart:series:' + s,
+      value: one.name,
+      placeholder: 'Series ' + (s + 1),
+      enabled: can.enabled,
+      why: can.why,
+      commit: (name) => send({ op: 'series_name', index: s, name }),
+    });
+  });
+  grid.append(el('span'));
+
+  grid.append(el('span'));
+  series.forEach((one, s) => {
+    const cell = el('div', 'velm-inspect-data-tool');
+    cell.append(press(keyed(iconButton('Delete series ' + (s + 1), 'Delete this series', ICONS.trash),
+      'chart:series-delete:' + s), unless(can, series.length > 1, 'A chart keeps at least one series'),
+    () => send({ op: 'remove_series', index: s })));
+    grid.append(cell);
+  });
+  grid.append(el('span'));
+
+  categories.forEach((name, c) => {
+    textField(ctx, grid, {
+      aria: 'Name of category ' + (c + 1),
+      key: 'chart:category:' + c,
+      value: name,
+      placeholder: 'Category ' + (c + 1),
+      enabled: can.enabled,
+      why: can.why,
+      commit: (next) => send({ op: 'category_name', index: c, name: next }),
+    });
+    series.forEach((one, s) => {
+      const values = Array.isArray(one.values) ? one.values : [];
+      bareNumber(ctx, grid, {
+        aria: (one.name || 'Series ' + (s + 1)) + ', ' + (name || 'category ' + (c + 1)),
+        key: 'chart:value:' + s + ':' + c,
+        value: values[c],
+        placeholder: '–',
+        allowEmpty: true,
+        enabled: can.enabled,
+        why: can.why,
+        commit: (value) => send({ op: 'value', series: s, category: c, value }),
+      });
+    });
+    grid.append(press(keyed(iconButton('Delete category ' + (c + 1), 'Delete this category',
+      ICONS.trash), 'chart:category-delete:' + c),
+    unless(can, categories.length > 1, 'A chart keeps at least one category'),
+    () => send({ op: 'remove_category', index: c })));
+  });
+
+  scroll.append(grid);
+  body.append(scroll);
+  actions(body).append(
+    press(keyed(textButton('Add category', 'Add a row of numbers'), 'chart:add-category'), can,
+      () => send({ op: 'add_category', name: 'Category ' + (categories.length + 1) })),
+    press(keyed(textButton('Add series', 'Add a column of numbers'), 'chart:add-series'), can,
+      () => send({ op: 'add_series', name: 'Series ' + (series.length + 1) })),
+  );
+}
+
+/** A scatter's numbers: each series named, then its points as x and y. */
+function pointsData(ctx, body, data, can, send) {
+  const series = Array.isArray(data.series) ? data.series : [];
+  series.forEach((one, s) => {
+    const head = el('div', 'velm-inspect-item');
+    textField(ctx, head, {
+      aria: 'Name of series ' + (s + 1),
+      key: 'chart:series:' + s,
+      value: one.name,
+      placeholder: 'Series ' + (s + 1),
+      enabled: can.enabled,
+      why: can.why,
+      commit: (name) => send({ op: 'series_name', index: s, name }),
+    });
+    head.append(press(keyed(iconButton('Delete series ' + (s + 1), 'Delete this series', ICONS.trash),
+      'chart:series-delete:' + s), unless(can, series.length > 1, 'A chart keeps at least one series'),
+    () => send({ op: 'remove_series', index: s })));
+    body.append(head);
+
+    const points = Array.isArray(one.points) ? one.points : [];
+    const grid = el('div', 'velm-inspect-data-grid');
+    grid.style.gridTemplateColumns = '1fr 1fr var(--velm-control)';
+    points.forEach((point, p) => {
+      const x = Array.isArray(point) ? point[0] : null;
+      const y = Array.isArray(point) ? point[1] : null;
+      // Both halves travel together, as `Transform::Position` does: the edit is one point.
+      // The other half is read from what was drawn — a point the reader has not touched.
+      bareNumber(ctx, grid, {
+        aria: 'x of point ' + (p + 1),
+        key: 'chart:x:' + s + ':' + p,
+        value: x,
+        enabled: can.enabled,
+        why: can.why,
+        commit: (next) => send({ op: 'point', series: s, index: p, x: next, y }),
+      });
+      bareNumber(ctx, grid, {
+        aria: 'y of point ' + (p + 1),
+        key: 'chart:y:' + s + ':' + p,
+        value: y,
+        enabled: can.enabled,
+        why: can.why,
+        commit: (next) => send({ op: 'point', series: s, index: p, x, y: next }),
+      });
+      grid.append(press(keyed(iconButton('Delete point ' + (p + 1), 'Delete this point', ICONS.trash),
+        'chart:point-delete:' + s + ':' + p), can,
+      () => send({ op: 'remove_point', series: s, index: p })));
+    });
+    if (points.length) body.append(grid);
+    actions(body).append(press(keyed(textButton('Add point', 'Add a point after the last one'),
+      'chart:add-point:' + s), can, () => send({ op: 'add_point', series: s })));
+  });
+  actions(body).append(press(keyed(textButton('Add series', 'Add a series of points'),
+    'chart:add-series'), can, () => send({ op: 'add_series', name: 'Series ' + (series.length + 1) })));
+}
+
+/** The section for whichever widget the describe is about. A link card's is `linkSection`. */
+function widgetSections(ctx, body, w) {
+  if (!w || typeof w.kind !== 'string') return;
+  switch (w.kind) {
+    case 'table':
+      tableSection(ctx, body, w);
+      break;
+    case 'kanban':
+      kanbanSection(ctx, body, w);
+      break;
+    case 'mindmap':
+      mindmapSection(ctx, body, w);
+      break;
+    case 'chart':
+      chartSection(ctx, body, w);
+      break;
+    case 'unreadable':
+      // Said rather than hidden: the board draws a placeholder for a widget this build
+      // cannot read, and the panel is the one place the reason fits.
+      section(body, 'Contents');
+      hint(body, 'This build cannot read what is inside it, so it cannot be changed here: '
+        + String(w.reason || 'the contents are not in a form it knows'));
+      break;
+    default:
+      break;
+  }
 }
 
 function geometrySection(ctx, body, model) {
@@ -1303,7 +2655,7 @@ function header(ctx, body, model) {
   body.append(head);
 }
 
-function render(ctx, body, model) {
+function render(ctx, body, model, widget) {
   // Cleared with `textContent`, which drops the children and every listener on them in one
   // statement. Anything that outlives a rebuild has to live outside this element, which is
   // why the note is a sibling rather than the last row.
@@ -1321,9 +2673,12 @@ function render(ctx, body, model) {
     return;
   }
 
+  // A widget's own rows first: for a table, a kanban board, a mind map or a chart they are
+  // what the panel was opened for, and its frame's rows are the same as any item's.
+  widgetSections(ctx, body, widget);
   appearanceSection(ctx, body, model);
   textSection(ctx, body, model);
-  linkSection(ctx, body, model);
+  linkSection(ctx, body, widget);
   geometrySection(ctx, body, model);
 }
 
@@ -1333,6 +2688,41 @@ function render(ctx, body, model) {
 
 /** What the panel shows before the viewer has answered, and whenever nothing is picked. */
 const NOTHING = { count: 0, headline: 'Nothing selected' };
+
+/**
+ * A widget edit with the panel's stamp on it: `scene`, the item the section was built for.
+ * `caret/panel.rs` reads the stamp off the same JSON and refuses the edit when that item is
+ * no longer the selection. A section built with no id sends none, and the Rust then acts on
+ * whatever lone item is selected — the older, weaker rule, never a wrong one here because
+ * every describe carries its `scene`.
+ */
+export function stamped(scene, edit) {
+  return typeof scene === 'number' && Number.isFinite(scene) ? { ...edit, scene } : { ...edit };
+}
+
+const FOCUSABLE = 'button, input, select, textarea';
+
+/** How to find `node` again after a rebuild: its key, or its place among the controls. */
+function focusMarkOf(body, node) {
+  if (node.dataset && node.dataset.velmKey) return { key: node.dataset.velmKey };
+  const index = Array.from(body.querySelectorAll(FOCUSABLE)).indexOf(node);
+  return index >= 0 ? { index, tag: node.tagName } : null;
+}
+
+/** Gives focus back to the rebuilt control `mark` names, if there is one that can take it. */
+function refocus(body, mark) {
+  let target = null;
+  if (mark.key !== undefined) {
+    // Compared in JavaScript rather than spliced into a selector: a key carries a card's or
+    // an idea's id, and an id is not something to build a CSS selector out of.
+    target = Array.from(body.querySelectorAll('[data-velm-key]'))
+      .find((node) => node.dataset.velmKey === mark.key) || null;
+  } else {
+    const node = body.querySelectorAll(FOCUSABLE)[mark.index];
+    if (node && node.tagName === mark.tag) target = node;
+  }
+  if (target && !target.disabled) target.focus({ preventScroll: true });
+}
 
 /**
  * What a write verb answered.
@@ -1396,8 +2786,11 @@ export function unmountInspector() {
   // the first one's timer writing into a span that had been removed from the document.
   mounted.live = false;
   if (mounted.timer) window.clearTimeout(mounted.timer);
+  if (mounted.toastTimer) window.clearTimeout(mounted.toastTimer);
+  if (mounted.unlisten) mounted.unlisten();
   mounted.panel.remove();
   mounted.toggle.remove();
+  mounted.toast.remove();
   mounted = null;
 }
 
@@ -1428,6 +2821,14 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
 
   const canStyle = typeof mod.style_selection === 'function';
   const canTransform = typeof mod.transform_selection === 'function';
+  // The structured widgets' and link cards' verbs (`caret/panel.rs`), each optional on its
+  // own like the two above: a build with the describe but no edit draws the sections greyed,
+  // with the export's name on every control.
+  const canDescribe = typeof mod.velm_widget_describe === 'function';
+  const canWidget = typeof mod.velm_widget_edit === 'function';
+  const canFocus = typeof mod.velm_widget_focus === 'function';
+  const canLinkMode = typeof mod.velm_link_mode === 'function';
+  const canNotice = typeof mod.velm_caret_notice === 'function';
 
   const toggle = el('button', 'velm-inspect-toggle');
   toggle.type = 'button';
@@ -1447,6 +2848,13 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
   note.hidden = true;
   panel.append(body, note);
 
+  // The caret's notices — *Branch folded*, *a kanban board keeps its last column* — answer
+  // keys pressed on the board, so they cannot wait for a panel that is off by default: they
+  // get a toast of their own, outside the panel. `role="status"` is a polite live region.
+  const toast = el('div', 'velm-inspect-toast');
+  toast.setAttribute('role', 'status');
+  toast.hidden = true;
+
   const session = {
     live: true,
     open: Boolean(open),
@@ -1457,11 +2865,27 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
     noteText: '',
     /// The summary string the model was parsed from. The comparison key, never re-parsed.
     raw: null,
-    /// The summary string the DOM was *built* from. Behind `raw` while a field has focus,
-    /// which is the whole of the deferred-rebuild rule.
+    /// The summary and widget strings the DOM was *built* from (`currentKey`). Behind them
+    /// while a field has focus, which is the whole of the deferred-rebuild rule.
     built: null,
     model: NOTHING,
+    /// `velm_widget_describe`'s string and its parse: the second half of the rebuild key.
+    /// `'null'` and `null` whenever there is nothing to describe or the panel is closed.
+    widgetRaw: 'null',
+    widget: null,
     timer: null,
+    toast,
+    toastTimer: 0,
+    /// Set when the viewer threw: the poll is over, and nothing may restart it.
+    stopped: false,
+    /// A pointer went down inside the panel and has not come up: see `release`.
+    pressing: false,
+    /// The control somebody has changed and not yet committed: see `typingInside`.
+    editing: null,
+    /// Set while a press is replayed on the rebuilt panel, so the replay is not replayed.
+    replaying: false,
+    /// Takes the window-level listeners down again; `unmountInspector` calls it.
+    unlisten: null,
   };
   mounted = session;
 
@@ -1472,9 +2896,44 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
     note.hidden = !text;
   };
 
-  const focusInside = () => {
+  /**
+   * Whether the reader is part-way through changing a control in the panel — the one state a
+   * rebuild may not interrupt.
+   *
+   * ⚠ **A control with something uncommitted in it defers the rebuild; a focused one does
+   * not.** The rule exists so that a rebuild does not replace the `<input>` somebody's
+   * fingers are in. Deferring for any focused control — which is what a click leaves behind
+   * in Chrome — kept the panel showing the old state after every press until focus happened
+   * to leave it: *Add row* added a row the panel did not show. Deferring for any focused
+   * *field* did the same after Enter: a card's words committed and the card picker went on
+   * naming the card by its old words until the reader clicked away. So the panel tracks the
+   * change instead (`mark`, below): an `input` or a composition marks the control, and its
+   * commit — Enter, Escape, `change`, leaving it — clears the mark. `draw` hands focus back
+   * to the rebuilt control, so a reader who pressed Enter in X is still in X.
+   */
+  const typingInside = () => {
     const active = document.activeElement;
-    return Boolean(active) && body.contains(active);
+    return Boolean(active) && active === session.editing && body.contains(active);
+  };
+
+  /// The next tick now rather than in 150ms: after a press, the panel shows the press.
+  const soon = () => {
+    if (!session.live || session.stopped) return;
+    window.clearTimeout(session.timer);
+    session.timer = window.setTimeout(tick, 0);
+  };
+
+  const showNotice = (text) => {
+    toast.textContent = text;
+    toast.hidden = false;
+    // Restart the entrance for a second notice in a row, as status.js's toast does.
+    toast.style.animation = 'none';
+    void toast.offsetWidth;
+    toast.style.animation = '';
+    window.clearTimeout(session.toastTimer);
+    session.toastTimer = window.setTimeout(() => {
+      toast.hidden = true;
+    }, NOTICE_MS);
   };
 
   /**
@@ -1492,11 +2951,13 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
     } catch (error) {
       setNote('That edit could not be applied: ' + String(error));
       session.built = null;
+      soon();
       return;
     }
     const answer = readReply(result);
-    // A reason nobody is shown is a reason nobody has.
-    setNote(answer.reason);
+    // A reason nobody is shown is a reason nobody has. The widget verbs answer in clauses —
+    // *a table keeps at least one row* — so the first letter is raised for the note.
+    setNote(capitalised(answer.reason));
     // ⚠ **Rebuilt after every write, refused or not.** `Ok(0)` — a legitimate no-op — answers
     // with the same empty string a successful edit does, so the panel cannot tell from the
     // reply whether the number it is showing is the number the document now holds. Forcing
@@ -1505,6 +2966,7 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
     // guard still applies, so a field the reader is still in is not yanked out from under
     // them.
     session.built = null;
+    soon();
   };
 
   const ctx = {
@@ -1529,6 +2991,39 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
       if (!canTransform) return;
       call('transform_selection', JSON.stringify(edit));
     },
+    canWidget,
+    canFocus,
+    canLinkMode,
+    /// Rebuild from the model at the next tick: for a control whose own value was refused
+    /// before it was sent, so it shows the document again rather than the typo.
+    redraw: () => {
+      session.built = null;
+      soon();
+    },
+    /// One `WidgetEdit`, stamped with the item the section was built for. `panel.rs` refuses
+    /// it when that is no longer the selection.
+    widget: (scene, edit) => {
+      if (!canWidget) return;
+      call('velm_widget_edit', JSON.stringify(stamped(scene, edit)));
+    },
+    /// Points the per-field controls at a cell, card or idea: `{cell:[r,c]}`, `{card:id}`,
+    /// `{node:key}` — `caret/model.rs`'s `part_json` names.
+    focusPart: (scene, part) => {
+      if (!canFocus) return;
+      let found = false;
+      try {
+        found = Boolean(mod.velm_widget_focus(JSON.stringify(stamped(scene, { part }))));
+      } catch (error) {
+        setNote('That could not be chosen: ' + String(error));
+      }
+      if (!found) setNote('That is no longer there to choose: the selection or the widget changed.');
+      session.built = null;
+      soon();
+    },
+    linkMode: (mode) => {
+      if (!canLinkMode) return;
+      call('velm_link_mode', mode);
+    },
   };
 
   // ⚠ **The lock rides on `style_selection`, and there is deliberately no second door.**
@@ -1536,9 +3031,45 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
   // locked items — because it is the way out. A separate `lock_selection` export would be a
   // second answer to one question, which is feedback 40's shape.
 
+  /**
+   * Re-reads `velm_widget_describe` — only while the panel is open and the selection could be
+   * a widget or a link card (`mayDescribe`, for its cost). Answers whether the reading
+   * changed; a busy viewer keeps the last one, as the summary's `busy` does.
+   */
+  const readWidget = () => {
+    let key = 'null';
+    let model = null;
+    if (canDescribe && session.open && mayDescribe(session.model)) {
+      let raw = null;
+      try {
+        raw = mod.velm_widget_describe();
+      } catch (error) {
+        raw = null;
+      }
+      const reading = readWidgetReply(raw);
+      if (reading.busy) return false;
+      key = reading.key;
+      model = reading.model;
+    }
+    if (key === session.widgetRaw) return false;
+    session.widgetRaw = key;
+    session.widget = model;
+    return true;
+  };
+
+  /// What the DOM is built from: the summary and the widget's reading, both.
+  const currentKey = () => session.raw + '\u0001' + session.widgetRaw;
+
   const draw = () => {
-    session.built = session.raw;
-    render(ctx, body, session.model);
+    // Which control had focus, so the rebuilt one can have it back — by its key, or failing
+    // that by its place among the panel's controls. A keyboard reader pressing *Add row* five
+    // times should not have to tab back to it after each.
+    const active = document.activeElement;
+    const restore = active && active !== body && body.contains(active)
+      ? focusMarkOf(body, active) : null;
+    session.built = currentKey();
+    render(ctx, body, session.model, session.widget);
+    if (restore) refocus(body, restore);
   };
 
   const setOpen = (next) => {
@@ -1548,13 +3079,21 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
     // Rebuilt on the way in rather than kept warm while hidden: a hidden panel that keeps
     // re-rendering is the idle cost the Agent Canvas's own `is_empty()` early-out exists to
     // refuse, and the state it would be preserving is a form nobody is looking at.
-    if (session.open) draw();
+    if (session.open) {
+      readWidget();
+      draw();
+    }
   };
   toggle.addEventListener('click', () => setOpen(!session.open));
   setOpen(session.open);
 
-  const tick = () => {
-    if (!session.live) return;
+  /**
+   * Reads the summary, then the widget's description, into the session — the DOM is `draw`'s.
+   * Answers `'ok'`; `'busy'` when a frame held the viewer, and the last readings stand; or
+   * `'stopped'` once the viewer has thrown.
+   */
+  const readAll = () => {
+    if (session.stopped) return 'stopped';
     let raw;
     try {
       raw = mod.selection_summary();
@@ -1563,7 +3102,8 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
       // poisons it — so asking again every 150ms for the life of the tab is noise on a page
       // that has already said everything it can. `chrome.js`'s sync tick does the same.
       setNote('The viewer stopped answering: ' + String(error));
-      return;
+      session.stopped = true;
+      return 'stopped';
     }
 
     let key = null;
@@ -1586,8 +3126,7 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
         // A frame holds the viewer borrowed. Keep the last reading rather than blanking it —
         // a panel that empties for one tick in the middle of a gesture is worse than one that
         // is 150ms stale, and it is the same rule `chrome.js` applies to the zoom readout.
-        session.timer = window.setTimeout(tick, POLL_MS);
-        return;
+        return 'busy';
       }
       if (text === 'none' || text === '') {
         key = 'none';
@@ -1610,10 +3149,7 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
       // panel would blank itself for one tick every time a poll landed mid-render, which
       // reads as flicker rather than as an answer. Keeping the last reading is the same rule
       // `chrome.js` applies to the zoom readout, and the same one `busy` gets above.
-      if (model && typeof model.count !== 'number') {
-        session.timer = window.setTimeout(tick, POLL_MS);
-        return;
-      }
+      if (model && typeof model.count !== 'number') return 'busy';
     }
 
     if (key !== null && key !== session.raw) {
@@ -1622,14 +3158,168 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
       // A new summary is a new situation, so a stale refusal goes with it.
       setNote('');
     }
+    // The widget's reading, after the summary it is gated on. A changed widget is a new
+    // situation too — the caret typed into it, or a collaborator changed it.
+    if (readWidget()) setNote('');
+    return 'ok';
+  };
+
+  const tick = () => {
+    if (!session.live) return;
+    const reading = readAll();
+    if (reading === 'stopped') return;
+    if (reading === 'busy') {
+      session.timer = window.setTimeout(tick, POLL_MS);
+      return;
+    }
+
+    if (canNotice) {
+      let notice = '';
+      try {
+        notice = String(mod.velm_caret_notice() || '');
+      } catch (error) {
+        notice = '';
+      }
+      if (notice) showNotice(capitalised(notice));
+    }
 
     // ⚠ **The model is updated above whatever happens; only the DOM write waits.** That split
     // is what makes the commit stamp honest: a field that has been focused for ten seconds
     // still gets to ask what the selection is *now*, and drop an edit aimed at what it was.
-    if (session.open && session.raw !== session.built && !focusInside()) draw();
+    if (session.open && currentKey() !== session.built && !typingInside() && !session.pressing) {
+      draw();
+    }
 
     session.timer = window.setTimeout(tick, POLL_MS);
   };
+
+  // --- The three rules that keep a press on the control it was aimed at --------------------
+
+  /// Marks the control somebody is changing; `typingInside` defers the rebuild while it is
+  /// focused. A colour swatch is marked when it is opened: its picker is a window the page
+  /// does not see, and a rebuild under it would take the swatch it answers to away.
+  const mark = (event) => {
+    const target = event.target;
+    if (target instanceof Element && body.contains(target)) session.editing = target;
+  };
+  /// Its commit — or its abandonment — clears the mark, and the next tick may rebuild.
+  ///
+  /// Not a `focusout` the *page* had, though: the window losing focus — to the swatch's own
+  /// picker, or to another application — blurs the control too, and the control is still the
+  /// one being changed when the reader comes back.
+  const settleEditing = (event) => {
+    if (event.target !== session.editing) return;
+    if (event.type === 'focusout' && !document.hasFocus()) return;
+    session.editing = null;
+    soon();
+  };
+  body.addEventListener('input', mark, true);
+  body.addEventListener('compositionstart', mark, true);
+  body.addEventListener('click', (event) => {
+    if (event.target instanceof HTMLInputElement && event.target.type === 'color') mark(event);
+  }, true);
+  // Bubbling, so the control's own listener — the commit — has run first.
+  body.addEventListener('change', settleEditing);
+  body.addEventListener('focusout', settleEditing);
+  body.addEventListener('keydown', (event) => {
+    if ((event.key === 'Enter' && !event.isComposing) || event.key === 'Escape') {
+      settleEditing(event);
+    }
+  });
+
+  // ⚠ **No rebuild under a held pointer.** A press is two events: the control that took the
+  // `pointerdown` must still be in the document at `pointerup`, or the browser sends the
+  // `click` to whatever is there instead — and a rebuild in between puts a *new* button
+  // there. It happened on the commonest path through the panel: words typed into a field,
+  // then a button pressed. The press takes focus, the field commits on blur, the commit
+  // changes the board, and the next tick — a few milliseconds later, well inside a human
+  // click — rebuilt the panel under the pointer and the press went nowhere. A synthesised
+  // click is too quick to show it; a hand is not. The rebuild waits for the release
+  // instead, and is asked for straight after it: a `setTimeout` from `pointerup` runs after
+  // the `click` the same release dispatches.
+  //
+  // Released on a `<select>`'s `change` as well, because its list is a native window that
+  // eats the `pointerup`; and on any pointer seen with no button down, for the list closed
+  // with Escape, which sends neither. **Only a select's**: a text field's `change` is the
+  // commit its blur makes *during* the press — the very event this rule exists to wait out.
+  const release = () => {
+    if (!session.pressing) return;
+    session.pressing = false;
+    soon();
+  };
+  panel.addEventListener('pointerdown', () => {
+    session.pressing = true;
+  }, true);
+  panel.addEventListener('pointermove', (event) => {
+    if (event.buttons === 0) release();
+  });
+  panel.addEventListener('change', (event) => {
+    if (event.target instanceof HTMLSelectElement) release();
+  }, true);
+  window.addEventListener('pointerup', release, true);
+  window.addEventListener('pointercancel', release, true);
+  window.addEventListener('blur', release);
+  session.unlisten = () => {
+    window.removeEventListener('pointerup', release, true);
+    window.removeEventListener('pointercancel', release, true);
+    window.removeEventListener('blur', release);
+  };
+
+  /// The keyed control `key` names, in the panel as it is drawn now.
+  const findKeyed = (key) => Array.from(body.querySelectorAll('[data-velm-key]'))
+    .find((node) => node.dataset.velmKey === key) || null;
+
+  /**
+   * ⚠ **A press on a panel drawn from an older board is replayed on the panel drawn from this
+   * one.** A section's controls hold what they act on — *this card is third in To do* — from
+   * the reading they were built from, and the rule above means the reading can be a press
+   * old. The board may have moved on since: the commit of the field just left, or a
+   * collaborator's edit while a field was being typed in. Acting on the old reading moved a
+   * card *up* back into the column it had just left; measured in Chrome 158.
+   *
+   * So a press on a keyed control first reads the board afresh. When the panel is behind, it
+   * is rebuilt and the press is handed to the control with the same key — the same verb on
+   * the same card, column or cell, computed from what the board holds now. A control the
+   * rebuilt panel does not have, or greys, takes nothing: the reader sees the fresh panel and
+   * chooses again. Text fields are not replayed; see `docs/embed/vf2.md` for the one race
+   * that leaves.
+   */
+  const replayFresh = (event, control, act) => {
+    if (session.replaying || !session.open || !body.contains(control)) return;
+    if (readAll() !== 'ok' || currentKey() === session.built) return;
+    event.stopPropagation();
+    event.preventDefault();
+    const key = control.dataset.velmKey;
+    draw();
+    const fresh = findKeyed(key);
+    if (!fresh || fresh.disabled) return;
+    session.replaying = true;
+    try {
+      act(fresh);
+    } finally {
+      session.replaying = false;
+    }
+  };
+  body.addEventListener('click', (event) => {
+    const control = event.target instanceof Element
+      ? event.target.closest('button[data-velm-key]') : null;
+    if (!control) return;
+    replayFresh(event, control, (fresh) => {
+      if (fresh instanceof HTMLButtonElement) fresh.click();
+    });
+  }, true);
+  body.addEventListener('change', (event) => {
+    const control = event.target;
+    if (!(control instanceof HTMLSelectElement) || !control.dataset.velmKey) return;
+    const value = control.value;
+    replayFresh(event, control, (fresh) => {
+      if (!(fresh instanceof HTMLSelectElement)) return;
+      const option = Array.from(fresh.options).find((choice) => choice.value === value);
+      if (!option || option.disabled) return;
+      fresh.value = value;
+      fresh.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  }, true);
 
   // ⚠ Scheduled, not called. `chrome.js` pays for this exact line: calling the first tick
   // here runs it before the panel is in the document, so a throw on that tick left no panel
@@ -1643,5 +3333,6 @@ export function mountInspector(mod, { canvas, open = false } = {}) {
   // rather than the panel floating over a list of boards.
   canvas.insertAdjacentElement('afterend', panel);
   canvas.insertAdjacentElement('afterend', toggle);
+  canvas.insertAdjacentElement('afterend', toast);
   return panel;
 }

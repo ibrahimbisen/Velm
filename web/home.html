@@ -1,6 +1,13 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-velm-theme="light">
 <meta charset="utf-8">
+<!-- Inside a host application (`?embed=1`) this public page is never the destination: the
+     library is. Forwarded before anything is drawn, keeping the query (`api`, `board`). -->
+<script>
+  if (new URLSearchParams(location.search).get('embed') === '1') {
+    location.replace('boards.html' + location.search);
+  }
+</script>
 <!-- ⚠ No `user-scalable=no`. `index.html` suppresses browser zoom because the board handles
      its own pinch and a page zoom on top of it fights the camera. This page is a document:
      pinching it to read is the browser doing its job. -->
@@ -78,16 +85,16 @@
   ══════════════════════════════════════════════════════════════════════════════════════
 -->
 
+<link rel="stylesheet" href="tokens.css">
 <style>
   /* ════════════════════════════════════════════════════════════════════════════════════
-     The palette is `crates/vellum-ui/src/theme.rs`'s, under theme.rs's own role names, so
-     this page and the board it opens are one interface.
+     Every colour comes from `tokens.css` (the one file in web/ that spells a colour), read
+     through the role names below so the rules keep reading by role. The accent is Velm's own
+     teal (`--velm-brand`): this is Velm's page, not a host's.
 
-     ⚠ **Light only, and the missing `prefers-color-scheme` block is the point.**
-     `ThemePreference::resolve` answers `Light` whatever it is asked — *"i want only light
-     mode"* — so a page that flipped to dark would not match the board it opens. The dark
-     tokens exist in `theme.rs`, are tested, and are unreachable there too. Adding a dark
-     block here would make this the only surface in the product that has one.
+     ⚠ **Pinned light** (`<html data-velm-theme="light">`): the hero board below is drawn by
+     this file's own 2D-canvas code in the light board's colours, so a dark page around it
+     would frame a light board in a dark room.
 
      ⚠ **This design draws its structure with a hairline where other designs use a shadow**
      (`docs/05-design-language.md` §2), and the light ramp's steps are 8/255 apart: the gaps
@@ -96,12 +103,12 @@
      only radius past 6px. No gradients, no purple, no emoji, no drop shadows on cards.
      ════════════════════════════════════════════════════════════════════════════════════ */
   :root {
-    --surface: #FCFDFE;        /* BONE   — a panel, a card, the header */
-    --page: #F7F9FA;           /* MILK   — the ground behind panels */
-    --canvas: #F2F2F2;         /* PAPER  — the board's own colour. The stage wears it */
-    --raised: #EBEEF0;         /* PEARL  — a well, a keycap */
-    --line: #E5EAED;           /* FROST  — every hairline on this page */
-    --ink: #1A1D1F;            /* INK */
+    --surface: var(--velm-surface);         /* a panel, a card, the header */
+    --page: var(--velm-bg);                 /* the ground behind panels */
+    --canvas: var(--velm-board);            /* the board's own colour. The stage wears it */
+    --raised: var(--velm-well);             /* a well, a keycap */
+    --line: var(--velm-border-strong);      /* every hairline on this page */
+    --ink: var(--velm-text);
 
     /* ⚠ **Two muted greys, and the split is measured rather than stylistic.**
        Measured against this page's ground `#F7F9FA`:
@@ -113,21 +120,21 @@
        kept under its right name and is used for **non-text marks only** — today, the
        footer's separator dots and nothing else. Shipping a 3.7:1 paragraph to honour a hex
        would be a legibility bug chosen on purpose. */
-    --muted: #5C656B;          /* INK_MUTED — every paragraph, fine print included */
-    --faint: #7A8186;          /* non-text marks only */
+    --muted: var(--velm-text-muted);        /* every paragraph, fine print included */
+    --faint: var(--velm-text-dim);          /* non-text marks only */
 
-    --hover: #DCEBEF;          /* Palette::hover */
-    --pressed: #D0E6EC;        /* Palette::pressed */
+    --hover: var(--velm-hover);
+    --pressed: var(--velm-pressed);
 
-    --accent: #00A38C;         /* SIGNAL_TEAL — the one accent, chosen by the user */
-    --on-accent: #1A1D1F;      /* charcoal on the teal is 5.3:1; white on it is 3.2:1 */
-    --accent-soft: #CAEBE7;    /* mix(BONE, teal, 20) */
-    --on-accent-soft: #0C675B; /* 6.4:1 on the page — accented *text* is this, never the
+    --accent: var(--velm-brand);            /* SIGNAL_TEAL — Velm's own, on Velm's own page */
+    --on-accent: var(--velm-on-brand);      /* charcoal on the teal is 5.3:1; white is 3.2:1 */
+    --accent-soft: var(--velm-brand-soft);
+    --on-accent-soft: var(--velm-brand-text); /* 6.4:1 on the page — accented *text* is this, never the
                                   teal itself, which measures 3.1:1 */
     /* ⚠ The focus ring is the accent and not the chrome's MONITOR_CYAN. That cyan measures
        1.6:1 against this ground, which is not a ring anybody can see; the teal is 3.1:1,
        over WCAG's 3:1 floor for a non-text indicator. */
-    --focus: #00A38C;
+    --focus: var(--velm-brand);
 
     --r-small: 4px;            /* radius::SMALL  — a button, a row */
     --r-medium: 5px;           /* radius::MEDIUM — a card */
@@ -428,7 +435,7 @@
     padding: 6px;
     background: var(--surface);
     border-radius: var(--r-float);
-    box-shadow: 0 2px 8px rgba(26, 29, 31, 0.16);
+    box-shadow: 0 0 0 1px var(--velm-edge), var(--velm-shadow-float);
   }
   .bar button {
     appearance: none;
@@ -448,10 +455,10 @@
     width: 20px; height: 20px;
     border-radius: 50%;
     /* A hairline of the ink at 12%, so a pale swatch still has an edge on a white bar. */
-    box-shadow: inset 0 0 0 1px rgba(26, 29, 31, 0.12);
+    box-shadow: inset 0 0 0 1px var(--velm-border-strong);
   }
   .bar button[aria-pressed="true"] .disc {
-    box-shadow: inset 0 0 0 1px rgba(26, 29, 31, 0.12), 0 0 0 2px var(--accent);
+    box-shadow: inset 0 0 0 1px var(--velm-border-strong), 0 0 0 2px var(--accent);
   }
   .bar .sep { width: 1px; height: 20px; background: var(--line); }
   .bar svg { width: 18px; height: 18px; }
@@ -499,7 +506,7 @@
     bottom: clamp(10px, 2vw, 20px);
     margin: 0;
     padding: 7px 11px;
-    background: rgba(252, 253, 254, 0.94);
+    background: color-mix(in srgb, var(--velm-surface) 94%, transparent);
     border: 1px solid var(--line);
     border-radius: var(--r-small);
     font-size: 13px;
@@ -786,8 +793,8 @@
       <!-- Inline rather than a mask, because two colours is the whole idea of the mark:
            four corner brackets, one of them accented. -->
       <svg viewBox="0 0 48 48" fill="none" aria-hidden="true" focusable="false">
-        <path d="M8 20V8h12" stroke="#00A38C" stroke-width="2.5" stroke-linecap="square"/>
-        <path d="M28 8h12v12M40 28v12H28M20 40H8V28" stroke="#1A1D1F" stroke-width="2.5" stroke-linecap="square"/>
+        <path d="M8 20V8h12" style="stroke: var(--accent)" stroke-width="2.5" stroke-linecap="square"/>
+        <path d="M28 8h12v12M40 28v12H28M20 40H8V28" style="stroke: var(--ink)" stroke-width="2.5" stroke-linecap="square"/>
       </svg>
       velm
     </a>
