@@ -923,7 +923,7 @@ impl Accounts {
                 // will not read, a directory where a file should be — none of those is
                 // evidence that nobody has set this server up, and treating them as such
                 // offers the owner account to whoever asks next.
-                eprintln!(
+                elog!(
                     "velmd: {} could not be read: {} — sign-in is refused until this is fixed. \
                      The bearer token is unaffected.",
                     printable(&self.log.display().to_string()),
@@ -963,7 +963,7 @@ impl Accounts {
             // file is the gate, and degrading a gate to its default means opening it.
             //
             // The count is safe to print; the lines are not, and are not.
-            eprintln!(
+            elog!(
                 "velmd: {} has {damaged} line(s) that did not parse — sign-in is refused \
                  until this is fixed. The last line is the usual damage after a crash, and \
                  removing it by hand is the repair. The bearer token is unaffected.",
@@ -1749,7 +1749,7 @@ impl Accounts {
         };
         if let Err(error) = self.append(&record) {
             // The path and the reason, never the record: it holds the hash.
-            eprintln!(
+            elog!(
                 "velmd: could not record an account in {}: {}",
                 printable(&self.log.display().to_string()),
                 printable(&error.to_string())
@@ -1837,7 +1837,7 @@ impl Accounts {
         };
         if let Err(error) = self.append(&record) {
             // The path and the reason, never the record: it holds the code.
-            eprintln!(
+            elog!(
                 "velmd: could not record an invite code in {}: {}",
                 printable(&self.log.display().to_string()),
                 printable(&error.to_string())
@@ -1887,7 +1887,7 @@ impl Accounts {
             ..Record::default()
         };
         if let Err(error) = self.append(&record) {
-            eprintln!(
+            elog!(
                 "velmd: could not record an invite change in {}: {}",
                 printable(&self.log.display().to_string()),
                 printable(&error.to_string())
@@ -1995,7 +1995,7 @@ impl Accounts {
             ..Record::default()
         };
         if let Err(error) = self.append(&record) {
-            eprintln!(
+            elog!(
                 "velmd: could not record who may see {} in {}: {}",
                 printable(board),
                 printable(&self.log.display().to_string()),
@@ -2059,7 +2059,7 @@ impl Accounts {
             ..Record::default()
         };
         if let Err(error) = self.append(&record) {
-            eprintln!(
+            elog!(
                 "velmd: could not record an account change in {}: {}",
                 printable(&self.log.display().to_string()),
                 printable(&error.to_string())
@@ -2317,7 +2317,7 @@ pub fn claim_board(server: &Server, board: &str, caller: &Caller) {
     };
     let Ok(mut accounts) = server.accounts.lock() else { return };
     if let Err(error) = accounts.claim(board, &identity.username) {
-        eprintln!(
+        elog!(
             "velmd: could not record who owns {}: {}",
             printable(board),
             printable(&error.to_string())
@@ -2549,7 +2549,7 @@ pub fn sign_in(
     body: &[u8],
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     // ⚠ **The CSRF check, and it is first.** See [`sent_as_json`]: without it a plain HTML
     // form on any page the owner visits can reach this route, because `enctype="text/plain"`
     // can be made to spell valid JSON. 415 rather than 400, because the request was
@@ -2583,7 +2583,7 @@ pub fn sign_in(
     match outcome {
         Outcome::SignedIn { id, identity } => {
             // The username, through `printable`, and nothing else. Never the id.
-            eprintln!("velmd: {} signed in", printable(&identity.username));
+            elog!("velmd: {} signed in", printable(&identity.username));
             respond_with(stream, 204, "text/plain", b"", origin, &[cookie(Some(&id), wire.secure)])
         }
         // One sentence for a wrong password and for a username that does not exist — see
@@ -2623,7 +2623,7 @@ pub fn sign_out(
     headers: &BTreeMap<String, String>,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let wire = wire_of(headers, stream, server.config.behind_https);
     if let Some(presented) = session_cookie(headers) {
         let mut accounts =
@@ -2646,7 +2646,7 @@ pub fn whoami(
     headers: &BTreeMap<String, String>,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     match identity(server, headers) {
         Some(identity) => {
             let body = format!(
@@ -2691,7 +2691,7 @@ pub fn create_account(
     body: &[u8],
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     // ⚠ **The CSRF check, and it is first.** See [`sent_as_json`]: without it a plain HTML
     // form on any page the owner visits can reach this route, because `enctype="text/plain"`
     // can be made to spell valid JSON. 415 rather than 400, because the request was
@@ -2744,7 +2744,7 @@ pub fn create_invite(
     _body: &[u8],
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     if !sent_as_json(headers) {
         return respond_with(stream, 415, "text/plain", b"send application/json\n", origin, &[]);
     }
@@ -2761,7 +2761,7 @@ pub fn create_invite(
     if matches!(change, Change::Minted { .. }) {
         // ⚠ The minter's username, and **never the code**. A code in a log line is a code in
         // whatever collects that log.
-        eprintln!("velmd: {} made an invite code", printable(&caller.username));
+        elog!("velmd: {} made an invite code", printable(&caller.username));
     }
     answer_change(stream, change, origin)
 }
@@ -2772,7 +2772,7 @@ pub fn list_invites(
     headers: &BTreeMap<String, String>,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let Some(caller) = identity(server, headers) else {
         return respond_with(stream, 401, "text/plain", b"not signed in\n", origin, &[]);
     };
@@ -2810,7 +2810,7 @@ pub fn revoke_invite(
     code: &str,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let Some(caller) = identity(server, headers) else {
         return respond_with(stream, 401, "text/plain", b"not signed in\n", origin, &[]);
     };
@@ -2833,7 +2833,7 @@ pub fn share_board(
     body: &[u8],
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     if !sent_as_json(headers) {
         return respond_with(stream, 415, "text/plain", b"send application/json\n", origin, &[]);
     }
@@ -2874,7 +2874,7 @@ pub fn unshare_board(
     username: &str,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let Some(caller) = identity(server, headers) else {
         return respond_with(stream, 401, "text/plain", b"not signed in\n", origin, &[]);
     };
@@ -2897,7 +2897,7 @@ pub fn list_accounts(
     headers: &BTreeMap<String, String>,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let Some(caller) = identity(server, headers) else {
         return respond_with(stream, 401, "text/plain", b"not signed in\n", origin, &[]);
     };
@@ -2973,7 +2973,7 @@ fn invite_rows(accounts: &Accounts, now: u64) -> String {
 /// what an ordinary session gets. The sign-in page prints whichever matches the state of its
 /// checkbox and does no arithmetic to get either, so changing a number here cannot leave a
 /// client quietly stating the old one.
-fn signed_out_body(setup: bool) -> String {
+pub(crate) fn signed_out_body(setup: bool) -> String {
     format!(
         "{{\"setup\":{setup},\"session_days\":{},\"idle_hours\":{}}}",
         SESSION_MAX.as_secs() / 86_400,
@@ -3005,7 +3005,7 @@ fn answer_change(
 ) -> anyhow::Result<()> {
     match change {
         Change::Made(identity) => {
-            eprintln!("velmd: account {} created", printable(&identity.username));
+            elog!("velmd: account {} created", printable(&identity.username));
             let body = format!(
                 "{{\"username\":{},\"admin\":{}}}",
                 json_string(&identity.username),

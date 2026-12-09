@@ -264,7 +264,7 @@ enum Outcome {
 /// directory, the board lock and the CORS origin — and threading three arguments through
 /// would let a future caller pass a lock that guards something else.
 pub fn handle(server: &Server, id: &str, body: &[u8], stream: &TcpStream) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
 
     let Some((encoded, delta)) = split_frame(body) else {
         return respond(stream, 400, "text/plain", b"that is not a sync frame\n", origin);
@@ -279,7 +279,7 @@ pub fn handle(server: &Server, id: &str, body: &[u8], stream: &TcpStream) -> any
     // failure is worth counting. It is: the symptom of a client stuck here is the entire board
     // on the wire every poll, and without this line there is nothing that says why.
     let since = Version::decode(encoded).unwrap_or_else(|error| {
-        eprintln!(
+        elog!(
             "velmd: sync {}: a {} byte version vector did not decode ({error}); \
              answering as though this client had seen nothing",
             short(id),
@@ -321,7 +321,7 @@ fn sync_one(data: &Path, id: &str, since: &Version, delta: &[u8]) -> anyhow::Res
         return Ok(Outcome::NoSuchBoard);
     };
     let mut db = BoardDb::open(&path)?;
-    let Some(mut board) = db.load()? else {
+    let Some(board) = db.load()? else {
         return Ok(Outcome::Unsaved);
     };
 
@@ -332,25 +332,62 @@ fn sync_one(data: &Path, id: &str, since: &Version, delta: &[u8]) -> anyhow::Res
     if !delta.is_empty() {
         before_the_web(&mut db, &board)?;
 
-        if let Err(error) = board.apply(delta) {
-            // Logged with the error and answered without it. `serve.rs` already prints the
-            // error behind a 500 the same way, and this request is authenticated — but the
-            // client is told only that its bytes were refused, because the shape of a parser's
-            // complaint is a description of the parser.
-            eprintln!(
-                "velmd: sync {}: a {} byte delta did not apply: {error}",
+        // `crdt().import` rather than `Board::apply`, which is the same import with its status
+        // thrown away — and the status is the one place a change that could not be applied
+        // shows up at all.
+        let status = match board.crdt().import(delta) {
+            Ok(status) => status,
+            Err(error) => {
+                // Logged with the error and answered without it. `serve.rs` already prints the
+                // error behind a 500 the same way, and this request is authenticated — but the
+                // client is told only that its bytes were refused, because the shape of a
+                // parser's complaint is a description of the parser.
+                elog!(
+                    "velmd: sync {}: a {} byte delta did not apply: {error}",
+                    short(id),
+                    delta.len()
+                );
+                return Ok(Outcome::Rejected("that delta did not apply to this board\n"));
+            }
+        };
+        // ⚠ **A change whose history this board lacks is kept pending, and Loro still answers
+        // Ok.** Nothing in it is saved. The reply is unchanged on purpose: its version vector
+        // leaves those changes out, which is exactly what a client that exports since the
+        // server's last version (the web client, the agent tools) needs to send them again
+        // with the history they hang on. Logged, because otherwise nothing would ever say it
+        // happened — it is how the schema-stamp loss (`vellum_store::BoardDb::load`) went
+        // unseen.
+        if status
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.iter().any(|(_, (start, end))| end > start))
+        {
+            elog!(
+                "velmd: sync {}: part of a {} byte delta depends on changes this board does not \
+                 have; it was not applied, and the reply's version leaves it out",
                 short(id),
                 delta.len()
             );
-            return Ok(Outcome::Rejected("that delta did not apply to this board\n"));
         }
 
         if let Err(error) = readable_afterwards(&board) {
-            eprintln!("velmd: sync {}: refusing to save an unreadable board: {error}", short(id));
+            elog!("velmd: sync {}: refusing to save an unreadable board: {error}", short(id));
             return Ok(Outcome::Rejected("that delta would leave this board unreadable\n"));
         }
 
-        db.save(&board)?;
+        // ⚠ **Automatic restore points, on the desktop's schedule** — without them a board
+        // edited only in a tab never gains history. Only after a save that wrote, so a point is
+        // never taken of a board that did not change, and a failure is logged rather than
+        // answered: the edit itself is already committed, and a 500 would make the client
+        // resend a change that has landed.
+        if db.save(&board)?
+            && let Err(error) = crate::history::automatic_point(&mut db, &board)
+        {
+            elog!(
+                "velmd: sync {}: the automatic restore point was not taken: {error:#}",
+                short(id)
+            );
+        }
         // Explicit rather than left to `Drop`, which discards the result: this is the one
         // place in the server that has just written to an irreplaceable board, and a failure
         // to record the session as closed means the next open reports a crash. Reporting it
@@ -384,7 +421,16 @@ pub(crate) fn before_the_web(db: &mut BoardDb, board: &Board) -> anyhow::Result<
         .iter()
         .any(|point| point.label.as_deref() == Some(BEFORE_THE_WEB));
     if !taken {
-        db.create_restore_point(board, BEFORE_THE_WEB)?;
+        // Through `history::labelled_point`, not `create_restore_point` alone: when the newest
+        // point already holds this exact state — the desktop's last automatic point, usually —
+        // the store hands that one back instead of a copy, and it must then be given this label
+        // or the state before the web is pruned with the next twenty automatic points.
+        //
+        // One edge stays: if that newest point already carries *another* label, it keeps it
+        // (it is permanent either way), this label is not recorded, and the next change takes
+        // a point labelled "before the first change" of a state one change later. That costs
+        // one extra permanent point, once.
+        crate::history::labelled_point(db, board, BEFORE_THE_WEB)?;
     }
     Ok(())
 }

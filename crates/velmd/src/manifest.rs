@@ -63,12 +63,12 @@ pub fn write(data: &Path, out: &Path) -> anyhow::Result<()> {
     // requirement above is what makes that safe — it cannot be pointed at a `.vellum`.
     std::fs::write(out, json)?;
 
-    println!(
+    out!(
         "{boards} boards, {} files, {:.1} GB, fingerprinted",
         manifest.entries.len(),
         bytes as f64 / 1_000_000_000.0
     );
-    println!("manifest written to {}", out.display());
+    out!("manifest written to {}", out.display());
     Ok(())
 }
 

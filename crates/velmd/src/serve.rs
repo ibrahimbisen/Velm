@@ -1,7 +1,7 @@
 //! The board server.
 //!
 //! ⚠ **It said "the read-only board server" for as long as it was one, and kept saying it
-//! through `/sync` and three more.** Four routes write now. What is still true — and is the
+//! through `/sync` and three more.** A dozen routes write now. What is still true — and is the
 //! sentence the old title was reaching for — is that **none of them can destroy a board**;
 //! that is stated properly under RULE ZERO below rather than compressed into a title that
 //! goes stale the next time a verb is added.
@@ -13,7 +13,7 @@
 //!
 //! # 🛑 RULE ZERO
 //!
-//! **Nothing here removes a file, and nothing here can destroy a board.** Five routes write,
+//! **Nothing here removes a file, and nothing here can destroy a board.** These routes write,
 //! and each is safe for its own reason rather than by a shared rule:
 //!
 //! - `POST /api/v1/boards/{id}/sync` **merges** a Loro update, so it can add and cannot
@@ -29,9 +29,24 @@
 //! - `POST /api/v1/blobs/{hash}` stores a picture under **a name that is a function of its
 //!   own content**, so the only file it can land on is one holding identical bytes, and every
 //!   path that could touch that one declines. See `blobs.rs` for the argument in full.
+//!   `POST /api/v1/archives` (a Miro backup) and `GET /api/v1/link-preview` (a card's
+//!   pictures, sidecar only) store into the same content-addressed store the same way;
+//!   `archives.rs` also keeps its own list, `archives.json`.
+//! - `POST /api/v1/boards/{id}/duplicate` **creates** a new board, claimed with `create_new`
+//!   like the two above, and copies into it with SQLite's `VACUUM INTO`, which refuses a
+//!   target that holds anything. The original is only read.
+//! - `POST /api/v1/boards/{id}/history` adds a **restore point** inside the board's own file;
+//!   `/sync` adds automatic ones on the desktop's schedule. Neither touches the document.
+//! - `POST /api/v1/library` rewrites the **filing** (`library.json`: folders, stars, Recently
+//!   deleted), never a board.
+//! - `POST /api/v1/boards/{id}/purge` and `/api/v1/library/empty-trash` **append a line** to
+//!   `purged.log`, which hides a board from every list for good — and keeps its file. Deleting
+//!   a board for real would need RULE ZERO itself to change. See `library_api.rs`.
+//! - `POST /api/v1/shutdown` (sidecar only) stops the server the same orderly way a signal
+//!   does: every board write in flight finishes first.
 //!
-//! There is no `DELETE` and no route that can remove anything, and `tests/rule_zero.rs` greps
-//! this file along with the rest of the crate for any call that could unlink or move one.
+//! There is no route that can remove anything, and `tests/rule_zero.rs` greps this file along
+//! with the rest of the crate for any call that could unlink or move one.
 //!
 //! But read-only in the HTTP sense is not the whole promise, and this is the part worth
 //! being precise about: [`vellum_store::BoardDb::open`] **is not a read-only open**. It runs
@@ -63,8 +78,10 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crate::{accounts, blobs, library_api, manage, paste, sync};
+use crate::lifecycle::{self, Fatal, Shutdown, say};
+use crate::{accounts, archives, blobs, history, library_api, manage, paste, sync};
 use vellum_store::{BlobStore, BoardDb, Hash, list_boards};
 
 /// How many connections are served at once.
@@ -91,13 +108,37 @@ const MAX_HEAD: usize = 16 * 1024;
 /// none of it gets as far as the gate.
 const HEAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a stop waits for the requests already running to finish.
+///
+/// Open Bot Code waits eight seconds after asking before it kills the process, so the drain
+/// and the lock hand-over after it ([`LOCK_GRACE`]) together stay under that.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// How long a stop then waits for the board lock, after the drain.
+const LOCK_GRACE: Duration = Duration::from_millis(1500);
+
+/// The shortest token sidecar mode accepts. Open Bot Code sends 64 hex characters; 32 is the
+/// floor below which a token stops being a secret worth the name.
+pub const MIN_SIDECAR_TOKEN: usize = 32;
+
 pub struct Config {
     pub data: PathBuf,
     pub blobs: PathBuf,
     pub web: Option<PathBuf>,
     pub addr: SocketAddr,
     pub token: Option<String>,
-    pub app_origin: Option<String>,
+    /// The browser origins allowed to call this server from another origin, matched exactly
+    /// against a request's `Origin` header.
+    ///
+    /// ⚠ **A list, and the answer names one of them — never `*` and never the list.** CORS
+    /// allows exactly one origin in `Access-Control-Allow-Origin`, so the one the request came
+    /// from is echoed when it is on the list and nothing is sent when it is not. Open Bot Code
+    /// needs several at once: its packaged Electron app, its Tauri app on macOS and on Windows
+    /// (which serialise their origins differently), and a development server.
+    ///
+    /// `null` is never accepted, whatever is configured: it is the origin of a sandboxed
+    /// iframe, a `data:` URL and a file, so allowing it allows every one of them.
+    pub app_origins: Vec<String>,
     /// Whether this server is reached over HTTPS, stated rather than guessed.
     ///
     /// ⚠ **It used to be inferred from a forwarding header, and that fails permissively on the
@@ -113,6 +154,33 @@ pub struct Config {
     /// `--behind-https`, and the hosting instructions say to. Loopback development needs
     /// nothing, because a cookie without `Secure` is correct there.
     pub behind_https: bool,
+    /// Create `data` and `blobs` when they are missing. Set by `--data-dir`, where velmd owns
+    /// the layout; never by `--data`, where a typo must fail rather than become an empty
+    /// library somewhere unexpected.
+    pub create_folders: bool,
+    /// Running as another program's child. See [`Sidecar`].
+    pub sidecar: Option<Sidecar>,
+    /// Stop when this process ends (`--parent-pid`).
+    pub parent_pid: Option<u32>,
+}
+
+/// What changes when `velmd` runs inside another program (`velmd serve --sidecar`).
+///
+/// Open Bot Code starts it with a fresh random token and port, reads one JSON line from
+/// stdout to learn the port, and expects it to stop when Open Bot Code does. So, in this mode:
+///
+/// - stdout carries the ready, error and stopped lines and nothing else (`lifecycle::say`);
+/// - the bearer token is required for **every** `/api/v1/` route except health, with no
+///   loopback exemption, and accounts, sessions, invites and sharing are off;
+/// - only loopback is bound, and a request whose `Host` is not this loopback address and port
+///   is refused, which is what stops a DNS-rebinding page from reaching it by a name;
+/// - stdin reaching end-of-file stops the server (unless `watch_stdin` is off), and so does
+///   the parent process ending;
+/// - `POST /api/v1/shutdown` stops it.
+#[derive(Debug, Clone)]
+pub struct Sidecar {
+    /// Stop when stdin reaches end-of-file. On unless `--no-stdin-watch`.
+    pub watch_stdin: bool,
 }
 
 /// Everything a request handler needs, shared across connection threads.
@@ -132,58 +200,231 @@ pub(crate) struct Server {
     /// neither has a cookie jar — so requiring a session would break sync on the user's Mac
     /// silently, which is the one way this change could cost them work.
     pub(crate) accounts: Mutex<crate::accounts::Accounts>,
+    /// The server's own small records beside the boards — `library.json` and
+    /// `archives.json`. Each is read, changed and written back whole, so two requests changing
+    /// one must take turns or the second silently undoes the first. Also held by a stop, so the
+    /// process never ends half way through writing one.
+    pub(crate) records: Mutex<()>,
+    /// The one switch every way of stopping pulls. See `lifecycle::Shutdown`.
+    pub(crate) shutdown: Arc<Shutdown>,
+    /// Each board's search index, kept between queries. See `search.rs`.
+    pub(crate) search: Mutex<crate::search::Cache>,
+    /// The shaper and the font database board exports are made with, built on the first
+    /// export. See `export.rs`.
+    pub(crate) export: crate::export::Kit,
+    /// Where the listener is, once it exists.
+    pub(crate) bound: Option<SocketAddr>,
 }
 
-pub fn run(config: Config) -> anyhow::Result<()> {
-    anyhow::ensure!(config.data.is_dir(), "{} is not a directory", config.data.display());
+thread_local! {
+    /// Which of `Config::app_origins` the request on this thread came from, if any.
+    ///
+    /// A thread-local for the reason [`HEAD_ONLY`] is one: every response in this program goes
+    /// through `respond`, which must echo the request's own origin, and threading it through
+    /// the forty call sites would be forty chances to forget. One connection is one thread.
+    static ORIGIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+impl Server {
+    pub(crate) fn new(config: Config) -> Self {
+        let accounts = Mutex::new(crate::accounts::Accounts::open(&config.data));
+        Self {
+            config,
+            boards: Mutex::new(()),
+            accounts,
+            records: Mutex::new(()),
+            shutdown: Shutdown::new(),
+            search: Mutex::new(crate::search::Cache::default()),
+            export: crate::export::Kit::new(),
+            bound: None,
+        }
+    }
+
+    /// Whether this server runs inside another program. See [`Sidecar`].
+    pub(crate) fn sidecar(&self) -> bool {
+        self.config.sidecar.is_some()
+    }
+
+    /// The port the listener really has — `--port 0` asks the system to choose one.
+    pub(crate) fn bound_port(&self) -> u16 {
+        self.bound.map_or(self.config.addr.port(), |bound| bound.port())
+    }
+
+    /// The allowed origin the request on this thread came from, for the CORS headers.
+    ///
+    /// `None` when it sent no `Origin`, or one that is not on the list — and then no CORS
+    /// header is sent at all, which is how a browser is told no.
+    pub(crate) fn origin(&self) -> Option<&str> {
+        let at = ORIGIN.with(std::cell::Cell::get)?;
+        self.config.app_origins.get(at).map(String::as_str)
+    }
+}
+
+/// Which configured origin a request's `Origin` header names, exactly. `null` never matches.
+fn matching_origin(allowed: &[String], sent: Option<&String>) -> Option<usize> {
+    let sent = sent?.trim();
+    if sent.is_empty() || sent == "null" {
+        return None;
+    }
+    allowed.iter().position(|origin| origin == sent)
+}
+
+/// Whether `origin` is something a browser could send as an `Origin` header: a scheme, `://`,
+/// a host and perhaps a port — no path, no query, no trailing slash, no whitespace. Checked at
+/// start-up so a typo fails loudly instead of quietly matching nothing.
+pub fn valid_origin(origin: &str) -> Result<(), String> {
+    if origin == "null" || origin == "*" {
+        return Err(format!("{origin:?} is not allowed as an app origin: it would admit any page"));
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return Err(format!("{origin:?} is not an origin: expected scheme://host[:port]"));
+    };
+    let scheme_ok = scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_ok {
+        return Err(format!("{origin:?} has no valid scheme"));
+    }
+    if rest.is_empty()
+        || rest.chars().any(|c| matches!(c, '/' | '?' | '#' | '@') || !c.is_ascii_graphic())
+    {
+        return Err(format!(
+            "{origin:?} is not an origin: it must be exactly scheme://host[:port], with no path \
+             or trailing slash"
+        ));
+    }
+    if origin.chars().any(|c| c.is_ascii_uppercase()) {
+        return Err(format!(
+            "{origin:?} has capital letters, which no browser sends in an Origin header"
+        ));
+    }
+    Ok(())
+}
+
+/// Runs the server until something asks it to stop.
+///
+/// The order is the contract with a host that reads stdout:
+///
+/// 1. arguments that cannot work are refused (`Fatal::usage`);
+/// 2. the boards folder is locked, so a second `velmd` over it is refused (`Fatal::locked`);
+/// 3. the port is bound (`Fatal::startup`, or `port-unavailable` for a port that is taken);
+/// 4. in sidecar mode the ready line is printed — and not before the listener exists, so a
+///    host that connects the moment it reads the line is never refused;
+/// 5. requests are answered until a stop is asked for;
+/// 6. the running requests are given [`DRAIN`] to finish, the board lock and the records lock
+///    are taken so no write is cut in half, and the stopped line is printed.
+pub fn run(config: Config) -> Result<(), Fatal> {
+    // Before any other thread exists: on Unix the signal mask is inherited by every thread
+    // started afterwards, which is the whole mechanism. See `lifecycle::watch_signals`.
+    let shutdown = Shutdown::new();
+    lifecycle::watch_signals(Arc::clone(&shutdown))
+        .map_err(|error| Fatal::startup(format!("cannot watch for signals: {error}")))?;
+
     // Both, because `BlobStore::open` creates a staging directory inside whatever it is
     // given — so a `--blobs` pointed at the live store writes into it on the first request,
-    // and the first version checked only `--data`.
-    refuse_live_data(&[&config.data, &config.blobs])?;
-    check_exposure(&config)?;
+    // and the first version checked only `--data`. And before anything is created, so a
+    // `--data-dir` aimed at the desktop's folder creates nothing inside it.
+    refuse_live_data(&[&config.data, &config.blobs]).map_err(|e| Fatal::usage(format!("{e:#}")))?;
+    if config.create_folders {
+        for folder in [&config.data, &config.blobs] {
+            std::fs::create_dir_all(folder).map_err(|error| {
+                Fatal::startup(format!("cannot create {}: {error}", folder.display()))
+            })?;
+        }
+    }
+    if !config.data.is_dir() {
+        return Err(Fatal::usage(format!("{} is not a directory", config.data.display())));
+    }
+    check_exposure(&config).map_err(|e| Fatal::usage(format!("{e:#}")))?;
+    // Held until `run` returns, which is the end of the process: the operating system lets
+    // go of it however the process ends, so a crash leaves nothing locked.
+    let lock = lifecycle::lock_data(&config.data)?;
 
-    let listener = TcpListener::bind(config.addr)
-        .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", config.addr))?;
+    let listener = TcpListener::bind(config.addr).map_err(|error| {
+        let taken = matches!(
+            error.kind(),
+            std::io::ErrorKind::AddrInUse
+                | std::io::ErrorKind::AddrNotAvailable
+                | std::io::ErrorKind::PermissionDenied
+        );
+        let message = format!("cannot listen on {}: {error}", config.addr);
+        if taken && config.addr.port() != 0 {
+            Fatal { code: "port-unavailable", ..Fatal::startup(message) }
+        } else {
+            Fatal::startup(message)
+        }
+    })?;
     let actual = listener.local_addr().unwrap_or(config.addr);
 
-    let boards = list_boards(&config.data).unwrap_or_default();
-    println!(
-        "velmd {} ({}) — serving {} board(s)",
+    let purged = library_api::purged(&config.data);
+    let boards = list_boards(&config.data)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|index| library_api::stem_of(&index.path).is_none_or(|id| !purged.contains(id)))
+        .count();
+    say(format_args!(
+        "velmd {} ({}) — serving {boards} board(s){}",
         env!("CARGO_PKG_VERSION"),
         &env!("VELM_GIT_SHA")[..7.min(env!("VELM_GIT_SHA").len())],
-        boards.len(),
-    );
-    println!("  data    {}", config.data.display());
-    println!("  blobs   {}", config.blobs.display());
+        if config.sidecar.is_some() { " as a sidecar" } else { "" },
+    ));
+    say(format_args!("  data    {}", config.data.display()));
+    say(format_args!("  blobs   {}", config.blobs.display()));
+    say(format_args!("  lock    {}", lock.path().display()));
     match &config.web {
-        Some(dir) => println!("  client  {}", dir.display()),
-        None => println!("  client  (not served — pass --web web/dist)"),
+        Some(dir) => say(format_args!("  client  {}", dir.display())),
+        None => say("  client  (not served — pass --web web/dist)"),
     }
-    println!(
+    say(format_args!(
         "  auth    {}",
         if config.token.is_some() { "bearer token required" } else { "none (loopback only)" }
-    );
-    println!("  http://{actual}/");
-    println!();
+    ));
+    if !config.app_origins.is_empty() {
+        say(format_args!("  origins {}", config.app_origins.join(", ")));
+    }
+    say(format_args!("  http://{actual}/"));
+    say("");
     // ⚠ The second half of this used to read "and no route can change a board". That stopped
     // being true the moment `/sync` landed, and a banner that overstates what a program will
     // not do is worse than no banner: it is the `locked: false` trap printed to a terminal.
-    println!("This program never removes a file.");
-    println!("Three routes change what is on disk and none of them can destroy a board.");
-    println!("`POST /sync` only ever *merges* — a Loro update cannot remove what it did not");
-    println!("add, and a labelled restore point is taken before the first change any board");
-    println!("ever receives from the web. `POST /api/v1/import` and `POST /api/v1/boards`");
-    println!("only ever *create*, at a name nothing was using, claimed exclusively so the");
-    println!("kernel refuses rather than this program having to remember. A board's name is");
-    println!("changed inside the document; no file is ever renamed.");
-    println!("It does open boards with SQLite, which writes a -wal sidecar: point --data at");
-    println!("a copy, never at the directory the desktop app is using.");
+    say("This program never removes a file.");
+    say("Several routes change what is on disk and none of them can destroy a board.");
+    say("`POST /sync` only ever *merges* — a Loro update cannot remove what it did not");
+    say("add, and a labelled restore point is taken before the first change any board");
+    say("ever receives from the web. Import, create and duplicate only ever *create*, at a");
+    say("name nothing was using, claimed exclusively so the kernel refuses rather than this");
+    say("program having to remember. A board's name is changed inside the document; no file");
+    say("is ever renamed, and a board deleted permanently is hidden, not removed.");
+    say("It does open boards with SQLite, which writes a -wal sidecar: point --data at");
+    say("a copy, never at the directory the desktop app is using.");
 
-    let accounts = Mutex::new(crate::accounts::Accounts::open(&config.data));
-    let server = Arc::new(Server { config, boards: Mutex::new(()), accounts });
+    let mut server = Server::new(config);
+    server.shutdown = Arc::clone(&shutdown);
+    server.bound = Some(actual);
+    let server = Arc::new(server);
     let live = Arc::new(AtomicUsize::new(0));
 
-    for stream in listener.incoming() {
+    let stopped_early = shutdown.wake_at(actual);
+    if let Some(sidecar) = &server.config.sidecar
+        && sidecar.watch_stdin
+    {
+        lifecycle::watch_stdin(Arc::clone(&shutdown))
+            .map_err(|error| Fatal::startup(format!("cannot watch stdin: {error}")))?;
+    }
+    if server.config.parent_pid.is_some() || server.sidecar() {
+        lifecycle::watch_parent(server.config.parent_pid, Arc::clone(&shutdown))
+            .map_err(|error| Fatal::startup(format!("cannot watch the parent process: {error}")))?;
+    }
+    if server.sidecar() {
+        lifecycle::emit(&lifecycle::ready_line(actual.port()));
+    }
+
+    let incoming = if stopped_early { None } else { Some(listener.incoming()) };
+    for stream in incoming.into_iter().flatten() {
+        // Checked first, so the connection `Shutdown::request` opens to wake this loop is
+        // dropped unanswered rather than served.
+        if shutdown.requested() {
+            break;
+        }
         let Ok(stream) = stream else { continue };
         if live.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
             // Refused rather than queued. A queue that grows without bound is the same
@@ -205,7 +446,61 @@ pub fn run(config: Config) -> anyhow::Result<()> {
             live.fetch_sub(1, Ordering::Relaxed);
         });
     }
+    // Nothing new is accepted from here: the listener is closed, so a connection now is
+    // refused by the operating system rather than left waiting for an answer.
+    drop(listener);
+    finish(&server, &live, &shutdown);
+    drop(lock);
     Ok(())
+}
+
+/// The end of a stop: drain, take the locks, report.
+///
+/// ⚠ **What "flushes all boards" means here, precisely.** velmd keeps no board in memory
+/// between requests: every request that changes a board opens it, commits one SQLite
+/// transaction (`synchronous=FULL`) and closes it before it answers. So there is nothing to
+/// write at the end. What a stop must not do is end the process *during* one of those
+/// transactions — SQLite would roll it back on the next open, which is safe but loses an edit
+/// the client was never told about. Waiting for the running requests, then holding the board
+/// lock and the records lock while the process ends, closes that window.
+fn finish(server: &Server, live: &AtomicUsize, shutdown: &Shutdown) {
+    let began = Instant::now();
+    let drained_by = began + DRAIN;
+    while live.load(Ordering::SeqCst) > 0 && Instant::now() < drained_by {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let unfinished = live.load(Ordering::SeqCst);
+    let held_by = Instant::now() + LOCK_GRACE;
+    let boards = lifecycle::hold_until(&server.boards, held_by);
+    let records = lifecycle::hold_until(&server.records, held_by);
+    let accounts = lifecycle::hold_until(&server.accounts, held_by);
+    if unfinished > 0 {
+        elog!(
+            "velmd: {unfinished} request(s) still running after {}s; stopping anyway",
+            DRAIN.as_secs()
+        );
+    }
+    if boards.is_none() || records.is_none() || accounts.is_none() {
+        elog!(
+            "velmd: a write was still running when the stop ran out of time; SQLite rolls an \
+             unfinished transaction back on the next open, so no board is damaged, but that \
+             request's change was not kept"
+        );
+    }
+    say(format_args!(
+        "velmd: stopped ({}) after {} ms",
+        shutdown.reason(),
+        began.elapsed().as_millis()
+    ));
+    if server.sidecar() {
+        lifecycle::emit(&lifecycle::stopped_line(shutdown.reason()));
+    }
+    shutdown.finish();
+    // The guards are dropped only now, as `run` returns and the process ends: nothing may
+    // start a board write between the stopped line and the exit.
+    std::mem::forget(boards);
+    std::mem::forget(records);
+    std::mem::forget(accounts);
 }
 
 /// Refuse to open the directory the desktop app is using.
@@ -222,10 +517,17 @@ fn refuse_live_data(paths: &[&Path]) -> anyhow::Result<()> {
         // was disabled in exactly the deployment it was written for. It also degraded to
         // *allow* when either `canonicalize` failed, which is the wrong direction for a guard
         // whose failure costs a board.
+        //
+        // The desktop app's folder is `<data dir>/Vellum` on every platform
+        // (`vellum-app`'s `data_directory`): `~/Library/Application Support/Vellum` on macOS,
+        // `%APPDATA%\Vellum` — `…\AppData\Roaming\Vellum` — on Windows, and
+        // `~/.local/share/Vellum` on Linux. Compared without case, because the file systems
+        // the first two live on ignore it and a path typed by hand may not match it.
         let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let text = full.to_string_lossy();
-        let live = text.contains("Application Support/Vellum")
-            || text.contains("Application Support\\Vellum");
+        let text = full.to_string_lossy().to_lowercase().replace('\\', "/");
+        let live = ["application support/vellum", "appdata/roaming/vellum", ".local/share/vellum"]
+            .iter()
+            .any(|shape| text.contains(shape));
         anyhow::ensure!(
             !live,
             "{} is inside the desktop app's own data directory.\n\
@@ -307,6 +609,28 @@ fn serve_one(server: &Server, stream: TcpStream) {
         let _ = respond(&stream, 400, "text/plain", b"bad request\n", None);
         return;
     };
+    ORIGIN.with(|slot| {
+        slot.set(matching_origin(&server.config.app_origins, headers.get("origin")));
+    });
+    CORS_CONFIGURED.with(|slot| slot.set(!server.config.app_origins.is_empty()));
+    let origin = server.origin();
+
+    // ⚠ **The DNS-rebinding guard, and it runs before anything else is answered.** A page on
+    // any website can make its own name resolve to 127.0.0.1 and then fetch this port as
+    // *its own origin* — no CORS, because to the browser it is the same site. The token
+    // still stands in its way, but health and the bundle are ungated, and the token is the
+    // only thing between that page and every board. A sidecar is only ever reached as
+    // `127.0.0.1`, `localhost` or `[::1]` with its own port, so any other `Host` is refused.
+    if server.sidecar() && !own_host(headers.get("host"), server.bound_port()) {
+        let _ = respond(
+            &stream,
+            421,
+            "text/plain",
+            b"this server answers only to its own loopback address\n",
+            origin,
+        );
+        return;
+    }
 
     // ⚠ **A tokenless server must not answer a request that came through a proxy.**
     //
@@ -325,7 +649,7 @@ fn serve_one(server: &Server, stream: TcpStream) {
     // blessed. A header can be forged — but only by someone already able to reach a loopback
     // socket, who has this person's machine and does not need to.
     if server.config.token.is_none() && proxied(&headers) {
-        eprintln!(
+        elog!(
             "velmd: refusing a forwarded request: this server has no VELMD_TOKEN set.\n\
              It is bound to a loopback address, which needs no token — but something is \
              forwarding requests to it from elsewhere, which means the boards behind it are \
@@ -342,13 +666,29 @@ fn serve_one(server: &Server, stream: TcpStream) {
         return;
     }
 
-    let origin = server.config.app_origin.clone();
     // A browser sends a preflight before a cross-origin request carrying an
     // `Authorization` header. Answered before the token is checked, deliberately: a
     // preflight never carries the token, so checking first would make every cross-origin
     // request fail at the door with a message nobody can see.
+    //
+    // `Access-Control-Max-Age` is sent with it, so a client making a request a second does
+    // not double its round trips; ten minutes is the most Chromium honours anyway.
+    //
+    // A Chromium that applies Private Network Access to the page asks, in the preflight,
+    // whether this loopback server agrees to be reached from it
+    // (`Access-Control-Request-Private-Network: true`), and refuses the request unless the
+    // answer says so. The agreement is given to a configured app origin only — the origin the
+    // CORS headers already let read every answer — so it opens nothing they did not.
     if method == "OPTIONS" {
-        let _ = respond(&stream, 204, "text/plain", b"", origin.as_deref());
+        let mut extra = Vec::new();
+        if origin.is_some() {
+            extra.push("Access-Control-Max-Age: 600".to_owned());
+            let asks = headers.get("access-control-request-private-network");
+            if asks.is_some_and(|value| value.trim().eq_ignore_ascii_case("true")) {
+                extra.push("Access-Control-Allow-Private-Network: true".to_owned());
+            }
+        }
+        let _ = respond_with(&stream, 204, "text/plain", b"", origin, &extra);
         return;
     }
     // `HEAD` is a `GET` with the body suppressed, which is what every uptime monitor and
@@ -369,7 +709,7 @@ fn serve_one(server: &Server, stream: TcpStream) {
             405,
             "text/plain",
             b"this server answers GET, POST and DELETE\n",
-            origin.as_deref(),
+            origin,
         );
         return;
     }
@@ -385,12 +725,20 @@ fn serve_one(server: &Server, stream: TcpStream) {
         // ⚠ `sha` is the commit of the **running process**, stamped at build time by
         // `build.rs`. It is here so a deploy can verify what it actually restarted rather
         // than reporting `git rev-parse HEAD` — the checkout, which is not the same claim.
+        //
+        // `pid`, `mode` and `api` are for a host that owns the process: the pid it started,
+        // whether it is talking to the sidecar it started rather than something else on that
+        // port, and which routes exist (`lifecycle::API`).
         let body = format!(
-            "{{\"velmd\":\"{}\",\"sha\":\"{}\",\"ok\":true}}",
+            "{{\"velmd\":\"{}\",\"sha\":\"{}\",\"ok\":true,\"pid\":{},\"mode\":\"{}\",\
+             \"api\":{}}}",
             env!("CARGO_PKG_VERSION"),
             env!("VELM_GIT_SHA"),
+            std::process::id(),
+            if server.sidecar() { "sidecar" } else { "server" },
+            lifecycle::API,
         );
-        let _ = respond(&stream, 200, "application/json", body.as_bytes(), origin.as_deref());
+        let _ = respond(&stream, 200, "application/json", body.as_bytes(), origin);
         return;
     }
 
@@ -424,9 +772,16 @@ fn serve_one(server: &Server, stream: TcpStream) {
     // starts answering 401 the moment the first account is made, so `$VELMD_TOKEN` is what
     // that machine keeps using. `accounts::configured` fails **closed** on a poisoned lock,
     // because its `false` is the answer that opens the boards.
-    let gated = server.config.token.is_some() || accounts::configured(server);
+    //
+    // ⚠ **Sidecar mode has one way in, and it is the token.** No account, no session cookie,
+    // no carve-out: the only program that should ever reach a sidecar is the one that started
+    // it and handed its own window the token, and every exemption below exists for a stranger
+    // arriving at a public server — which a sidecar never has.
+    let sidecar = server.sidecar();
+    let gated = sidecar || server.config.token.is_some() || accounts::configured(server);
     let caller = match &server.config.token {
         Some(expected) if authorised(&headers, query, expected) => Some(accounts::Caller::Token),
+        _ if sidecar => None,
         _ => accounts::identity(server, &headers).map(accounts::Caller::Account),
     };
     // ⚠ **The account-creation carve-out, and it is a condition rather than a path.** Making
@@ -457,13 +812,51 @@ fn serve_one(server: &Server, stream: TcpStream) {
     // `accounts::is_exempt_from_the_bearer_gate`: that function is by path, and a path
     // exemption would take `GET /api/v1/accounts` out of the gate with it.
     let creating_an_account = method == "POST" && accounts::is_accounts(path);
-    if needs_token(path)
-        && !accounts::is_exempt_from_the_bearer_gate(path)
-        && !creating_an_account
-        && gated
-        && caller.is_none()
-    {
-        let _ = respond(&stream, 401, "text/plain", b"sign in, or send a bearer token\n", origin.as_deref());
+    let exempt =
+        !sidecar && (accounts::is_exempt_from_the_bearer_gate(path) || creating_an_account);
+    // In sidecar mode the client's render report is gated too: it is the one unauthenticated
+    // write to this process's output, and nothing but the host's own window has a reason to
+    // send one.
+    let behind_the_gate = needs_token(path) || (sidecar && path == "/velm-report");
+    if behind_the_gate && !exempt && gated && caller.is_none() {
+        let _ = respond(&stream, 401, "text/plain", b"sign in, or send a bearer token\n", origin);
+        return;
+    }
+
+    // Accounts are off in sidecar mode. `whoami` answers exactly what a token caller with no
+    // session is told on a server — signed out, and no setup to offer — so the client draws
+    // no account interface; everything else about accounts is refused outright.
+    if sidecar && is_account_route(path) {
+        let _ = if accounts::is_whoami(path) && matches!(method.as_str(), "GET" | "HEAD") {
+            let body = accounts::signed_out_body(false);
+            respond(&stream, 401, "application/json", body.as_bytes(), origin)
+        } else {
+            respond(
+                &stream,
+                403,
+                "text/plain",
+                b"accounts are off: this velmd runs inside another app, and its token is the \
+                  only way in\n",
+                origin,
+            )
+        };
+        return;
+    }
+
+    // The host's way to stop its sidecar without a signal, which Windows does not have.
+    // Answered before the stop is asked for, so the caller hears yes before the listener
+    // closes; the drain then waits for this connection like any other.
+    if path == lifecycle::SHUTDOWN_PATH {
+        let _ = if !sidecar {
+            respond(&stream, 404, "text/plain", b"not found\n", origin)
+        } else if method != "POST" {
+            respond(&stream, 405, "text/plain", b"stopping is a POST\n", origin)
+        } else {
+            let answered =
+                respond(&stream, 202, "application/json", b"{\"stopping\":true}", origin);
+            server.shutdown.request("shutdown-route");
+            answered
+        };
         return;
     }
 
@@ -494,7 +887,7 @@ fn serve_one(server: &Server, stream: TcpStream) {
             } else {
                 // 404 rather than 403, the same answer and the same sentence every read route
                 // gives: a different answer here would tell a stranger the board exists.
-                respond(&stream, 404, "text/plain", b"no such board\n", origin.as_deref())
+                respond(&stream, 404, "text/plain", b"no such board\n", origin)
             }
         } else {
             respond(
@@ -502,12 +895,12 @@ fn serve_one(server: &Server, stream: TcpStream) {
                 405,
                 "text/plain",
                 b"DELETE answers signing out, revoking an invite code, and unsharing a board\n",
-                origin.as_deref(),
+                origin,
             )
         };
         if let Err(error) = answered {
-            eprintln!("velmd: {}: {error:#}", printable(path));
-            let _ = respond(&stream, 500, "text/plain", b"something went wrong\n", origin.as_deref());
+            elog!("velmd: {}: {error:#}", printable(path));
+            let _ = respond(&stream, 500, "text/plain", b"something went wrong\n", origin);
         }
         return;
     }
@@ -547,6 +940,24 @@ fn serve_one(server: &Server, stream: TcpStream) {
             /// The desktop's filing — which boards are starred, which folder each is in, and
             /// what is in Recently deleted. The same path `GET` reports it from.
             Filing,
+            /// A labelled restore point of a board as it is now. See `history.rs`.
+            History(&'a str),
+            /// Deleting a board from Recently deleted for good — which hides it, because
+            /// nothing here removes a file. See `library_api::purge`.
+            Purge(&'a str),
+            /// The same, for everything in Recently deleted at once.
+            EmptyTrash,
+            /// A full copy of a board, history and restore points included.
+            Duplicate(&'a str),
+            /// A Miro backup (`.rtb`), streamed into the blob store. Like `Blob`, it reads its
+            /// own body: one archive can be a hundred megabytes.
+            Archive,
+            /// A Miro clipboard payload turned into a board that is never saved, answered as
+            /// its snapshot bytes for the tab to paste. See `paste::convert`.
+            Convert,
+            /// What a clipboard payload is, and the name of the board it came from when a
+            /// held backup says. Read-only. See `paste::peek`.
+            Peek,
         }
         // ⚠ Signing out is a **DELETE**, and it is answered before the POST block below,
         // because a session that could only be ended by a POST would be one a browser's own
@@ -556,6 +967,22 @@ fn serve_one(server: &Server, stream: TcpStream) {
             Some(Post::Sync(id))
         } else if paste::is_import(path) {
             Some(Post::Import)
+        } else if paste::is_convert(path) {
+            Some(Post::Convert)
+        } else if paste::is_peek(path) {
+            Some(Post::Peek)
+        } else if archives::is_archives(path) {
+            Some(Post::Archive)
+        } else if let Some(id) =
+            history::target(path).and_then(|(id, point)| point.is_none().then_some(id))
+        {
+            Some(Post::History(id))
+        } else if let Some(id) = library_api::purge_target(path) {
+            Some(Post::Purge(id))
+        } else if library_api::is_empty_trash(path) {
+            Some(Post::EmptyTrash)
+        } else if let Some(id) = manage::duplicate_target(path) {
+            Some(Post::Duplicate(id))
         } else if manage::is_create(path) {
             Some(Post::Create)
         } else if accounts::is_session(path) {
@@ -585,11 +1012,12 @@ fn serve_one(server: &Server, stream: TcpStream) {
                 &stream,
                 405,
                 "text/plain",
-                b"POST answers a board's sync route, the importer, making or naming a board, \
-                  sharing one, signing in, making an account, minting an invite code, storing \
-                  a picture, asking which pictures are missing, and storing the desktop's \
-                  filing\n",
-                origin.as_deref(),
+                b"POST answers a board's sync route, the importer and its converter, making, \
+                  naming, duplicating or deleting a board, a board's restore points, sharing \
+                  one, signing in, making an account, minting an invite code, storing a picture \
+                  or a Miro backup, asking which pictures are missing, storing the desktop's \
+                  filing, emptying Recently deleted, and stopping a sidecar\n",
+                origin,
             );
             return;
         };
@@ -606,6 +1034,12 @@ fn serve_one(server: &Server, stream: TcpStream) {
                 accounts::content_length(&headers)
             }
             Post::Create | Post::Rename(_) => manage::content_length(&headers),
+            // Each of these carries `{}` or one short label; a JSON body still, so a plain
+            // form on another page cannot forge one (the argument `library_api` makes).
+            Post::History(_) | Post::Purge(_) | Post::EmptyTrash | Post::Duplicate(_) => {
+                library_api::small_json_length(&headers)
+            }
+            Post::Archive => archives::upload_length(&headers),
             // ⚠ **The upload's is the only one that can answer 415**, and that is the
             // cross-site forgery defence rather than pedantry: `application/octet-stream` is
             // off the CORS safelist, so a plain form on a page the owner visits cannot forge
@@ -617,7 +1051,9 @@ fn serve_one(server: &Server, stream: TcpStream) {
             // cap that fits a board's *name* would refuse a library of six. Its own sentence,
             // for the reason the comment above this match gives.
             Post::Filing => library_api::content_length(&headers),
-            Post::Sync(_) | Post::Import => sync::content_length(&headers),
+            Post::Sync(_) | Post::Import | Post::Convert | Post::Peek => {
+                sync::content_length(&headers)
+            }
         } {
             Ok(length) => length,
             Err(refusal) => {
@@ -626,7 +1062,7 @@ fn serve_one(server: &Server, stream: TcpStream) {
                     refusal.status,
                     "text/plain",
                     refusal.message.as_bytes(),
-                    origin.as_deref(),
+                    origin,
                 );
                 return;
             }
@@ -650,9 +1086,20 @@ fn serve_one(server: &Server, stream: TcpStream) {
         if let Post::Blob(hash) = &post {
             let answered = blobs::upload(server, hash, &leftover, length, &stream);
             if let Err(error) = answered {
-                eprintln!("velmd: {}: {error:#}", printable(path));
+                elog!("velmd: {}: {error:#}", printable(path));
                 let sentence = b"something went wrong\n";
-                let _ = respond(&stream, 500, "text/plain", sentence, origin.as_deref());
+                let _ = respond(&stream, 500, "text/plain", sentence, origin);
+            }
+            return;
+        }
+        // The other route that streams its own body, for the same reason: a Miro backup is
+        // far past `sync::MAX_BODY`, and it goes to disk as it arrives rather than to memory.
+        if let Post::Archive = &post {
+            let answered = archives::upload(server, &leftover, length, &stream);
+            if let Err(error) = answered {
+                elog!("velmd: {}: {error:#}", printable(path));
+                let sentence = b"something went wrong\n";
+                let _ = respond(&stream, 500, "text/plain", sentence, origin);
             }
             return;
         }
@@ -662,7 +1109,7 @@ fn serve_one(server: &Server, stream: TcpStream) {
                 400,
                 "text/plain",
                 b"that request body did not arrive\n",
-                origin.as_deref(),
+                origin,
             );
             return;
         };
@@ -688,7 +1135,7 @@ fn serve_one(server: &Server, stream: TcpStream) {
                 if accounts::may_see(server, &id, caller.as_ref()) {
                     sync::handle(server, &id, &body, &stream)
                 } else {
-                    respond(&stream, 404, "text/plain", b"no such board\n", origin.as_deref())
+                    respond(&stream, 404, "text/plain", b"no such board\n", origin)
                 }
             }
             Post::Import => paste::handle(server, query, &body, caller.as_ref(), &stream),
@@ -702,7 +1149,7 @@ fn serve_one(server: &Server, stream: TcpStream) {
                 if accounts::may_see(server, &id, caller.as_ref()) {
                     manage::rename_board(server, &id, &body, &stream)
                 } else {
-                    respond(&stream, 404, "text/plain", b"no such board\n", origin.as_deref())
+                    respond(&stream, 404, "text/plain", b"no such board\n", origin)
                 }
             }
             Post::SignIn => accounts::sign_in(server, &headers, &body, &stream),
@@ -717,7 +1164,7 @@ fn serve_one(server: &Server, stream: TcpStream) {
                 if accounts::may_see(server, &id, caller.as_ref()) {
                     accounts::share_board(server, &headers, &id, &body, &stream)
                 } else {
-                    respond(&stream, 404, "text/plain", b"no such board\n", origin.as_deref())
+                    respond(&stream, 404, "text/plain", b"no such board\n", origin)
                 }
             }
             Post::Missing => blobs::missing(server, &body, &stream),
@@ -725,24 +1172,77 @@ fn serve_one(server: &Server, stream: TcpStream) {
             // than `may_see` — the filing is one file for the whole server, so a second
             // account writing it would replace the first account's answer rather than add to
             // it. 403 and not 404: nothing about a board's existence is disclosed by it.
-            Post::Filing => library_api::receive(server, &body, caller.as_ref(), &stream),
+            Post::Filing => library_api::receive(server, &headers, &body, caller.as_ref(), &stream),
+            Post::History(id) => {
+                // The visibility rule every board route uses, and the same 404.
+                let id = percent_decode(id);
+                if accounts::may_see(server, &id, caller.as_ref()) {
+                    history::create(server, &id, &body, &stream)
+                } else {
+                    respond(&stream, 404, "text/plain", b"no such board\n", origin)
+                }
+            }
+            Post::Purge(id) => {
+                let id = percent_decode(id);
+                if accounts::may_see(server, &id, caller.as_ref()) {
+                    library_api::purge(server, &id, caller.as_ref(), &stream)
+                } else {
+                    respond(&stream, 404, "text/plain", b"no such board\n", origin)
+                }
+            }
+            Post::EmptyTrash => library_api::empty_trash(server, caller.as_ref(), &stream),
+            Post::Duplicate(id) => {
+                let id = percent_decode(id);
+                if accounts::may_see(server, &id, caller.as_ref()) {
+                    manage::duplicate(server, &id, caller.as_ref(), &stream)
+                } else {
+                    respond(&stream, 404, "text/plain", b"no such board\n", origin)
+                }
+            }
+            Post::Convert => paste::convert(server, &body, &stream),
+            Post::Peek => paste::peek(server, &body, &stream),
             // Answered above, before `read_body` ran, because this is the one route whose
             // body can be larger than `sync::MAX_BODY`. The arm exists so that adding a
             // variant to `Post` is a compile error here rather than a silent fall-through.
             Post::Blob(_) => unreachable!("a blob upload is answered before the shared body read"),
+            Post::Archive => unreachable!("an archive upload is answered before the body read"),
         };
         if let Err(error) = answered {
-            eprintln!("velmd: {}: {error:#}", printable(path));
-            let _ = respond(&stream, 500, "text/plain", b"something went wrong\n", origin.as_deref());
+            elog!("velmd: {}: {error:#}", printable(path));
+            let _ = respond(&stream, 500, "text/plain", b"something went wrong\n", origin);
         }
         return;
     }
 
     let result = route(server, path, query, &headers, caller.as_ref(), &stream);
     if let Err(error) = result {
-        eprintln!("velmd: {}: {error:#}", printable(path));
-        let _ = respond(&stream, 500, "text/plain", b"something went wrong\n", origin.as_deref());
+        elog!("velmd: {}: {error:#}", printable(path));
+        let _ = respond(&stream, 500, "text/plain", b"something went wrong\n", origin);
     }
+}
+
+/// Whether `host` is this sidecar's own loopback address and port.
+///
+/// Exactly the three spellings a local client produces from a URL — `127.0.0.1`, `localhost`
+/// and `[::1]` — with the port the listener really has. No port, another port, or any other
+/// name is refused: a page that rebinds its own domain to 127.0.0.1 sends its domain here.
+fn own_host(host: Option<&String>, port: u16) -> bool {
+    let Some(host) = host else { return false };
+    let host = host.trim();
+    ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|name| host.eq_ignore_ascii_case(&format!("{name}:{port}")))
+}
+
+/// Every route that belongs to accounts, which sidecar mode turns off.
+fn is_account_route(path: &str) -> bool {
+    accounts::is_session(path)
+        || accounts::is_accounts(path)
+        || accounts::is_whoami(path)
+        || accounts::is_invites(path)
+        || accounts::revoke_target(path).is_some()
+        || accounts::share_target(path).is_some()
+        || accounts::unshare_target(path).is_some()
 }
 
 /// Whether a path is data rather than application.
@@ -765,7 +1265,7 @@ fn route(
     caller: Option<&crate::accounts::Caller>,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     match path {
         // The render proof. The wasm client posts here with what it measured, so a board can
         // be shown to have drawn on a device that cannot be screenshotted — a headless
@@ -776,7 +1276,7 @@ fn route(
             // turns `%0A` into a real newline and `%1b` into ESC, so without this an attacker
             // can forge lines indistinguishable from velmd's own, clear the operator's
             // terminal, retitle their window, or fill a redirected log a request at a time.
-            println!("client: {}", printable(&percent_decode(query)));
+            say(format_args!("client: {}", printable(&percent_decode(query))));
             respond(stream, 204, "text/plain", b"", origin)
         }
         // The start screen's own route: the board list plus the two things the desktop shows
@@ -797,6 +1297,9 @@ fn route(
         // session, and a code in this answer is a live credential.
         accounts::PATH_INVITES => accounts::list_invites(server, headers, stream),
         library_api::PATH => library_api::handle(server, caller, stream),
+        crate::search::PATH => crate::search::handle(server, query, caller, stream),
+        archives::PATH => archives::list(server, stream),
+        crate::links::PATH => crate::links::handle(server, query, stream),
         "/api/v1/boards" => {
             let body = {
                 let _guard =
@@ -830,6 +1333,27 @@ fn route(
                 }
                 return snapshot(server, &id, stream);
             }
+            if let Some(id) = crate::export::target(path) {
+                // The same decode and the same visibility rule as the snapshot above: an
+                // export is a read of the board, in another shape.
+                let id = percent_decode(id);
+                if !accounts::may_see(server, &id, caller) {
+                    return respond(stream, 404, "text/plain", b"no such board
+", origin);
+                }
+                return crate::export::handle(server, &id, query, stream);
+            }
+            if let Some((id, point)) = history::target(path) {
+                // The same decode and the same visibility rule as the snapshot above.
+                let id = percent_decode(id);
+                if !accounts::may_see(server, &id, caller) {
+                    return respond(stream, 404, "text/plain", b"no such board\n", origin);
+                }
+                return match point {
+                    None => history::list(server, &id, stream),
+                    Some(point) => history::read(server, &id, point, stream),
+                };
+            }
             if let Some(hash) = path.strip_prefix("/api/v1/blobs/") {
                 return blob(server, hash, stream);
             }
@@ -850,8 +1374,12 @@ fn boards_json(
     caller: Option<&crate::accounts::Caller>,
 ) -> String {
     let mut rows = Vec::new();
+    let purged = library_api::purged(data);
     for index in list_boards(data).unwrap_or_default() {
         let Some(id) = index.path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if purged.contains(id) {
+            continue;
+        }
         // ⚠ Filtered here rather than at the card: a board this caller may not see must not
         // appear in the list at all. Its *name* and its item count are already information —
         // "a board called Payroll exists" is most of what somebody would want to know.
@@ -893,7 +1421,14 @@ fn boards_json(
 /// By scan and compare, never by joining the id onto a directory. A joined path needs a
 /// traversal check that has to be right; a comparison against stems that came out of a
 /// directory listing cannot reach anything that is not already in that directory.
+///
+/// ⚠ **A board deleted for good is not found**, here and therefore everywhere: every route that
+/// reaches a board by id comes through this function, so `library_api::purged` hides it from
+/// snapshot, sync, rename, history, sharing and duplicate at once. Its file is still on disk.
 pub(crate) fn board_by_id(data: &Path, id: &str) -> Option<PathBuf> {
+    if library_api::purged(data).contains(id) {
+        return None;
+    }
     list_boards(data)
         .ok()?
         .into_iter()
@@ -902,7 +1437,7 @@ pub(crate) fn board_by_id(data: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn snapshot(server: &Server, id: &str, stream: &TcpStream) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     // ⚠ The lock is scoped to the *database* work and dropped before the write. It exists so
     // only one board is open at a time, which is a correctness argument about SQLite; holding
     // it across `respond` turns it into a throughput lock and hands any one slow reader the
@@ -922,7 +1457,7 @@ fn snapshot(server: &Server, id: &str, stream: &TcpStream) -> anyhow::Result<()>
 }
 
 fn blob(server: &Server, hash: &str, stream: &TcpStream) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     // Parsing is the traversal defence and it is total: a `Hash` is 32 bytes decoded from
     // exactly 64 hex characters, so there is no spelling of `..` or `/` that survives it.
     let Ok(hash) = hash.parse::<Hash>() else {
@@ -941,7 +1476,7 @@ fn static_file(
     headers: &std::collections::BTreeMap<String, String>,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let Some(root) = &server.config.web else {
         return respond(stream, 404, "text/plain", b"not found\n", origin);
     };
@@ -1133,6 +1668,10 @@ fn read_head(stream: &TcpStream) -> Option<Head> {
 }
 
 thread_local! {
+    /// Whether this server has any app origin configured, for `Vary: Origin`. Set per
+    /// connection beside [`ORIGIN`].
+    static CORS_CONFIGURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
     /// Whether the request being answered on this thread was a `HEAD`.
     ///
     /// A thread-local rather than a parameter on `respond`, because every one of the dozen
@@ -1181,6 +1720,8 @@ fn respond_inner(
 ) -> anyhow::Result<()> {
     let reason = match status {
         200 => "OK",
+        // A stop that has been asked for and has not happened yet: `POST /api/v1/shutdown`.
+        202 => "Accepted",
         204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
@@ -1202,6 +1743,9 @@ fn respond_inner(
         409 => "Conflict",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        // A sidecar reached by a name that is not its own loopback address — the
+        // DNS-rebinding guard in `serve_one`.
+        421 => "Misdirected Request",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
@@ -1229,6 +1773,11 @@ fn respond_inner(
     if let Some(origin) = origin {
         // Named explicitly, never `*`: a wildcard and `Authorization` together mean any page
         // on the internet can read this person's boards from their browser.
+        //
+        // `if-match` is allowed because the library's write is conditional on it, and `etag`
+        // and `x-velm-import` are exposed because a script on another origin cannot read a
+        // response header unless it is named here — the library's revision and the
+        // converter's summary travel in them.
         // ⚠ `DELETE` belongs in the method list and was left out of it — it was already
         // wrong for signing out, before revoking a code and unsharing a board joined. This is
         // cosmetic on the deployment that ships, because cookie authentication cannot cross
@@ -1236,10 +1785,17 @@ fn respond_inner(
         // it is still a header that says something untrue about what this server answers.
         head.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\n\
-             Access-Control-Allow-Headers: authorization, content-type\r\n\
+             Access-Control-Allow-Headers: authorization, content-type, if-match\r\n\
              Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+             Access-Control-Expose-Headers: etag, x-velm-import\r\n\
              Vary: Origin\r\n"
         ));
+    } else if CORS_CONFIGURED.with(std::cell::Cell::get) {
+        // ⚠ **`Vary: Origin` on the answers that carry no CORS header too**, whenever any
+        // origin is configured. A browser that caches this answer to a request with no
+        // `Origin` — an `<img>` of a blob, say — must not hand it to a `fetch` from the app
+        // origin, which needs the header this one lacks.
+        head.push_str("Vary: Origin\r\n");
     }
     // ⚠ After the CORS block and before the blank line, so a caller's header cannot displace
     // one of ours and cannot land in the body. Each entry is a whole line without its
@@ -1271,6 +1827,9 @@ fn content_type(path: &Path) -> &'static str {
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("svg") => "image/svg+xml",
         Some("ico") => "image/x-icon",
+        // `tokens.css` loads Inter from `fonts/*.woff2`, and with `nosniff` set an
+        // octet-stream font is a console warning at best.
+        Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     }
 }
@@ -1496,8 +2055,11 @@ mod tests {
             web: None,
             addr: format!("{ip}:8787").parse().unwrap(),
             token: token.map(str::to_owned),
-            app_origin: None,
-                    behind_https: false,
+            app_origins: Vec::new(),
+            behind_https: false,
+            create_folders: false,
+            sidecar: None,
+            parent_pid: None,
         };
         assert!(check_exposure(&config("127.0.0.1", None)).is_ok(), "loopback needs no token");
         assert!(check_exposure(&config("0.0.0.0", None)).is_err(), "a public bind was allowed");
@@ -1717,6 +2279,21 @@ mod tests {
         assert!(refuse_live_data(&[live]).is_err(), "--data was allowed at the live directory");
         assert!(refuse_live_data(&[blobs]).is_err(), "--blobs was allowed at the live store");
         assert!(refuse_live_data(&[Path::new("/srv/velm/data/boards")]).is_ok());
+        // Windows and Linux, and a path typed with different case.
+        for live in [
+            r"C:\Users\someone\AppData\Roaming\Vellum\boards",
+            "/home/someone/.local/share/Vellum/blobs",
+            "/Users/someone/Library/application support/vellum/boards",
+        ] {
+            assert!(refuse_live_data(&[Path::new(live)]).is_err(), "{live} was allowed");
+        }
+        // Open Bot Code's own folder for Velm is not the desktop app's.
+        for fine in [
+            "/Users/someone/Library/Application Support/CodeBot/velm/boards",
+            r"C:\Users\someone\AppData\Roaming\CodeBot\velm\boards",
+        ] {
+            assert!(refuse_live_data(&[Path::new(fine)]).is_ok(), "{fine} was refused");
+        }
     }
 
     #[test]

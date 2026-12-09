@@ -180,6 +180,9 @@ pub struct BoardDb {
     /// that only read — the board library opens every file — must not clear a mark
     /// left by a session that crashed, or the evidence would evaporate before the
     /// user ever opened the board.
+    ///
+    /// The one write a load makes (the schema stamp of a board from an older build, see
+    /// [`BoardDb::load`]) is not an editing session and does not set this.
     wrote: bool,
 }
 
@@ -248,25 +251,36 @@ impl BoardDb {
     /// Strict: a chunk that will not replay fails the whole load, because silently
     /// opening a board that is missing its last hour of work is worse than not
     /// opening it. [`BoardDb::recover`] is the deliberate, reporting alternative.
+    ///
+    /// Loading a board saved by a build with an older document schema **writes once**:
+    /// the schema stamp `Board::from_bytes` adds goes into the stored snapshot before the
+    /// board is returned — why it must is on `keep_stamp`. The next load finds a current
+    /// snapshot and writes nothing.
     pub fn load(&mut self) -> Result<Option<Board>> {
-        let mut statement =
-            self.conn.prepare("SELECT is_snapshot, bytes FROM doc_chunk ORDER BY seq")?;
-        let mut chunks = statement.query([])?;
-
-        let Some(first) = chunks.next()? else {
+        // One read transaction across both queries, as the single statement this used to
+        // be: a save through another handle in between cannot hand this load half a
+        // chain. It becomes a write only when the snapshot has to be stamped.
+        let transaction = self.conn.transaction()?;
+        let Some((seq, is_snapshot, bytes)) = first_chunk(&transaction)? else {
             return Ok(None);
         };
-        if first.get::<_, i64>(0)? != 1 {
+        if is_snapshot != 1 {
             return Err(StoreError::MissingSnapshot);
         }
-        let mut board = Board::from_bytes(&first.get::<_, Vec<u8>>(1)?)?;
-
-        while let Some(chunk) = chunks.next()? {
-            board.apply(&chunk.get::<_, Vec<u8>>(1)?)?;
+        let mut board = Board::from_bytes(&bytes)?;
+        keep_stamp(&transaction, seq, &board)?;
+        {
+            let mut statement =
+                transaction.prepare("SELECT bytes FROM doc_chunk WHERE seq > ?1 ORDER BY seq")?;
+            let mut chunks = statement.query([seq])?;
+            while let Some(chunk) = chunks.next()? {
+                board.apply(&chunk.get::<_, Vec<u8>>(0)?)?;
+            }
         }
+        transaction.commit()?;
 
-        // Everything in the file is now in the document, so the next save only has
-        // to write what happens from here.
+        // Everything in the file is now in the document, and nothing else is, so the next
+        // save only has to write what happens from here.
         self.stored = Some(board.version());
         Ok(Some(board))
     }
@@ -321,6 +335,7 @@ impl BoardDb {
         if discarded > 0 {
             self.overwrite_with_snapshot(&board)?;
         } else {
+            // Nothing to cut away. A stamp the replay made is already in the snapshot.
             self.stored = Some(board.version());
         }
         Ok(Some(Recovered { board, discarded_chunks: discarded, from_restore_point: None }))
@@ -460,6 +475,29 @@ impl BoardDb {
         let count: i64 =
             self.conn.query_row("SELECT COUNT(*) FROM doc_chunk", [], |row| row.get(0))?;
         Ok(count.max(0) as u64)
+    }
+
+    /// Writes a complete, consistent copy of this board file to `target`: every chunk of
+    /// the document with its whole edit history, the library index and every restore point.
+    ///
+    /// SQLite's own `VACUUM INTO`, rather than a byte copy of the file, because a byte copy
+    /// of a database in WAL mode misses whatever has not been checkpointed yet — the most
+    /// recent edits — and can catch the file half way through a checkpoint. This reads one
+    /// transaction's consistent view and writes it out whole.
+    ///
+    /// ⚠ `target` must not exist or must be an **empty** file; SQLite refuses anything else,
+    /// so a copy can never land on top of a board. A caller that claims the name first with
+    /// `create_new` (which leaves an empty file) is the intended use.
+    pub fn copy_to(&self, target: impl AsRef<Path>) -> Result<()> {
+        let target = target.as_ref();
+        let Some(text) = target.to_str() else {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a UTF-8 path, which VACUUM INTO needs", target.display()),
+            )));
+        };
+        self.conn.execute("VACUUM INTO ?1", params![text])?;
+        Ok(())
     }
 
     /// Records that this session ended properly, so the next open does not report a
@@ -614,6 +652,23 @@ impl BoardDb {
         Ok(board)
     }
 
+    /// Gives an automatic restore point a label, which also makes it permanent: pruning only
+    /// ever removes automatic points. Answers whether a point changed — `false` when there is
+    /// no such point or it already carries a label, which is never overwritten.
+    ///
+    /// For the deduplication in `insert_restore_point`: asking for a labelled point of a state
+    /// the newest point already holds returns that point instead of a copy. When that point is
+    /// automatic, the label the caller asked for would otherwise be lost and the state it meant
+    /// to keep would be pruned with the next twenty automatic points.
+    pub fn label_restore_point(&mut self, id: i64, label: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE restore_point SET label = ?2, automatic = 0
+              WHERE id = ?1 AND automatic = 1 AND label IS NULL",
+            params![id, label],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn delete_restore_point(&mut self, id: i64) -> Result<bool> {
         let deleted = self.conn.execute("DELETE FROM restore_point WHERE id = ?1", params![id])?;
         Ok(deleted > 0)
@@ -660,35 +715,36 @@ impl BoardDb {
 
     /// Replays the chain until something will not apply, returning the board built
     /// so far and how many chunks went into it.
-    fn replay_longest_prefix(&self) -> Result<(Option<Board>, u64)> {
-        let mut statement =
-            self.conn.prepare("SELECT is_snapshot, bytes FROM doc_chunk ORDER BY seq")?;
-        let mut rows = statement.query([])?;
-        let mut board: Option<Board> = None;
-        let mut replayed = 0u64;
-
-        while let Some(row) = rows.next()? {
-            let is_snapshot: i64 = row.get(0)?;
-            let bytes: Vec<u8> = row.get(1)?;
-            match &mut board {
-                None => {
-                    if is_snapshot != 1 {
-                        break;
-                    }
-                    match Board::from_bytes(&bytes) {
-                        Ok(recovered) => board = Some(recovered),
-                        Err(_) => break,
-                    }
-                }
-                Some(board) => {
-                    if board.apply(&bytes).is_err() {
-                        break;
-                    }
-                }
-            }
-            replayed += 1;
+    fn replay_longest_prefix(&mut self) -> Result<(Option<Board>, u64)> {
+        let transaction = self.conn.transaction()?;
+        let Some((seq, is_snapshot, bytes)) = first_chunk(&transaction)? else {
+            return Ok((None, 0));
+        };
+        if is_snapshot != 1 {
+            return Ok((None, 0));
         }
-        Ok((board, replayed))
+        let Ok(mut board) = Board::from_bytes(&bytes) else {
+            return Ok((None, 0));
+        };
+        // A snapshot that decodes is sound whatever follows it, so a stamp is kept here as
+        // `load` keeps it. When the tail is damaged the caller rewrites the file from this
+        // board anyway; when it is not, this is the only write that carries the stamp.
+        keep_stamp(&transaction, seq, &board)?;
+        let mut replayed = 1u64;
+        {
+            let mut statement =
+                transaction.prepare("SELECT bytes FROM doc_chunk WHERE seq > ?1 ORDER BY seq")?;
+            let mut rows = statement.query([seq])?;
+            while let Some(row) = rows.next()? {
+                let bytes: Vec<u8> = row.get(0)?;
+                if board.apply(&bytes).is_err() {
+                    break;
+                }
+                replayed += 1;
+            }
+        }
+        transaction.commit()?;
+        Ok((Some(board), replayed))
     }
 
     fn overwrite_with_snapshot(&mut self, board: &Board) -> Result<()> {
@@ -729,6 +785,57 @@ impl std::fmt::Debug for BoardDb {
             .field("recovery", &self.recovery)
             .finish_non_exhaustive()
     }
+}
+
+/// The first stored chunk — the one every load starts from — as `(seq, is_snapshot, bytes)`.
+fn first_chunk(transaction: &Transaction<'_>) -> Result<Option<(i64, i64, Vec<u8>)>> {
+    Ok(transaction
+        .query_row(
+            "SELECT seq, is_snapshot, bytes FROM doc_chunk ORDER BY seq LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?)
+}
+
+/// Writes the stored snapshot back with the schema stamp decoding it just added, when it
+/// added one. `board` is `Board::from_bytes` of chunk `seq`, before anything is replayed
+/// onto it.
+///
+/// ⚠ **Decoding can change a document.** `Board::from_bytes` stamps a board saved by an
+/// older build with the current schema version: a change made by the decoding document's
+/// own peer, which is fresh and random every time. Left in memory only, that change lost
+/// work two ways:
+///
+/// - a handle's next save started after it, so every later change by the same peer went to
+///   disk depending on a change the file did not have. The next load left them all pending
+///   — and Loro's import still answers Ok — so a whole session of edits read back as
+///   nothing, until a compaction happened to rewrite the file from memory first;
+/// - velmd loads per request and handed the stamp to clients in every snapshot and sync
+///   reply. A client's next change depended on it, and the next request's load, with a new
+///   stamp by a new peer, could not apply that change: acknowledged, and gone.
+///
+/// So the snapshot is replaced, in place, by itself plus the stamp — a superset, so every
+/// update chunk after it applies exactly as before, and none is touched. Then the next
+/// decode finds a current board and stamps nothing. (An update chunk would carry the stamp
+/// too, but the snapshot would still be old: every load would stamp again, by another peer,
+/// and write another chunk.)
+///
+/// Not an editing session: the crash mark is neither set nor, therefore, ever cleared by
+/// this — a stamp is no work of the person's for a crash to cost.
+///
+/// "The stamp" is exactly "every change by the document's own peer": a freshly decoded
+/// document has made no other (a collision with a random 64-bit peer id is not a case).
+fn keep_stamp(transaction: &Transaction<'_>, seq: i64, board: &Board) -> Result<()> {
+    let doc = board.crdt();
+    let stamped = doc.oplog_vv().get(&doc.peer_id()).is_some_and(|&counter| counter > 0);
+    if stamped {
+        transaction.execute(
+            "UPDATE doc_chunk SET bytes = ?2 WHERE seq = ?1",
+            params![seq, board.to_bytes()?],
+        )?;
+    }
+    Ok(())
 }
 
 /// The thumbnail is not derived from the document, so it is carried across rather
@@ -836,6 +943,74 @@ mod tests {
         let synchronous: i64 =
             db.conn.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap();
         assert_eq!(synchronous, 2);
+    }
+
+    /// A copy carries the document, its history and its restore points, and it is a board
+    /// in its own right: changing it leaves the original alone.
+    #[test]
+    fn a_copy_is_a_whole_board_with_its_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = BoardDb::open(dir.path().join(format!("a.{BOARD_EXTENSION}"))).unwrap();
+        let mut board = Board::new();
+        board.set_title("Original").unwrap();
+        board.add(sticky("first")).unwrap();
+        db.save(&board).unwrap();
+        db.create_restore_point(&board, "kept").unwrap();
+        board.add(sticky("second")).unwrap();
+        db.save(&board).unwrap();
+
+        let target = dir.path().join(format!("b.{BOARD_EXTENSION}"));
+        // Claimed first, as a caller must: an empty file is what `create_new` leaves.
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&target).unwrap();
+        db.copy_to(&target).unwrap();
+
+        let mut copy = BoardDb::open(&target).unwrap();
+        let mut copied = copy.load().unwrap().expect("the copy holds a board");
+        assert_eq!(copied.title(), "Original");
+        assert_eq!(copied.item_count(), 2);
+        let points = copy.restore_points().unwrap();
+        assert!(points.iter().any(|p| p.label.as_deref() == Some("kept")), "{points:?}");
+        // The history came too: the restore point still opens as the one-item board.
+        let kept = points.iter().find(|p| p.label.as_deref() == Some("kept")).unwrap();
+        assert_eq!(copy.read_restore_point(kept.id).unwrap().unwrap().item_count(), 1);
+
+        copied.add(sticky("only in the copy")).unwrap();
+        copy.save(&copied).unwrap();
+        assert_eq!(db.load().unwrap().unwrap().item_count(), 2, "the copy changed the original");
+    }
+
+    /// A labelled point asked for over an automatic one of the same state promotes it, and a
+    /// point that already has a label keeps it.
+    #[test]
+    fn a_label_promotes_an_automatic_point_and_never_replaces_a_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = BoardDb::open(dir.path().join(format!("a.{BOARD_EXTENSION}"))).unwrap();
+        let mut board = Board::new();
+        board.add(sticky("x")).unwrap();
+        db.save(&board).unwrap();
+        let automatic = db.create_automatic_restore_point(&board).unwrap();
+        // Deduplicated: the same state answers with the automatic point.
+        assert_eq!(db.create_restore_point(&board, "kept").unwrap(), automatic);
+        assert!(db.label_restore_point(automatic, "kept").unwrap());
+        let point = db.restore_points().unwrap().into_iter().find(|p| p.id == automatic).unwrap();
+        assert_eq!(point.label.as_deref(), Some("kept"));
+        assert!(!point.automatic, "a labelled point must not be prunable");
+        assert!(!db.label_restore_point(automatic, "other").unwrap(), "a label was replaced");
+        assert!(!db.label_restore_point(9_999, "none").unwrap());
+    }
+
+    /// The guarantee a caller relies on: a copy cannot land on a file that holds anything.
+    #[test]
+    fn a_copy_refuses_a_target_that_is_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = BoardDb::open(dir.path().join(format!("a.{BOARD_EXTENSION}"))).unwrap();
+        let mut board = Board::new();
+        board.add(sticky("x")).unwrap();
+        db.save(&board).unwrap();
+        let target = dir.path().join(format!("b.{BOARD_EXTENSION}"));
+        std::fs::write(&target, b"somebody else's bytes").unwrap();
+        assert!(db.copy_to(&target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"somebody else's bytes");
     }
 
     #[test]
@@ -1091,6 +1266,134 @@ mod tests {
 
         assert!(BoardDb::open(&path).unwrap().recovery().is_clean());
         drop(dir);
+    }
+
+    /// A board file written by a build with an older document schema, which this build's
+    /// `Board::from_bytes` stamps with the current one as it loads.
+    ///
+    /// A snapshot and one update chunk after it, which the stamp must leave alone.
+    fn old_schema_board(path: &Path) {
+        let mut board = Board::new();
+        board.crdt().get_map("board").insert("schema", vellum_doc::SCHEMA_VERSION - 1).unwrap();
+        board.crdt().commit();
+        let mut db = BoardDb::open(path).unwrap();
+        db.save(&board).unwrap();
+        board.add(sticky("from the older build")).unwrap();
+        db.save(&board).unwrap();
+        db.close().unwrap();
+        assert_eq!(BoardDb::open(path).unwrap().chunk_count().unwrap(), 2);
+    }
+
+    fn stored_snapshot(path: &Path) -> Vec<u8> {
+        let db = BoardDb::open(path).unwrap();
+        first_chunk(&db.conn.unchecked_transaction().unwrap()).unwrap().unwrap().2
+    }
+
+    /// ⚠ The loss this guards against: a load that stamps the schema makes a change of its
+    /// own, by the loading document's freshly random peer. When only memory held it, velmd
+    /// handed it to a client (a snapshot, a sync reply), the client's next change depended
+    /// on it, and the next request's load — a new stamp, a new peer — could not apply that
+    /// change. Loro keeps such a change pending and still answers Ok, so the edit was
+    /// acknowledged and gone.
+    #[test]
+    fn a_change_made_on_top_of_a_loaded_old_board_survives_the_next_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("old.{BOARD_EXTENSION}"));
+        old_schema_board(&path);
+
+        // A reader: load, hand the bytes out, never save.
+        let served = BoardDb::open(&path).unwrap().load().unwrap().unwrap();
+        let mut client = Board::from_bytes(&served.to_bytes().unwrap()).unwrap();
+        let seen = client.version();
+        client.add(sticky("made in the browser")).unwrap();
+        let delta = client.export_since(&seen).unwrap();
+
+        // The next request: a fresh load, the client's change, a save.
+        let mut db = BoardDb::open(&path).unwrap();
+        let mut board = db.load().unwrap().unwrap();
+        board.apply(&delta).unwrap();
+        db.save(&board).unwrap();
+        db.close().unwrap();
+
+        let reread = BoardDb::open(&path).unwrap().load().unwrap().unwrap();
+        assert_eq!(reread.item_count(), 2, "the client's change was acknowledged and lost");
+    }
+
+    /// The same stamp on the desktop's path: one handle loads an old board, the person edits,
+    /// autosave writes — and every change this peer makes after the stamp depends on it.
+    #[test]
+    fn edits_after_loading_an_old_board_are_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("old.{BOARD_EXTENSION}"));
+        old_schema_board(&path);
+
+        let mut db = BoardDb::open(&path).unwrap();
+        let mut board = db.load().unwrap().unwrap();
+        board.add(sticky("edited after the load")).unwrap();
+        assert!(db.save(&board).unwrap());
+        db.close().unwrap();
+
+        let reread = BoardDb::open(&path).unwrap().load().unwrap().unwrap();
+        assert_eq!(reread.item_count(), 2, "the session's edits did not survive a reload");
+    }
+
+    /// The stamp goes into the snapshot once — the next load finds a current board and
+    /// writes nothing — no update chunk is touched, and writing it is not an editing
+    /// session: it neither sets the crash mark nor clears one a crashed session left.
+    #[test]
+    fn a_load_stamps_the_snapshot_once_and_leaves_the_crash_mark_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("old.{BOARD_EXTENSION}"));
+        old_schema_board(&path);
+
+        let before = stored_snapshot(&path);
+        let loaded = BoardDb::open(&path).unwrap().load().unwrap().unwrap();
+        assert_eq!(loaded.item_count(), 1);
+        let stamped = stored_snapshot(&path);
+        assert_ne!(stamped, before, "the stamp was not written");
+        let decoded = Board::from_bytes(&stamped).unwrap();
+        let own = decoded.crdt().oplog_vv().get(&decoded.crdt().peer_id()).copied();
+        assert!(own.is_none_or(|counter| counter == 0), "the stored snapshot is still old");
+
+        BoardDb::open(&path).unwrap().load().unwrap().unwrap();
+        assert_eq!(stored_snapshot(&path), stamped, "loading a current board wrote to it");
+        assert_eq!(BoardDb::open(&path).unwrap().chunk_count().unwrap(), 2);
+        assert!(BoardDb::open(&path).unwrap().recovery().is_clean());
+
+        // A crashed session on an old board: the stamp is written, the evidence stays.
+        let crashed = dir.path().join(format!("crashed.{BOARD_EXTENSION}"));
+        old_schema_board(&crashed);
+        let db = BoardDb::open(&crashed).unwrap();
+        db.conn.execute("UPDATE session SET dirty = 1", []).unwrap();
+        drop(db);
+        let mut db = BoardDb::open(&crashed).unwrap();
+        assert!(db.recovery().unclean_shutdown);
+        let before = stored_snapshot(&crashed);
+        db.load().unwrap().unwrap();
+        drop(db);
+        assert_ne!(stored_snapshot(&crashed), before, "the stamp was not written");
+        assert!(BoardDb::open(&crashed).unwrap().recovery().unclean_shutdown);
+    }
+
+    /// Recovery decodes the snapshot too, and keeps its stamp the same way.
+    #[test]
+    fn recovering_an_old_board_keeps_its_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("old.{BOARD_EXTENSION}"));
+        old_schema_board(&path);
+        let before = stored_snapshot(&path);
+
+        let mut db = BoardDb::open(&path).unwrap();
+        let recovered = db.recover().unwrap().unwrap();
+        assert_eq!(recovered.discarded_chunks, 0);
+        let mut board = recovered.board;
+        board.add(sticky("after recovery")).unwrap();
+        db.save(&board).unwrap();
+        db.close().unwrap();
+
+        assert_ne!(stored_snapshot(&path), before, "the stamp was not written");
+        let reread = BoardDb::open(&path).unwrap().load().unwrap().unwrap();
+        assert_eq!(reread.item_count(), 2, "edits after a recovery did not survive");
     }
 
     /// Stands in for a killed process: the dirty mark is committed with the data and

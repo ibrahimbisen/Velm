@@ -15,13 +15,19 @@ path = "src/main.rs"
 # server, and the whole point of this crate is that it runs on a box with no display. The two
 # things it could have borrowed from there -- `data_directory()` and the `Library` filing
 # model -- are reimplemented instead, because the server's paths differ anyway and copying
-# ~200 lines is cheaper than making a GUI crate a server dependency.
+# ~200 lines is cheaper than making a GUI crate a server dependency. (`tests/native_export.rs`
+# uses it as a *dev*-dependency, to hold the export route to the desktop's own bytes; a test
+# binary is not the server.)
 [dependencies]
 # Miro's clipboard decoder and the import pipeline, for `POST /api/v1/import`. Native only,
 # and that is the whole reason the route exists here rather than in the tab: it reaches
 # `vellum-link/net` for a link card's metadata, and a browser cannot fetch a third party's
 # page anyway — CORS refuses it. So the server does the import and the tab asks it to.
 vellum-import.workspace = true
+# The link-preview route (`links.rs`): the desktop's own page fetch, with its limits, for the
+# tab that cannot read a third party's page itself. `vellum-import` already turns `net` on, so
+# this adds no crate to the build; it names the feature because this file now calls it.
+vellum-link = { workspace = true, features = ["net"] }
 # Accounts: passwords are stored only as Argon2id hashes. See `accounts.rs` for why the
 # `PasswordHasher` trait rather than the raw KDF, and why the salt comes from the OS.
 argon2.workspace = true
@@ -35,8 +41,62 @@ serde = { workspace = true }
 serde_json.workspace = true
 vellum-doc.workspace = true
 vellum-store.workspace = true
+# Content search across boards (`GET /api/v1/search`): the same index the browser's find bar
+# uses, so the server and the tab rank a query the same way.
+vellum-search.workspace = true
+# Every item's words, including a table's cells, a chart's names, a mind map's nodes and a
+# kanban board's cards: the one derivation the tab's find bar and the desktop's search use
+# (`vellum_project::words` is this crate, re-exported), so a query ranks the same everywhere.
+vellum-words.workspace = true
+# Board export (`export.rs`, `GET /api/v1/boards/{id}/export`) through the desktop's own
+# adapter and writers, so the desktop, the tab and this route draw a board the same way.
+# ⚠ **`default-features = false` is the point of this line**: `vellum-project`'s default
+# `gpu` feature links wgpu and egui, which this server must never carry. A path rather than
+# `workspace = true`, because a member cannot switch off a default feature the workspace
+# table leaves on. Cargo unifies features across one build, so a workspace-wide build turns
+# `gpu` back on here; the binary that ships is built alone (`cargo build -p velmd`), and
+# `cargo tree -p velmd -e normal -i wgpu` finding nothing is the check.
+vellum-project = { path = "../vellum-project", default-features = false }
+vellum-export.workspace = true
+# Shaping, so an export breaks lines where the canvas does. CPU only (cosmic-text).
+vellum-text.workspace = true
+# `image::guess_format` names a picture's media type from its bytes, exactly as the desktop's
+# `BlobAssets` does, so the `data:` URIs in an SVG come out byte for byte the same. No codec
+# features: naming a format needs none.
+image = { version = "0.25", default-features = false }
+# PNG export: the SVG above, rasterised on the CPU. No GPU, no system library; text through
+# its own shaper over a font database of the system's fonts plus the bundled Inter. Without
+# `svgz` (nothing here reads a compressed SVG). Apache-2.0 OR MIT.
+resvg = { version = "0.51", default-features = false, features = [
+    "text",
+    "system-fonts",
+    "memmap-fonts",
+    "raster-images",
+] }
+
+# Stopping with the parent process, and on a signal, in sidecar mode (`lifecycle.rs`). Both
+# are already in `Cargo.lock` through other crates, so neither adds a new package to it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 # `paste.rs`'s happy-path fixture synthesises a real Miro clipboard payload — base64 over
 # Miro's own byte shift — with the same encoder the decoder was written against.
 base64.workspace = true
+# `tests/sidecar.rs` uploads a Miro backup (`.rtb`), which is a ZIP: written with the same
+# crate, at the same version, that `vellum-import` reads it with, so no new crate is built.
+zip.workspace = true
+# `tests/sidecar.rs` reads the version vector in a `/sync` reply, to check what VE's client
+# checks: that the server's version covers every change the tab has made. The same pinned
+# version `vellum-doc` already builds, so nothing new is compiled.
+loro.workspace = true
+# `tests/native_export.rs`: the desktop's own export pieces (`BlobAssets`, its text engine),
+# so the route is compared with what the desktop writes rather than with a copy of it.
+vellum-app = { path = "../vellum-app" }

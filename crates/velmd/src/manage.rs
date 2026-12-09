@@ -1,8 +1,9 @@
-//! Making a board, and naming one — the two verbs the browser was missing.
+//! Making a board, naming one, and copying one — the verbs the browser was missing.
 //!
 //! ```text
-//! POST /api/v1/boards               body: the name        -> {"id":…,"title":…}
-//! POST /api/v1/boards/{id}/rename   body: the new name    -> {"id":…,"title":…}
+//! POST /api/v1/boards                  body: the name        -> {"id":…,"title":…}
+//! POST /api/v1/boards/{id}/rename      body: the new name    -> {"id":…,"title":…}
+//! POST /api/v1/boards/{id}/duplicate   no body               -> {"id":…,"title":…}
 //! ```
 //!
 //! The body is the name, as plain UTF-8 text, and nothing else. There is no JSON to parse on
@@ -35,13 +36,17 @@
 //! nearly always, and "nearly always" is not the standard for a directory holding ~58 boards
 //! that cannot be re-imported.
 //!
-//! # There is no delete route, and there must not be one
+//! # There is no route that deletes a file, and there must not be one
 //!
-//! Not an omission and not a to-do. Deletion lives in the desktop app's `Library::purge`,
-//! which is reachable from Recently deleted alone and is confirmed; a browser tab that can
-//! be closed by the operating system with no chance to flush is the last place to put an
-//! irreversible verb. `tests/rule_zero.rs` greps this crate for the calls that would be
-//! needed, so adding one is not a thing that can be done quietly.
+//! Not an omission and not a to-do. Deleting a board's file lives in the desktop app's
+//! `Library::purge`, which is reachable from Recently deleted alone and is confirmed; a
+//! browser tab that can be closed by the operating system with no chance to flush is the last
+//! place to put an irreversible verb. `tests/rule_zero.rs` greps this crate for the calls that
+//! would be needed, so adding one is not a thing that can be done quietly.
+//!
+//! What the web's "Delete permanently" and "Empty trash" reach instead is
+//! `library_api::purge`: the board is **hidden** from every route for good, and its file stays
+//! on the disk, byte for byte. Nothing a request can do here makes a board unrecoverable.
 //!
 //! # Renaming names the board, not the file
 //!
@@ -91,6 +96,93 @@ const MAX_SUFFIX: u32 = 1000;
 const PATH_BOARDS: &str = "/api/v1/boards";
 const PATH_PREFIX: &str = "/api/v1/boards/";
 const PATH_SUFFIX: &str = "/rename";
+const DUPLICATE_SUFFIX: &str = "/duplicate";
+
+/// What a copy is called: the desktop's `Library::duplicate` rule, "<title> copy", kept inside
+/// [`MAX_NAME`] like any other name.
+fn copy_title(title: &str) -> String {
+    const SUFFIX: &str = " copy";
+    let base = title.trim();
+    let base = if base.is_empty() { "Untitled" } else { base };
+    let room = MAX_NAME - SUFFIX.chars().count();
+    let base: String = base.chars().take(room).collect();
+    format!("{base}{SUFFIX}")
+}
+
+/// `/api/v1/boards/{id}/duplicate` → the id, still percent-encoded.
+pub fn duplicate_target(path: &str) -> Option<&str> {
+    let id = path.strip_prefix(PATH_PREFIX)?.strip_suffix(DUPLICATE_SUFFIX)?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+/// `POST /api/v1/boards/{id}/duplicate` → `{"id","title"}`.
+///
+/// The desktop's duplicate, on the server: a complete copy of the board — its document with
+/// its whole edit history, and its restore points — titled "<title> copy", filed in the same
+/// folder as the original and not starred. The copy is a new file at a name nothing was using,
+/// claimed with `create_new`; the original is only read.
+pub fn duplicate(
+    server: &Server,
+    id: &str,
+    caller: Option<&crate::accounts::Caller>,
+    stream: &TcpStream,
+) -> anyhow::Result<()> {
+    let origin = server.origin();
+    let made = {
+        let _guard = server.boards.lock().map_err(|_| anyhow::anyhow!("board lock poisoned"))?;
+        duplicate_one(&server.config.data, id)
+    }?;
+    if let Outcome::Board { id: copy, .. } = &made {
+        // After the board lock is released: the filing is under the records lock, and the two
+        // are never nested this way round.
+        if let Err(error) = crate::library_api::file_beside(server, id, copy) {
+            elog!(
+                "velmd: duplicate {}: the copy was made but not filed in its folder: {error:#}",
+                printable(id)
+            );
+        }
+        if let Some(caller) = caller {
+            crate::accounts::claim_board(server, copy, caller);
+        }
+    }
+    answer(stream, made, origin)
+}
+
+/// Copy the board. Runs with the board lock held and touches no socket.
+fn duplicate_one(data: &Path, id: &str) -> anyhow::Result<Outcome> {
+    let Some(source) = board_by_id(data, id) else {
+        return Ok(Outcome::NoSuchBoard);
+    };
+    let mut db = BoardDb::open(&source)?;
+    let Some(board) = db.load()? else {
+        return Ok(Outcome::Unsaved);
+    };
+    let title = copy_title(&board.title());
+    let Some(target) = free_stem(data, &slug(&title)) else {
+        return Ok(Outcome::Refused(
+            "there are already too many boards with names like that one\n",
+        ));
+    };
+    claim(&target)?;
+    // Into the empty file just claimed — the one target `VACUUM INTO` accepts besides none.
+    // If this fails the empty file stays, for the reason `create_one` gives.
+    db.copy_to(&target)?;
+    db.close()?;
+
+    let mut copy = BoardDb::open(&target)?;
+    let Some(mut copied) = copy.load()? else {
+        anyhow::bail!("the copy of {} holds no board", printable(id));
+    };
+    copied.set_title(&title)?;
+    copy.save(&copied)?;
+    copy.close()?;
+
+    let stem = target
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| anyhow::anyhow!("the copy's name is not valid UTF-8"))?;
+    Ok(Outcome::Board { id: stem.to_owned(), title })
+}
 
 /// Whether this path is the create route.
 ///
@@ -197,7 +289,7 @@ pub fn create(
     caller: Option<&crate::accounts::Caller>,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let name = match clean_name(body) {
         Ok(name) => name,
         Err(reason) => return respond(stream, 400, "text/plain", reason.as_bytes(), origin),
@@ -252,7 +344,7 @@ pub fn rename_board(
     body: &[u8],
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let title = match clean_name(body) {
         Ok(title) => title,
         Err(reason) => return respond(stream, 400, "text/plain", reason.as_bytes(), origin),
@@ -299,32 +391,7 @@ fn create_one(data: &Path, name: &str) -> anyhow::Result<Outcome> {
             "there are already too many boards with names like that one\n",
         ));
     };
-
-    // This is the only write in `velmd` that brings a file into being, and `free_stem` above
-    // has already picked a name nothing is using. What follows is what makes that impossible
-    // to be wrong about.
-    //
-    // RULE ZERO: `create_new` is `O_CREAT | O_EXCL` — if anything at all is at this path (a
-    // board, a stale sidecar, a dangling symlink) it **fails** rather than opening or
-    // truncating it. It is the opposite of the writes this scan exists to catch, and the
-    // guarantee is the kernel's rather than this module's to remember.
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(file) => drop(file),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // The guarantee firing. Under the board lock this should be unreachable, so it is
-            // reported rather than retried: something outside this process is writing into the
-            // data directory, and quietly picking another name would hide the one fact worth
-            // knowing — most likely that `--data` is pointed somewhere it should not be.
-            anyhow::bail!(
-                "{} appeared between choosing the name and claiming it — \
-                 something else is writing into this data directory",
-                printable(&path.display().to_string())
-            );
-        }
-        Err(error) => {
-            anyhow::bail!("cannot create {}: {error}", printable(&path.display().to_string()))
-        }
-    }
+    claim(&path)?;
     // A zero-byte file is a valid empty SQLite database, so `BoardDb::open` initialises it
     // from here exactly as it would a path that did not exist.
     //
@@ -347,6 +414,40 @@ fn create_one(data: &Path, name: &str) -> anyhow::Result<Outcome> {
         .and_then(|stem| stem.to_str())
         .ok_or_else(|| anyhow::anyhow!("the new board's name is not valid UTF-8"))?;
     Ok(Outcome::Board { id: id.to_owned(), title: name.to_owned() })
+}
+
+/// Brings an empty file into being at `path`, or fails — never opens what is there.
+///
+/// Shared by create and duplicate, the two routes that make a board file: `free_stem` has
+/// already picked a name nothing is using, and this is what makes that impossible to be wrong
+/// about.
+fn claim(path: &Path) -> anyhow::Result<()> {
+    // The one way `velmd` brings a board file into being, and the caller's `free_stem` has
+    // already picked a name nothing is using. What follows is what makes that impossible to
+    // be wrong about.
+    //
+    // RULE ZERO: `create_new` is `O_CREAT | O_EXCL` — if anything at all is at this path (a
+    // board, a stale sidecar, a dangling symlink) it **fails** rather than opening or
+    // truncating it. It is the opposite of the writes this scan exists to catch, and the
+    // guarantee is the kernel's rather than this module's to remember.
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => drop(file),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // The guarantee firing. Under the board lock this should be unreachable, so it is
+            // reported rather than retried: something outside this process is writing into the
+            // data directory, and quietly picking another name would hide the one fact worth
+            // knowing — most likely that `--data` is pointed somewhere it should not be.
+            anyhow::bail!(
+                "{} appeared between choosing the name and claiming it — \
+                 something else is writing into this data directory",
+                printable(&path.display().to_string())
+            );
+        }
+        Err(error) => {
+            anyhow::bail!("cannot create {}: {error}", printable(&path.display().to_string()))
+        }
+    }
+    Ok(())
 }
 
 /// Set the board's title. Runs with the board lock held and touches no socket.
@@ -374,7 +475,17 @@ fn set_board_title(data: &Path, id: &str, title: &str) -> anyhow::Result<Outcome
     // string that has already been validated; there is no path from a title to an unreadable
     // document, and a full serialise-and-parse of the whole board to rename it would be the
     // most expensive thing in the route by an order of magnitude.
-    db.save(&board)?;
+    //
+    // A rename is a change like any other, so it is on the automatic-restore-point schedule
+    // too; logged rather than answered for the reason `sync.rs` gives.
+    if db.save(&board)?
+        && let Err(error) = crate::history::automatic_point(&mut db, &board)
+    {
+        elog!(
+            "velmd: rename {}: the automatic restore point was not taken: {error:#}",
+            printable(id)
+        );
+    }
     db.close()?;
 
     Ok(Outcome::Board { id: id.to_owned(), title: title.to_owned() })
@@ -535,6 +646,58 @@ mod tests {
         let dir = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_duplicate_path_yields_the_id_between_its_ends() {
+        assert_eq!(duplicate_target("/api/v1/boards/notes/duplicate"), Some("notes"));
+        assert_eq!(duplicate_target("/api/v1/boards/BMW%202020/duplicate"), Some("BMW%202020"));
+        assert_eq!(duplicate_target("/api/v1/boards//duplicate"), None);
+        assert_eq!(duplicate_target("/api/v1/boards/a/b/duplicate"), None);
+        assert_eq!(duplicate_target("/api/v1/boards/notes/rename"), None);
+    }
+
+    #[test]
+    fn a_copy_is_called_what_the_desktop_calls_it() {
+        assert_eq!(copy_title("Engine bay"), "Engine bay copy");
+        assert_eq!(copy_title("  "), "Untitled copy");
+        let long = copy_title(&"é".repeat(400));
+        assert_eq!(long.chars().count(), MAX_NAME);
+        assert!(long.ends_with(" copy"));
+    }
+
+    /// The whole board comes across — items, title rule, restore points — at a new id, and
+    /// the original is untouched.
+    #[test]
+    fn a_duplicate_is_a_whole_new_board_beside_the_original() {
+        let dir = scratch("duplicate");
+        let Outcome::Board { id, .. } = create_one(&dir, "Rear seats").unwrap() else {
+            panic!("the board was not created");
+        };
+        let original_path = board_by_id(&dir, &id).unwrap();
+        let original_bytes = std::fs::read(&original_path).unwrap();
+        {
+            let mut db = BoardDb::open(&original_path).unwrap();
+            let board = db.load().unwrap().unwrap();
+            db.create_restore_point(&board, "kept").unwrap();
+            db.close().unwrap();
+        }
+
+        let Outcome::Board { id: copy, title } = duplicate_one(&dir, &id).unwrap() else {
+            panic!("the board was not duplicated");
+        };
+        assert_eq!(title, "Rear seats copy");
+        assert_ne!(copy, id);
+        let copy_path = board_by_id(&dir, &copy).expect("the copy is listed");
+        let mut db = BoardDb::open(&copy_path).unwrap();
+        assert_eq!(db.load().unwrap().unwrap().title(), "Rear seats copy");
+        assert!(db.restore_points().unwrap().iter().any(|p| p.label.as_deref() == Some("kept")));
+        // The original still has its own title, and its file still opens as itself.
+        let mut original = BoardDb::open(&original_path).unwrap();
+        assert_eq!(original.load().unwrap().unwrap().title(), "Rear seats");
+        assert!(!original_bytes.is_empty());
+
+        assert_eq!(duplicate_one(&dir, "ghost").unwrap(), Outcome::NoSuchBoard);
     }
 
     #[test]
@@ -773,13 +936,23 @@ mod tests {
 
         set_board_title(&dir, &id, "Notes, revised").unwrap();
         let points = BoardDb::open(&path).unwrap().restore_points().unwrap();
-        assert_eq!(points.len(), 1, "the first change from the web left no restore point");
-        assert!(points[0].label.is_some(), "an automatic point is prunable; this one must not be");
+        let labelled: Vec<_> = points.iter().filter(|p| !p.automatic).collect();
+        assert_eq!(labelled.len(), 1, "the first change from the web left no restore point");
+        assert!(
+            labelled[0].label.is_some(),
+            "an automatic point is prunable; this one must not be"
+        );
+        // The rename is also on the automatic schedule, like any change: one automatic point of
+        // the renamed board, which is prunable and so cannot grow the file without bound.
+        assert_eq!(points.iter().filter(|p| p.automatic).count(), 1);
 
         // Once per board **ever**, not once per change: a labelled point is never pruned, so a
-        // point per rename would grow an irreplaceable board's file without bound.
+        // point per rename would grow an irreplaceable board's file without bound. And the
+        // second rename is inside the automatic interval, so it adds nothing at all.
         set_board_title(&dir, &id, "Notes, revised twice").unwrap();
-        assert_eq!(BoardDb::open(&path).unwrap().restore_points().unwrap().len(), 1);
+        let points = BoardDb::open(&path).unwrap().restore_points().unwrap();
+        assert_eq!(points.iter().filter(|p| !p.automatic).count(), 1);
+        assert_eq!(points.len(), 2);
     }
 
     #[test]

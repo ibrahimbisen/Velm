@@ -202,7 +202,7 @@ pub(crate) fn is_missing(path: &str) -> bool {
 /// The media type only: a parameter is legal, and refusing `application/octet-stream;
 /// something` would refuse a client that got the part that matters right. Case-insensitive,
 /// because a header value is not case-sensitive and a client that shouts is not an attacker.
-fn sent_as_bytes(headers: &BTreeMap<String, String>) -> bool {
+pub(crate) fn sent_as_bytes(headers: &BTreeMap<String, String>) -> bool {
     headers.get("content-type").is_some_and(|value| {
         value
             .split(';')
@@ -252,7 +252,7 @@ pub(crate) fn manifest_length(headers: &BTreeMap<String, String>) -> Result<usiz
 /// `Transfer-Encoding` is refused outright rather than implemented, which is `sync.rs`'s
 /// decision and its reasons: chunked framing would be a second body parser reachable from
 /// the network, and every client this server has sets a length.
-fn length_within(
+pub(crate) fn length_within(
     headers: &BTreeMap<String, String>,
     cap: usize,
     needs: &'static str,
@@ -439,7 +439,7 @@ pub(crate) fn upload(
     length: usize,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     // The same sentence and the same parse the GET route uses. Nothing has been read from the
     // socket at this point, so a bad name costs one refusal and no body.
     let Ok(expected) = hash.parse::<Hash>() else {
@@ -477,7 +477,7 @@ pub(crate) fn upload(
 /// The answer is a JSON array of the hashes that are **not** here, in the order asked and
 /// deduplicated, so it can never be longer than the question.
 pub(crate) fn missing(server: &Server, body: &[u8], stream: &TcpStream) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
     let Ok(asked) = serde_json::from_slice::<Vec<String>>(body) else {
         return respond(stream, 400, "text/plain", b"send a JSON array of blob hashes\n", origin);
     };
@@ -511,7 +511,6 @@ mod tests {
     use std::io::Write;
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
 
     /// A scratch directory that is unique per call and is never cleared.
     ///
@@ -531,19 +530,18 @@ mod tests {
     }
 
     fn server_for(dir: &Path) -> Server {
-        Server {
-            accounts: Mutex::new(crate::accounts::Accounts::open(dir)),
-            config: crate::serve::Config {
-                data: dir.join("boards"),
-                blobs: dir.join("blobs"),
-                web: None,
-                addr: "127.0.0.1:0".parse().unwrap(),
-                token: None,
-                app_origin: None,
-                behind_https: false,
-            },
-            boards: Mutex::new(()),
-        }
+        Server::new(crate::serve::Config {
+            data: dir.join("boards"),
+            blobs: dir.join("blobs"),
+            web: None,
+            addr: "127.0.0.1:0".parse().unwrap(),
+            token: None,
+            app_origins: Vec::new(),
+            behind_https: false,
+            create_folders: false,
+            sidecar: None,
+            parent_pid: None,
+        })
     }
 
     /// A real loopback pair, because these routes answer by writing to a socket.

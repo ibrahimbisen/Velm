@@ -79,20 +79,28 @@
 //!   does not move the server's worst-case buffer ceiling at all: `MAX_CONNECTIONS` is 16, and
 //!   16 × 8 MiB was already the accepted bound.
 //!
-//! # What a `.rtb` would add, and why there is no archive here
+//! # Pictures come from the Miro backups this server holds
 //!
 //! [`vellum_import::pipeline::import`] takes an optional [`vellum_import::rtb::ArchiveSet`],
-//! and it is the **only** source of image bytes — the clipboard carries references. This route
-//! passes `None`, so an imported picture arrives placed, sized and counted, with no pixels,
-//! and is reported in the answer's `missing_assets`. That is honest rather than ideal: an
-//! archive is a 114 MB upload, which is a different route with a different cap, and `--data`
-//! is a copy directory on a server rather than a folder the user drops files into.
+//! and it is the **only** source of image bytes — the clipboard carries references. ⚠ This
+//! route passed `None` until `archives.rs` existed, so every imported picture arrived placed,
+//! sized and counted, with no pixels. Now a backup (`.rtb`) uploaded once through
+//! `POST /api/v1/archives` — a different route with a different cap, because one is a hundred
+//! megabytes — is handed to every import, and the answer's `archive_matched` says whether
+//! one held the board the payload came from. A picture no held backup has is still reported in
+//! `missing_assets`, exactly as before.
+//!
+//! Two more routes share the decoder and create no board: `POST /api/v1/import/convert`
+//! answers the payload as a board's snapshot bytes for a tab to paste into the board it has
+//! open (its pictures go to the blob store, as `/import`'s do), and `POST /api/v1/import/peek`
+//! says what a payload is before anything is imported, and writes nothing at all.
 
 use std::ffi::OsString;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 
 use vellum_doc::Board;
+use vellum_import::rtb::ArchiveSet;
 use vellum_store::{BOARD_EXTENSION, BlobStore, BoardDb};
 
 use crate::serve::{Server, printable, respond};
@@ -113,6 +121,20 @@ pub(crate) const PATH: &str = "/api/v1/import";
 /// already uses for the same reason.
 pub(crate) fn is_import(path: &str) -> bool {
     path == PATH
+}
+
+/// The converter: the same import into a board that is never saved, answered as its snapshot.
+pub(crate) const PATH_CONVERT: &str = "/api/v1/import/convert";
+
+pub(crate) fn is_convert(path: &str) -> bool {
+    path == PATH_CONVERT
+}
+
+/// The import dialog's first look at a payload. Read-only.
+pub(crate) const PATH_PEEK: &str = "/api/v1/import/peek";
+
+pub(crate) fn is_peek(path: &str) -> bool {
+    path == PATH_PEEK
 }
 
 /// What a board is called when the request does not say.
@@ -153,7 +175,7 @@ pub(crate) fn handle(
     caller: Option<&crate::accounts::Caller>,
     stream: &TcpStream,
 ) -> anyhow::Result<()> {
-    let origin = server.config.app_origin.as_deref();
+    let origin = server.origin();
 
     // ⚠ **Strict, never `from_utf8_lossy`.** A clipboard payload is base64 inside an HTML
     // attribute, and lossy decoding replaces every bad byte with U+FFFD — which does not fail,
@@ -172,9 +194,14 @@ pub(crate) fn handle(
     // program cannot remove a file, so a failure after a board file exists leaves litter
     // nothing is allowed to sweep up.
     //
-    // `None` for the archive: there is no `.rtb` on this server, so items that need one import
-    // without their pixels and say so in the answer.
-    let imported = vellum_import::pipeline::import_to_new_board(html, None, &blobs);
+    // Pictures come from every Miro backup the server holds (`archives.rs`). With none, items
+    // that need one import without their pixels and say so in the answer.
+    let mut archives = crate::archives::archive_set(server)?;
+    let imported = vellum_import::pipeline::import_to_new_board(
+        html,
+        (!archives.is_empty()).then_some(&mut archives),
+        &blobs,
+    );
     let (mut board, outcome) = match imported {
         Ok(Some(pair)) => pair,
         // Not Miro's HTML at all. The ordinary answer to a paste from anywhere else, and a 400
@@ -194,7 +221,7 @@ pub(crate) fn handle(
         // overwhelmingly likely cause is the bytes, and logged in full because the other cause
         // is the operator's disk and only this line would ever say so.
         Err(error) => {
-            eprintln!("velmd: import: a {} byte payload did not import: {error:#}", body.len());
+            elog!("velmd: import: a {} byte payload did not import: {error:#}", body.len());
             return respond(
                 stream,
                 400,
@@ -206,9 +233,10 @@ pub(crate) fn handle(
     };
 
     // The title is set here rather than left to `import_to_new_board`, whose own naming step
-    // reads the archive — so with `None` for the archive it is inert and the board would carry
-    // the empty string `Board::new` starts with.
+    // reads the archive — inert unless exactly one backup is held, and then it names the board
+    // after that backup whatever the paste was. The title the caller chose wins.
     board.set_title(&title)?;
+    let matched = archive_matched(&archives, &outcome);
 
     // ⚠ Refuse to create a file holding a document that cannot be read back, **before** the
     // file exists. `crate::sync` runs the same check for a sharper reason — a merged write of
@@ -243,7 +271,118 @@ pub(crate) fn handle(
     if let Some(caller) = caller {
         crate::accounts::claim_board(server, id, caller);
     }
-    respond(stream, 200, "application/json", summary(id, &title, &outcome).as_bytes(), origin)
+    let answer = summary(id, &title, &outcome, matched);
+    respond(stream, 200, "application/json", answer.as_bytes(), origin)
+}
+
+/// Whether the paste came from a board one of the server's backups holds — which is what
+/// decides whether its pictures could be found at all.
+fn archive_matched(archives: &ArchiveSet, outcome: &vellum_import::ImportOutcome) -> bool {
+    outcome.source_board_id.as_deref().is_some_and(|id| archives.name_of(id).is_some())
+}
+
+/// `POST /api/v1/import/convert`: a Miro clipboard payload as a board that is never saved.
+///
+/// The paste-into-an-open-board half of the desktop's Miro import. The tab has the board open
+/// and must paste the items into it itself — at the pointer, selected, as one undo step — and
+/// send them through `/sync`, so that `/sync` stays the only route that changes an existing
+/// board. What it cannot do in a browser is decode the payload (the decoder reaches
+/// `vellum-link` for link cards) or recover pictures from a backup. So this does exactly that
+/// part: the import runs into a new, in-memory board, pictures go to the blob store as `/import`
+/// stores them, and the answer is the board's snapshot bytes for the tab to read the items out
+/// of. Nothing is created in the boards folder.
+///
+/// The import's summary travels in an `X-Velm-Import` header —
+/// `{"items":n,"degraded":n,"missing_assets":n,"archive_matched":b,"source_board_id":"..."|null}`
+/// — exposed to a cross-origin caller by the CORS block in `serve.rs`.
+pub(crate) fn convert(server: &Server, body: &[u8], stream: &TcpStream) -> anyhow::Result<()> {
+    let origin = server.origin();
+    let Ok(html) = std::str::from_utf8(body) else {
+        let why = b"an import payload must be UTF-8 text\n";
+        return respond(stream, 400, "text/plain", why, origin);
+    };
+    let blobs = BlobStore::open(&server.config.blobs)?;
+    let mut archives = crate::archives::archive_set(server)?;
+    let imported = vellum_import::pipeline::import_to_new_board(
+        html,
+        (!archives.is_empty()).then_some(&mut archives),
+        &blobs,
+    );
+    let (board, outcome) = match imported {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            let why = b"that is not a Miro clipboard payload\n";
+            return respond(stream, 400, "text/plain", why, origin);
+        }
+        Err(error) => {
+            elog!("velmd: convert: a {} byte payload did not import: {error:#}", body.len());
+            let why = b"that Miro payload could not be imported\n";
+            return respond(stream, 400, "text/plain", why, origin);
+        }
+    };
+    let bytes = board.to_bytes()?;
+    let degraded: usize = outcome.degraded.iter().map(|(_, n)| n).sum();
+    let source = match &outcome.source_board_id {
+        Some(source) => crate::serve::json_string(&ascii_only(source)),
+        None => "null".to_owned(),
+    };
+    let header = format!(
+        "X-Velm-Import: {{\"items\":{},\"degraded\":{degraded},\"missing_assets\":{},\
+         \"archive_matched\":{},\"source_board_id\":{source}}}",
+        outcome.total(),
+        outcome.missing_assets.len(),
+        archive_matched(&archives, &outcome),
+    );
+    crate::serve::respond_with(stream, 200, "application/octet-stream", &bytes, origin, &[header])
+}
+
+/// `POST /api/v1/import/peek`: what a payload is, before anything is imported.
+///
+/// For the import dialog's name field, filled the desktop's way (`vellum-app` `actions.rs`):
+/// the payload's `boardId`, and the name of that board when one of the backups this server
+/// holds (`archives.rs`) is of it.
+///
+/// ```text
+/// {"miro":true,"board_id":"7t3vC4IWfus="|null,"name":"Reference Board"|null,"widgets":596}
+/// {"miro":false}   anything that is not a Miro payload — 200, as it is an answer, not a fault
+/// ```
+///
+/// A payload that *is* Miro's and will not decode is a 400, as `/import` answers it. Nothing
+/// is stored and no archive is opened: the name comes from the list of held backups.
+pub(crate) fn peek(server: &Server, body: &[u8], stream: &TcpStream) -> anyhow::Result<()> {
+    let origin = server.origin();
+    let Ok(html) = std::str::from_utf8(body) else {
+        let why = b"an import payload must be UTF-8 text\n";
+        return respond(stream, 400, "text/plain", why, origin);
+    };
+    let decoded = match vellum_import::clipboard::decode(html) {
+        Ok(Some(decoded)) => decoded,
+        Ok(None) => return respond(stream, 200, "application/json", b"{\"miro\":false}", origin),
+        Err(error) => {
+            elog!("velmd: peek: a {} byte payload did not decode: {error:#}", body.len());
+            let why = b"that Miro payload could not be read\n";
+            return respond(stream, 400, "text/plain", why, origin);
+        }
+    };
+    let board_id = decoded.board_id();
+    let name = match board_id {
+        Some(id) => crate::archives::name_of(server, id)?,
+        None => None,
+    };
+    let or_null =
+        |text: Option<&str>| text.map_or_else(|| "null".to_owned(), crate::serve::json_string);
+    let answer = format!(
+        "{{\"miro\":true,\"board_id\":{},\"name\":{},\"widgets\":{}}}",
+        or_null(board_id),
+        or_null(name.as_deref()),
+        decoded.objects().len()
+    );
+    respond(stream, 200, "application/json", answer.as_bytes(), origin)
+}
+
+/// A header value carries ASCII only; anything else in a payload's board id becomes `?`.
+fn ascii_only(text: &str) -> String {
+    text.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).collect()
 }
 
 /// Write the board to a name nothing was using, and answer where it went.
@@ -371,7 +510,12 @@ fn title_in(query: &str) -> String {
 /// `[profile.release]` has overflow checks off, so the client would be served a number near
 /// `usize::MAX` as fact. The two figures it is built from are sent instead, which says the same
 /// thing and cannot be wrong.
-fn summary(id: &str, title: &str, outcome: &vellum_import::ImportOutcome) -> String {
+fn summary(
+    id: &str,
+    title: &str,
+    outcome: &vellum_import::ImportOutcome,
+    archive_matched: bool,
+) -> String {
     let degraded: usize = outcome.degraded.iter().map(|(_, n)| n).sum();
     let source = match &outcome.source_board_id {
         Some(source) => crate::serve::json_string(source),
@@ -379,7 +523,8 @@ fn summary(id: &str, title: &str, outcome: &vellum_import::ImportOutcome) -> Str
     };
     format!(
         "{{\"id\":{},\"title\":{},\"items\":{},\"degraded\":{degraded},\
-         \"assets_recovered\":{},\"missing_assets\":{},\"source_board_id\":{source}}}",
+         \"assets_recovered\":{},\"missing_assets\":{},\"source_board_id\":{source},\
+         \"archive_matched\":{archive_matched}}}",
         crate::serve::json_string(id),
         crate::serve::json_string(title),
         outcome.total(),
@@ -401,9 +546,9 @@ fn summary(id: &str, title: &str, outcome: &vellum_import::ImportOutcome) -> Str
 /// is the `locked: false` trap, and CLAUDE.md records a log injection through a board id that
 /// shipped for exactly that reason.
 fn report(id: &str, outcome: &vellum_import::ImportOutcome) {
-    println!("velmd: imported a Miro payload as {}", printable(id));
+    crate::lifecycle::say(format_args!("velmd: imported a Miro payload as {}", printable(id)));
     for line in outcome.to_string().lines() {
-        println!("  {}", printable(line));
+        crate::lifecycle::say(format_args!("  {}", printable(line)));
     }
 }
 
@@ -415,7 +560,6 @@ mod tests {
     use serde_json::{Value, json};
     use std::io::Read;
     use std::net::TcpListener;
-    use std::sync::Mutex;
 
     /// A scratch directory that is unique per call and is never cleared.
     ///
@@ -473,21 +617,18 @@ mod tests {
     }
 
     fn server_for(dir: &Path) -> Server {
-        Server {
-            // Fresh and empty: these tests are about the importer, and an account store that
-            // came from anywhere else would make them depend on a file none of them writes.
-            accounts: std::sync::Mutex::new(crate::accounts::Accounts::open(dir)),
-            config: crate::serve::Config {
-                data: dir.join("boards"),
-                blobs: dir.join("blobs"),
-                web: None,
-                addr: "127.0.0.1:0".parse().unwrap(),
-                token: None,
-                app_origin: None,
-                behind_https: false,
-            },
-            boards: Mutex::new(()),
-        }
+        Server::new(crate::serve::Config {
+            data: dir.join("boards"),
+            blobs: dir.join("blobs"),
+            web: None,
+            addr: "127.0.0.1:0".parse().unwrap(),
+            token: None,
+            app_origins: Vec::new(),
+            behind_https: false,
+            create_folders: false,
+            sidecar: None,
+            parent_pid: None,
+        })
     }
 
     /// A real loopback pair, because [`handle`] answers by writing to a socket.
@@ -745,7 +886,7 @@ mod tests {
     /// that reads as the import having gone wrong after it went right.
     #[test]
     fn a_title_with_a_quote_in_it_stays_valid_json() {
-        let json = summary("a-board", "the \"good\" board", &empty_outcome(0));
+        let json = summary("a-board", "the \"good\" board", &empty_outcome(0), false);
         assert!(json.contains("\\\"good\\\""), "{json}");
         assert_eq!(json.matches('{').count(), 1, "{json}");
     }

@@ -1,0 +1,20 @@
+[package]
+name = "vellum-words"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Every Velm item's words, including the four structured widgets whose text sits inside a JSON token: one derivation for the desktop, the browser's find bar and velmd's search."
+
+# Moved out of `vellum-project` (`src/words.rs`) so `velmd` can depend on it instead of including
+# the file by path: `vellum-project` carries the canvas palette, and its default features link
+# wgpu. `vellum-project` re-exports this crate as `words`, so its callers did not change.
+[dependencies]
+vellum-doc.workspace = true
+# The four structured widgets' own models, so a token is read by the type that writes it rather
+# than by a second copy of its shape. All four are pure serde models.
+vellum-table.workspace = true
+vellum-chart.workspace = true
+vellum-mindmap.workspace = true
+vellum-flow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

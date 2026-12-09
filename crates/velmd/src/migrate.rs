@@ -33,7 +33,7 @@ pub fn verify(data: &Path, manifest_path: &Path) -> anyhow::Result<()> {
     }
 
     let boards = expected.entries.iter().filter(|e| e.path.ends_with(".vellum")).count();
-    println!(
+    out!(
         "{boards} boards · {} files · {} mismatches · {} missing",
         expected.entries.len(),
         mismatched.len(),
@@ -47,10 +47,10 @@ pub fn verify(data: &Path, manifest_path: &Path) -> anyhow::Result<()> {
     // board title; this is the third module to get the same treatment, and it is here because
     // the previous two were found by a review rather than by looking for siblings.
     for path in missing.iter().take(20) {
-        println!("  MISSING   {}", crate::serve::printable(path));
+        out!("  MISSING   {}", crate::serve::printable(path));
     }
     for path in mismatched.iter().take(20) {
-        println!("  MISMATCH  {}", crate::serve::printable(path));
+        out!("  MISMATCH  {}", crate::serve::printable(path));
     }
 
     // Extra files are reported and are **not** a failure. The manifest is taken before the
@@ -58,14 +58,14 @@ pub fn verify(data: &Path, manifest_path: &Path) -> anyhow::Result<()> {
     // files; a stricter rule would fail a perfectly good migration for a lock file.
     let extra = found.len().saturating_sub(expected.entries.len() - missing.len());
     if extra > 0 {
-        println!("  ({extra} file(s) present here that the manifest did not record — not an error)");
+        out!("  ({extra} file(s) present here that the manifest did not record — not an error)");
     }
 
     anyhow::ensure!(
         missing.is_empty() && mismatched.is_empty(),
         "the copy is not identical to the source — do not continue; re-run the copy"
     );
-    println!("\nEvery file arrived intact.");
+    out!("\nEvery file arrived intact.");
     Ok(())
 }
 
@@ -132,7 +132,7 @@ pub fn import(from: &Path, data: &Path) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("copying {}: {e}", entry.path))?;
         copied += 1;
     }
-    println!("copied {copied} file(s), {skipped} already present and identical\n");
+    out!("copied {copied} file(s), {skipped} already present and identical\n");
 
     check_boards(data)
 }
@@ -173,7 +173,7 @@ pub fn snapshot(board_path: &Path, out: &Path) -> anyhow::Result<()> {
     );
     // RULE ZERO: `write` opens create+truncate; the `exists` check above is the guard.
     std::fs::write(out, &bytes)?;
-    println!(
+    out!(
         "{} — {items} items, {} KB of snapshot → {}",
         board.title(),
         bytes.len() / 1024,
@@ -253,14 +253,14 @@ pub fn export_blobs(board_path: &Path, blobs: &Path, out: &Path) -> anyhow::Resu
         std::fs::copy(&source, &target)?;
         copied += 1;
     }
-    println!(
+    out!(
         "{} asset(s) referenced · {copied} copied · {absent} not in the store",
         wanted.len()
     );
     // Named rather than silent: an id that is not a hash means either a board written by
     // something else or an attempt at one of the paths above, and both are worth seeing.
     if malformed > 0 {
-        println!("{malformed} asset id(s) were not valid hashes and were skipped");
+        out!("{malformed} asset id(s) were not valid hashes and were skipped");
     }
     Ok(())
 }
@@ -274,7 +274,7 @@ pub fn export_blobs(board_path: &Path, blobs: &Path, out: &Path) -> anyhow::Resu
 fn check_boards(data: &Path) -> anyhow::Result<()> {
     let boards_dir = data.join("boards");
     if !boards_dir.is_dir() {
-        println!("no boards/ directory here — nothing to check");
+        out!("no boards/ directory here — nothing to check");
         return Ok(());
     }
 
@@ -300,19 +300,19 @@ fn check_boards(data: &Path) -> anyhow::Result<()> {
     }
 
     let width = rows.iter().map(|(n, _, _)| n.len()).max().unwrap_or(4).min(44);
-    println!("{:<width$}  {:>7}  TITLE", "FILE", "ITEMS", width = width);
+    out!("{:<width$}  {:>7}  TITLE", "FILE", "ITEMS", width = width);
     for (name, title, items) in &rows {
         // ⚠ **A board's title is document content**, and `POST /sync` is exactly the route
         // that lets an authorised client rename one — so this is the same string class the
         // sync log sanitises, in the module the fix for that did not visit. `import` runs
         // this unconditionally and is documented re-runnable, so it is not a rare path.
-        println!(
+        out!(
             "{name:<width$}  {items:>7}  {}",
             crate::serve::printable(title),
             width = width
         );
     }
-    println!("\n{} board(s) opened and readable", rows.len());
+    out!("\n{} board(s) opened and readable", rows.len());
 
     // ⚠ The failures are reported BEFORE the zero-board check below, and the order is the
     // whole point. If every board fails to open, `rows` is empty and `unreadable` is full --
@@ -321,11 +321,11 @@ fn check_boards(data: &Path) -> anyhow::Result<()> {
     // message that is false on both counts, in the one situation where the user most needs
     // the real reason.
     if !unreadable.is_empty() {
-        println!("\n{} board(s) could NOT be read:", unreadable.len());
+        out!("\n{} board(s) could NOT be read:", unreadable.len());
         for line in &unreadable {
             // The line is a file name plus a SQLite or Loro error, and a file name comes off
             // the disk this is pointed at.
-            println!("  {}", crate::serve::printable(line));
+            out!("  {}", crate::serve::printable(line));
         }
         anyhow::bail!("some boards did not load — stop and ask before going further");
     }
@@ -356,7 +356,7 @@ fn inspect(path: &Path) -> anyhow::Result<(String, usize)> {
     // launch, and it is far better to learn a board needs recovery now than the first time
     // it is opened from an iPad.
     if db.recovery().unclean_shutdown && db.recover()?.is_some() {
-        println!("  (recovered a board that had been left unclean: {})", path.display());
+        out!("  (recovered a board that had been left unclean: {})", path.display());
     }
 
     // ⚠ `check_integrity` answers `Result<bool>`, and the bool is the answer. Writing
