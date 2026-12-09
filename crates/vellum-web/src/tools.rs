@@ -1,4 +1,4 @@
-//! The tool palette, and the gesture that makes something.
+//! The tool palette, and the gestures that make, draw and erase things.
 //!
 //! # What this is
 //!
@@ -6,38 +6,45 @@
 //! other half of a board: a **create** gesture. A tool is armed from the page, a press
 //! starts a placement, the drag previews it, and the release writes **one** undo step to
 //! the document. It is `vellum_app::actions`' placing path — `default_size`,
-//! `swept_placement`, `place`, `commit_stroke`, `draw_connector`, `erase_objects_at` —
-//! reduced to what a tab can reach and no further.
+//! `snapped_placement`, `place`, `commit_stroke`, `draw_connector_from`, `erase_at`,
+//! `erase_objects_at`, `finish_erase` — together with `vellum_ui`'s four flyouts: the shape
+//! picker, the pen's kind, width and colour, the eraser's mode and size, and the sticky pack.
 //!
 //! `web/tools.js` is the contract on the other side. Its `TOOL_GROUPS` and `MORE_TOOLS`
 //! name fourteen ids and [`Tool::from_name`] answers those exact strings; its `EXPORTS`
-//! table names `set_tool`, which is [`set_tool`] below.
+//! table names `set_tool`, which is [`set_tool`] below, and its flyouts call the
+//! `velm_set_*` exports at the bottom of this file.
 //!
-//! # ⚠ Two tools are refused, by name, and that is the honest answer
+//! # The pure halves live in `tools/`, and they are tested
 //!
-//! `CLAUDE.md` feedback 36: *"never describe a gesture the user cannot perform."* Two of
-//! the fourteen would produce an item this build can never finish:
+//! `vellum-web` is `#![cfg(target_arch = "wasm32")]`, so nothing in *this* file is compiled
+//! by `cargo test`. Every decision that does not need a board is therefore a module of its
+//! own under `src/tools/` — the presets ([`pen`]), the picker ([`catalogue`]), the snapping
+//! glue ([`snapping`]), the eraser's geometry ([`erase`]), a connector's two ends ([`wire`]),
+//! the crate's one undo-grouping helper ([`undo`]) and the caret's blink ([`blink`]) — and
+//! `crates/vellum-web/tests/tools_logic.rs` compiles those very files natively and runs
+//! their tests. What is left here is wiring: lookups on the board, the writes, the draw
+//! calls. [`velm_tool_report`] is still the check for that half, for the reason
+//! `velm_edit_report` exists.
 //!
-//! - **Text** makes an `ItemKind::Text` with empty words, and a text item with no words
-//!   draws **nothing at all**. There is no on-canvas caret in a tab, so it could not be
-//!   filled in here and it could not be found again — an invisible item somebody has to
-//!   clean up on the desktop. A sticky is fine by the same test (a wordless sticky is a
-//!   visible colour block), a shape is fine (it has a fill and an outline), and a frame is
-//!   fine because it is born carrying the title `"Frame"`, exactly as the desktop's is.
-//! - **Image** needs a file picker and a blob upload, and this crate has neither. The
-//!   desktop says the same thing in as many words when its own Image tool is released.
+//! # ⚠ One tool is refused, by name, and that is the honest answer
 //!
-//! Both answer `false` from [`set_tool`] and are absent from [`tools_available`], so the
-//! palette can grey them with the reason rather than arming a tool that does nothing.
+//! `CLAUDE.md` feedback 36: *"never describe a gesture the user cannot perform."* **Image**
+//! needs a file picker and a blob upload this tool layer does not drive (`pictures.js`
+//! places pictures by paste and drop instead), and the desktop says the same thing in as
+//! many words when its own Image tool is released. It answers `false` from [`set_tool`] and
+//! is absent from [`tools_available`], so the palette can grey it with the reason rather
+//! than arming a tool that does nothing.
 //!
 //! # ⚠ The preview and the created item are one decision
 //!
-//! [`swept_placement`] is called twice — once by [`ToolState::preview`] every frame of the
-//! drag, once by [`ToolState::release`] — and never reimplemented. *"a preview that
-//! disagrees with what it previews is worse than none, because it is believed."* The pen
-//! goes further: [`stroke_placement`] is what both the live tessellation and the committed
-//! item's centre are derived from, so a stroke does not shift the instant the button
-//! comes up.
+//! A placing box is worked out — swept, then snapped — at the press and at every move, and
+//! **stored on the gesture**; the painter draws it and the release writes it. Nothing
+//! re-derives it in between, so a camera that moved between the last pointer sample and the
+//! release cannot give the two different answers. *"a preview that disagrees with what it
+//! previews is worse than none, because it is believed."* The pen goes further:
+//! [`stroke_placement`] is what both the live tessellation and the committed item's centre
+//! are derived from, so a stroke does not shift the instant the button comes up.
 //!
 //! # ⚠ A placing drag must draw while it is drawn
 //!
@@ -63,27 +70,25 @@
 //! So the threshold is 8 **device** pixels, divided by the zoom into world units
 //! [`Gesture::Box::click_floor`] **at the press** and carried on the gesture. Captured
 //! rather than recomputed so that a wheel zoom mid-gesture cannot give the preview and the
-//! commit two different answers — which is the same property the shared function exists
-//! for, and it would be quietly lost by reading `camera.zoom()` in both places.
+//! commit two different answers. The connector's floor ([`CONNECTOR_FLOOR_PIXELS`]) is the
+//! same decision for the same reason.
 //!
 //! # ⚠ The undo group
 //!
 //! Trap 11, re-found three times: Loro's `group_start` answers `UndoGroupAlreadyStarted`
 //! when a group is open, `group_end` merely clears the slot, there is no depth count, and
-//! nothing else ever closes one — so a `?` escaping between begin and end breaks **every**
-//! grouped operation for the rest of the session. There is no `Editor::edit` here, so
-//! [`grouped`] is this file's chokepoint and it takes an **infallible** closure: there is
-//! nothing to `?` on, so the failure is unrepresentable rather than recovered.
+//! nothing else ever closes one. **One helper pairs begin and end** — [`undo::grouped`],
+//! re-exported as `crate::edit::grouped`, for this file, `edit.rs`, `handles.rs` and
+//! `caret.rs` (`style.rs` keeps a copy of its own for now) — and its closure is infallible,
+//! so a `?` cannot escape between the two.
 //!
-//! It is the third copy of that function in this crate — `edit.rs` and `style.rs` each
-//! have one, and the two already disagree about the begin-failure path (`edit.rs` closes
-//! the leaked group and refuses; `style.rs` refuses without closing). This one follows
-//! `edit.rs`: nothing in a tab holds a group deliberately across calls — there is no
-//! caret, and the eraser below deletes once on release rather than per dab — so a group
-//! that is already open is always a leak, and closing it is the rescue rather than a
-//! theft of somebody's unfinished gesture. **The durable fix is one `pub(crate) fn
-//! grouped` shared by all three**, and it is worth doing the next time one of them is
-//! touched.
+//! The eraser is the one gesture here that holds a group **across** calls, exactly as the
+//! desktop's does: it erases live, per dab, so a sweep you cannot see working is not a
+//! sweep, and one ⌘Z still puts back everything one sweep took. The group opens on the
+//! first dab that changes something and [`finish_erase`] closes it — from the release, and
+//! from every way a sweep ends without one: `pointercancel`, a tool change, Escape, editing
+//! being switched off, an undo or a delete arriving mid-sweep. Feedback 30's list, which is
+//! the list of ways the desktop leaked this exact group.
 //!
 //! # ⚠ Reproject after every change
 //!
@@ -93,33 +98,45 @@
 //! where items used to be. `Editor::edit`'s hardest-won line, said here for the third time
 //! in this crate.
 //!
-//! # Nothing here can be tested
+//! # The flyouts' choices outlive the board
 //!
-//! `vellum-web` is `#![cfg(target_arch = "wasm32")]`, so no test in this crate is ever
-//! compiled. [`velm_tool_report`] is the honest check that is available, for the reason
-//! `velm_edit_report` and `camera_report` exist: a fixture dispatches real pointer events
-//! at the real listeners and then asks what happened. Trap 9's lesson — a fixture that
-//! calls the handler directly starts downstream of everything that can go wrong.
-//!
-//! The pure decisions are free functions over plain values — [`swept_placement`],
-//! [`stroke_placement`], [`decimate`] — so they can be moved to `vellum-project`, where
-//! the tests run. `edit.rs` makes the same recommendation about its own three.
+//! The shape, the pen, the eraser's mode, the sticky colour and the two snapping switches
+//! are properties of the **next** thing placed, never of anything on the board — the
+//! desktop keeps them in its chrome, not in a document. Here they live in one cell beside
+//! the viewer rather than on it ([`choices`]), so they survive a board switch, and so the
+//! page can set them before the board has finished loading, exactly as `theme_mode` keeps
+//! the theme.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
 
-use vellum_doc::{
-    ArrowKind, Board, ConnectorEnd, Dash, ItemId as DocId, ItemKind, NewItem, Placement, Routing,
-    StyledText,
-};
+use vellum_doc::{Board, Color, ItemId as DocId, ItemKind, NewItem, Placement, StyledText};
 use vellum_project::project::Projection;
 use vellum_project::theme::Theme;
 use vellum_render::{DrawList, QuadInstance, Rgba, ShapeStyle};
-use vellum_scene::{Camera, ItemId as SceneId, WorldPoint, WorldRect};
+use vellum_scene::{Camera, ItemId as SceneId, ScreenPoint, WorldPoint, WorldRect};
+use vellum_shapes::Shape;
 
-use crate::edit::Ring;
+pub(crate) mod blink;
+pub(crate) mod catalogue;
+pub(crate) mod erase;
+pub(crate) mod pen;
+pub(crate) mod place;
+pub(crate) mod snapping;
+pub(crate) mod undo;
+pub(crate) mod wire;
+
+/// The desktop's relative snapping, from `vellum-project` (one derivation for both clients).
+pub(crate) use vellum_project::snap;
+
+pub use place::{Tool, decimate, stroke_placement, swept_placement};
+
+use pen::{EraserMode, PenPreset};
+use place::world_units;
+use snap::Guide;
+use snapping::Context;
 
 /// How far a placing drag must travel on **both** axes before it sizes the item it makes,
 /// in **device pixels**.
@@ -129,318 +146,133 @@ use crate::edit::Ring;
 /// survive: at 100% zoom the two are byte for byte the same threshold.
 const CLICK_FLOOR_PIXELS: f64 = 8.0;
 
-/// The pen's width, in world units.
-///
-/// `vellum_ui::PenKind::Pen::default_width`. The browser has no pen flyout — there is no
-/// nib, no colour and no translucency to choose — so this is the one number, and the
-/// stroke's colour is left `None`, which every reader resolves to the theme's own ink.
-/// That is deliberately not a copy of `color::INK`: a constant duplicated across a crate
-/// boundary is the `THEME_BORDER` trap, and `None` cannot go stale.
-const PEN_WIDTH: f64 = 4.0;
-
-/// The object eraser's reach, in world units.
-///
-/// `vellum_app`'s `ERASER_MIN_RADIUS`, which on the desktop is a floor under the pen's
-/// chosen width. With no pen flyout here it is simply the radius.
-const ERASER_RADIUS: f64 = 6.0;
-
-/// A connector's stroke width, in world units. `vellum_app`'s `CONNECTOR_THICKNESS`.
-const CONNECTOR_THICKNESS: f64 = 2.0;
-
 /// The shortest connector worth writing, in **device** pixels.
 ///
 /// Two ends in the same place is not a connector, and silently making a one-unit one
 /// leaves an invisible item on the board. In device pixels for [`CLICK_FLOOR_PIXELS`]'s
 /// reason, and generously larger than it because a connector that lands on the item it
-/// started from is worse than one that was refused.
-const CONNECTOR_FLOOR_PIXELS: f64 = 12.0;
+/// started from is worse than one that was refused. The desktop's floor is
+/// `DRAG_TO_SIZE`, 8 world units; the two agree at 150% zoom.
+pub(crate) const CONNECTOR_FLOOR_PIXELS: f64 = 12.0;
 
-/// How thick the preview's outline is drawn, in **device** pixels.
+/// How thick a gesture's outline is drawn, in **device** pixels: `draw::SELECTION_WIDTH`.
 ///
 /// The same shape as `SELECTION_RING_WIDTH` and for the same reason (feedback 32): an
 /// outline that holds its device width reads as an outline at every zoom, where a
 /// world-unit one is invisible at 4% and a slab at 8×. Two rather than one, because this
-/// is a gesture in flight rather than a resting state — `SELECTION_WIDTH` keeps 2.0 on the
-/// desktop for exactly the marquee, the placing preview and the pending connector.
-const PREVIEW_WIDTH: f64 = 2.0;
+/// is a gesture in flight rather than a resting state — the desktop keeps 2.0 for exactly
+/// the marquee, the placing preview and the pending connector.
+pub(crate) const PREVIEW_WIDTH: f64 = 2.0;
+
+/// One device pixel: `draw::HAIRLINE`, the edge a frame or a shape preview is drawn with.
+const HAIRLINE: f64 = 1.0;
+
+/// A sticky's corner radius, in world units: `draw::STICKY_RADIUS`.
+const STICKY_RADIUS: f32 = 4.0;
 
 // ---------------------------------------------------------------------------------------
-// The tools
+// The flyouts' choices, the pointer, and what the page is told.
 // ---------------------------------------------------------------------------------------
 
-/// What the palette can arm.
+/// What the four flyouts and the two snapping switches have chosen.
 ///
-/// The names are `web/tools.js`'s ids, and they are the wire: `mindmap` rather than
-/// `mind_map`, `kanban` rather than `kanban_board`. A name this build does not know is
-/// refused rather than silently mapped to Select — arming the wrong tool is worse than
-/// arming none, because the next click makes something nobody asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Tool {
-    #[default]
-    Select,
-    Hand,
-    Sticky,
-    Text,
-    Shape,
-    Frame,
-    Pen,
-    Eraser,
-    Connector,
-    Table,
-    Chart,
-    Kanban,
-    MindMap,
-    Image,
+/// See the module header for why this lives beside the viewer rather than on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Choices {
+    /// The shape the shape tool places — `ToolbarState::shape`, a rectangle until chosen.
+    pub shape: Shape,
+    /// The pen's kind, width and colour. The width is also the eraser's size: one number,
+    /// one control, as on the desktop.
+    pub pen: PenPreset,
+    pub eraser: EraserMode,
+    /// The sticky tool's colour — `ToolbarState::sticky` — or `None` for the palette's own
+    /// yellow, which is what `background: None` means to every reader.
+    pub sticky: Option<Color>,
+    /// *Align objects* and *Snap to grid*.
+    pub snapping: snapping::Settings,
 }
 
-impl Tool {
-    /// Every tool the palette draws, in the order `web/tools.js` draws them.
-    pub const ALL: [Self; 14] = [
-        Self::Select,
-        Self::Hand,
-        Self::Sticky,
-        Self::Text,
-        Self::Shape,
-        Self::Frame,
-        Self::Pen,
-        Self::Eraser,
-        Self::Connector,
-        Self::Table,
-        Self::Chart,
-        Self::Kanban,
-        Self::MindMap,
-        Self::Image,
-    ];
-
-    /// The id `web/tools.js` uses, which is also what [`current_tool`] answers.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Select => "select",
-            Self::Hand => "hand",
-            Self::Sticky => "sticky",
-            Self::Text => "text",
-            Self::Shape => "shape",
-            Self::Frame => "frame",
-            Self::Pen => "pen",
-            Self::Eraser => "eraser",
-            Self::Connector => "connector",
-            Self::Table => "table",
-            Self::Chart => "chart",
-            Self::Kanban => "kanban",
-            Self::MindMap => "mindmap",
-            Self::Image => "image",
+impl Default for Choices {
+    fn default() -> Self {
+        Self {
+            shape: Shape::Rectangle,
+            pen: PenPreset::default(),
+            eraser: EraserMode::default(),
+            sticky: None,
+            snapping: snapping::Settings::default(),
         }
-    }
-
-    /// The tool a name asks for, or `None`.
-    ///
-    /// Exact match on the palette's own id. Not case-folded and not trimmed: this is a
-    /// wire format between two files in one repository, and being lenient here would let a
-    /// typo in the page look like a working button for as long as nobody pressed it.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|tool| tool.name() == name)
-    }
-
-    /// Why this build refuses to arm the tool, or `None` when it can.
-    ///
-    /// A sentence, because it is what the page shows. See the module header for the rule
-    /// that produces this list and for why a wordless sticky is not on it.
-    ///
-    /// ⚠ **Text's refusal is conditional on something being built in parallel, and this is
-    /// the line that reverses it.** `crates/vellum-web/src/caret.rs` is an on-canvas caret
-    /// for the browser, with `caret::begin(viewer, scene, replacing)` — the same hop
-    /// `vellum_app`'s `place` makes when it drops the cursor into a note it has just placed.
-    /// The moment that module is in the tree, drop the `Text` arm below and add the
-    /// begin-editing call to [`pointer_up`](self::pointer_up); the report that came with this
-    /// file has both edits written out. Nothing else about Text needs changing —
-    /// [`Tool::default_size`] and [`kind_for_tool`] are only missing an arm each. It is
-    /// refused today because it is refused today, not because it is hard.
-    #[must_use]
-    pub const fn refusal(self) -> Option<&'static str> {
-        match self {
-            Self::Image => Some("placing an image needs a file picker this build has not got"),
-            _ => None,
-        }
-    }
-
-    /// Whether the tool stays armed after it has been used.
-    ///
-    /// `vellum_ui::Tool::is_continuous`, and the reasoning is the desktop's: every create
-    /// tool disarms so that a stray click cannot make an item nobody wanted, and the two
-    /// drawing tools are the exception because for them the risk does not exist. A stray
-    /// click with the pen makes **nothing** — [`stroke_placement`] wants two points before
-    /// it keeps anything — and one with the eraser erases nothing. Nobody draws exactly
-    /// one stroke.
-    ///
-    /// Select and Hand are continuous because they create nothing to disarm from.
-    #[must_use]
-    pub const fn is_continuous(self) -> bool {
-        matches!(self, Self::Select | Self::Hand | Self::Pen | Self::Eraser)
-    }
-
-    /// The size this tool gives an item placed with a **click** rather than a drag.
-    ///
-    /// `vellum_app::ActiveState::default_size`, numbers included, so a sticky made in a tab
-    /// is the same 199 × 228 as one made on the Mac and the two front ends do not draw
-    /// subtly different boards.
-    ///
-    /// `None` for everything that makes nothing rectangular: Select and Hand, the pen and
-    /// the eraser, which act on the board directly, the connector, which is a line between
-    /// two things rather than a box, and Image, which this build refuses.
-    #[must_use]
-    pub const fn default_size(self) -> Option<(f64, f64)> {
-        match self {
-            // Miro's default sticky, and the size of every note on the reference board.
-            Self::Sticky => Some((199.0, 228.0)),
-            Self::Text => Some((240.0, 48.0)),
-            // A square, so a first click with the shape tool gives a circle rather than an
-            // ellipse — the desktop's own note, and it still applies here even though this
-            // build's shape tool only makes rectangles.
-            Self::Shape => Some((200.0, 200.0)),
-            // 16:9, because a frame is a slide.
-            Self::Frame => Some((1_600.0, 900.0)),
-            // Miro's own insert: a 3 × 3 with a header row, in a box whose columns are
-            // comfortably wider than a word.
-            Self::Table => Some((480.0, 220.0)),
-            Self::Chart => Some((480.0, 320.0)),
-            // `vellum_app::kanban::DEFAULT_SIZE` and `mindmap::DEFAULT_SIZE`. Both are held
-            // to their own content by a test **there** — a kanban that overflowed would
-            // draw outside its own item, since `vellum-flow` lays overflow out past the
-            // edge on purpose and nothing scrolls. Copied rather than derived because those
-            // modules are in `vellum-app`, which does not compile for this target at all.
-            Self::Kanban => Some((720.0, 420.0)),
-            Self::MindMap => Some((520.0, 260.0)),
-            Self::Select
-            | Self::Hand
-            | Self::Pen
-            | Self::Eraser
-            | Self::Connector
-            | Self::Image => None,
-        }
-    }
-
-    /// Whether a press with this tool armed belongs to the tool layer rather than to
-    /// `edit.rs`.
-    ///
-    /// **Hand is in the list and creates nothing**, which is the point of it: claiming the
-    /// press is how the tool stops `edit.rs` picking an item up, and with nothing picked up
-    /// the one-finger drag in `input.rs` falls through to the camera pan. Without this the
-    /// Hand tool would be indistinguishable from Select.
-    #[must_use]
-    const fn claims_the_press(self) -> bool {
-        !matches!(self, Self::Select)
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Pure decisions. No `Board`, no `Projection`, no `web_sys` — ready to move to
-// `vellum-project`, where they can be tested.
-// ---------------------------------------------------------------------------------------
-
-/// The box a create tool would give the item it is about to make.
+/// The page's last pointer event: where it was, and which modifiers were held.
 ///
-/// A sweep of at least `click_floor` **world** units on both axes fills the box it swept;
-/// anything smaller is a click that wobbled, and a click makes [`Tool::default_size`]
-/// centred on the press.
-///
-/// ⚠ **A [`Placement`] is a centre plus an extent, not a top-left.** Reading `x`/`y` as a
-/// corner draws a frame half its own size up and to the left, which at 1600 × 900 is most
-/// of a screen. `vellum_project::project::placement_bounds` is the function that converts
-/// one to a rectangle, and the painter below goes through the same arithmetic the selection
-/// rings do.
-///
-/// `click_floor` is passed in rather than read from a camera so that the preview and the
-/// commit are handed the *same* number — see the module header.
-#[must_use]
-pub fn swept_placement(
-    tool: Tool,
-    from: WorldPoint,
-    to: WorldPoint,
-    click_floor: f64,
-) -> Option<Placement> {
-    let (width, height) = tool.default_size()?;
-    let (swept_w, swept_h) = ((to.x - from.x).abs(), (to.y - from.y).abs());
-    Some(if swept_w >= click_floor && swept_h >= click_floor {
-        Placement::new((from.x + to.x) / 2.0, (from.y + to.y) / 2.0, swept_w, swept_h)
-    } else {
-        Placement::new(from.x, from.y, width, height)
-    })
+/// ⚠ **Set by `web/tools.js` from window-capture listeners, which run before `input.rs`'s
+/// own canvas listeners** — so a press reads the modifiers of the very event that pressed.
+/// `input.rs` hands its hops ⇧ alone; ⌘ (which suspends snapping) and ⇧ for the eraser come
+/// from here. And `input.rs` never reports a move with no button down, which is all a hover
+/// is — the ports need one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Pointer {
+    /// The pointer in CSS pixels from the viewport's top-left, while it is over the canvas
+    /// itself. `None` over the page's own chrome, off the window, or after a finger lifted —
+    /// a touch has no hover.
+    pub over: Option<(f64, f64)>,
+    pub shift: bool,
+    /// The platform's command key: ⌘ on a Mac, Ctrl elsewhere — the page decides which.
+    pub command: bool,
+    pub alt: bool,
 }
 
-/// The box a pen stroke's points sit in, and the points made relative to its centre.
-///
-/// `None` for fewer than two points: a single sample is a click that happened to land
-/// while the pen was held, not a mark. That is what makes a stray click with the pen make
-/// nothing at all, which is [`Tool::is_continuous`]'s whole argument.
-///
-/// The points come back **relative to the placement**, which is what the document model
-/// and the Miro importer both expect — so a stroke drawn in a tab and one imported from a
-/// `.rtb` are indistinguishable afterwards, and moving the item moves the whole stroke.
-///
-/// ⚠ **Both the preview and the commit call this.** The live tessellation is drawn from
-/// exactly the geometry that will be written, so a stroke cannot shift or rescale at the
-/// moment the button comes up.
-#[must_use]
-pub fn stroke_placement(points: &[WorldPoint]) -> Option<(Placement, Vec<vellum_doc::Point>)> {
-    if points.len() < 2 {
-        return None;
-    }
-    let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
-    let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
-    for p in points {
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
-    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
-        return None;
-    }
-    let (cx, cy) = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
-    let relative = points
-        .iter()
-        .map(|p| vellum_doc::Point { x: p.x - cx, y: p.y - cy })
-        .collect();
-    let placement = Placement {
-        x: cx,
-        y: cy,
-        // A perfectly straight stroke has zero extent on one axis, and a zero-sized
-        // placement is an item the R-tree cannot index and the hit-test can never find.
-        width: (max_x - min_x).max(1.0),
-        height: (max_y - min_y).max(1.0),
-        ..Placement::default()
+thread_local! {
+    static CHOICES: Cell<Choices> = Cell::new(Choices::default());
+    static POINTER: Cell<Pointer> = const {
+        Cell::new(Pointer { over: None, shift: false, command: false, alt: false })
     };
-    Some((placement, relative))
+    /// The armed tool, mirrored for the one reader that cannot reach [`ToolState`]: the port
+    /// gate in `handles::push`, which the frame loop calls without the tool state. Written
+    /// only by [`ToolState::set_tool`] and [`ToolState::new`], so it cannot disagree with the
+    /// field it mirrors.
+    static ARMED: Cell<Tool> = const { Cell::new(Tool::Select) };
+    /// The last sentence a gesture had for the page — `self.ok(..)` and `self.gap(..)` on
+    /// the desktop. Taken by [`velm_take_tool_notice`], which `web/tools.js` polls.
+    static NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Whether a new pen sample is far enough from the last one to be worth keeping.
-///
-/// ⚠ **Half a *device* pixel, never half a world unit.** A slow hand emits hundreds of
-/// sub-pixel moves and they add vertices without adding shape — but a flat world-unit floor
-/// is the same filter only at 100% zoom. At 8× it is a four-device-pixel floor, so drawing
-/// zoomed in, which is exactly what anyone does for detail, throws away most of the hand's
-/// movement. And it is **destructive**: these are the points that get stored, so the
-/// coarseness is baked into the document and no later re-render can recover it. That was a
-/// real defect on the desktop (feedback 27) and the fix is this division.
-///
-/// Guarded against a nonsense zoom the same way `Lod`'s tolerance and the selection ring's
-/// width are: a non-finite or non-positive zoom falls back to the unscaled floor rather
-/// than producing an infinite threshold that would keep no points at all.
+/// The flyouts' choices as they stand.
 #[must_use]
-pub fn decimate(last: Option<WorldPoint>, at: WorldPoint, zoom: f64) -> bool {
-    let least = if zoom.is_finite() && zoom > 0.0 { 0.5 / zoom } else { 0.5 };
-    last.is_none_or(|last| (at.x - last.x).hypot(at.y - last.y) > least)
+pub(crate) fn choices() -> Choices {
+    CHOICES.with(Cell::get)
 }
 
-/// A screen-pixel threshold as world units at this zoom.
-///
-/// One function, so every device-pixel constant in this file is converted the same way and
-/// guarded the same way. See [`decimate`] for what an unguarded division does.
+fn update_choices(change: impl FnOnce(&mut Choices)) {
+    CHOICES.with(|cell| {
+        let mut choices = cell.get();
+        change(&mut choices);
+        cell.set(choices);
+    });
+}
+
+/// The page's last pointer event.
 #[must_use]
-fn world_units(pixels: f64, zoom: f64) -> f64 {
-    if zoom.is_finite() && zoom > 0.0 { pixels / zoom } else { pixels }
+pub(crate) fn pointer() -> Pointer {
+    POINTER.with(Cell::get)
+}
+
+/// The armed tool, for a reader that cannot reach the tool state.
+#[must_use]
+pub(crate) fn armed() -> Tool {
+    ARMED.with(Cell::get)
+}
+
+/// Tells the page something, in one sentence — the desktop's toast.
+pub(crate) fn notify(message: impl Into<String>) {
+    let message = message.into();
+    log::info!("velm tools: {message}");
+    NOTICE.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some(message);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -450,12 +282,12 @@ fn world_units(pixels: f64, zoom: f64) -> f64 {
 /// The gesture in flight, if there is one.
 ///
 /// Four shapes rather than one, because the four families genuinely differ in what they
-/// accumulate: a box remembers two corners, a stroke remembers a path, an eraser remembers
-/// what it has swept over, and a connector remembers two points and resolves what is under
-/// them only at the release.
+/// accumulate: a box remembers two corners and where it will land, a stroke remembers a
+/// path, an eraser remembers where it is (it writes as it goes), and a connector remembers
+/// two points and resolves what is under them only at the release.
 #[derive(Debug, Clone)]
 enum Gesture {
-    /// Sticky, shape, frame, table, chart, kanban, mind map.
+    /// Sticky, text, shape, frame, table, chart, kanban, mind map.
     Box {
         tool: Tool,
         from: WorldPoint,
@@ -464,35 +296,64 @@ enum Gesture {
         /// zoom would let a wheel notch mid-drag give the preview and the commit two
         /// different answers about whether the gesture was a click.
         click_floor: f64,
+        /// Where the item will land — swept, then snapped — and the guides that explain the
+        /// snap. Worked out at the press and at every move; drawn by the painter and written
+        /// by the release, so the two cannot disagree.
+        placed: Placement,
+        guides: Vec<Guide>,
     },
     /// The pen.
     Stroke { points: Vec<WorldPoint> },
-    /// The object eraser. Nothing is written until the release.
-    Erase {
-        at: WorldPoint,
-        /// What the sweep has passed over, in the order it was met. Scene ids, so they are
-        /// pruned against the projection before they are used.
-        doomed: Vec<SceneId>,
-    },
+    /// The eraser. Its dabs are written as they happen; this is only where the disc is.
+    Erase { at: WorldPoint },
     /// The connector.
     Line { from: WorldPoint, to: WorldPoint, floor: f64 },
 }
 
-/// The armed tool and the gesture in flight.
+/// A box gesture at `from`–`to`, swept and snapped. `None` for a tool that makes no box.
+fn box_gesture(
+    tool: Tool,
+    from: WorldPoint,
+    to: WorldPoint,
+    click_floor: f64,
+    context: &Context,
+) -> Option<Gesture> {
+    let swept = swept_placement(tool, from, to, click_floor)?;
+    let (placed, guides) = snapping::placement(swept, context);
+    Some(Gesture::Box { tool, from, to, click_floor, placed, guides })
+}
+
+/// The armed tool, the gesture in flight, and the eraser's open sweep.
 ///
 /// A field on `Viewer`, exactly as `EditState` is, and for the reason that module's header
-/// gives: it holds no globals and reaches for nothing, so the whole of this file is a value
-/// the viewer owns rather than a second piece of page state that could disagree with it.
-#[derive(Debug, Default)]
+/// gives: the gesture is a value the viewer owns rather than a second piece of page state
+/// that could disagree with it.
+#[derive(Debug)]
 pub struct ToolState {
     tool: Tool,
     gesture: Option<Gesture>,
+    /// Whether an eraser sweep is holding the undo group open — `ActiveState::erasing`.
+    erasing: bool,
+    /// The item count when the sweep first took a whole item — `erased_from` — so the
+    /// sentence at the end counts what left the board, subtrees included.
+    erased_from: Option<usize>,
+    /// How many dabs of the sweep in flight changed the board, for [`velm_tool_report`].
+    dabs: usize,
+}
+
+impl Default for ToolState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ToolState {
+    /// A fresh tool layer, with Select armed — which is also what the port gate's mirror is
+    /// reset to, so a board switch cannot leave it naming the last board's tool.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        ARMED.with(|armed| armed.set(Tool::Select));
+        Self { tool: Tool::Select, gesture: None, erasing: false, erased_from: None, dabs: 0 }
     }
 
     #[must_use]
@@ -505,20 +366,24 @@ impl ToolState {
         self.gesture.is_some()
     }
 
+    /// The one writer of `tool`, so the mirror the painter reads cannot drift from it.
+    fn set_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+        ARMED.with(|armed| armed.set(tool));
+    }
+
     /// Arms a tool. `false` when this build refuses it — see [`Tool::refusal`].
     ///
     /// ⚠ **Cancels whatever was in flight first.** Changing tool mid-sweep is one of the
-    /// ways a gesture ends without a release, and it is the third route by which the
-    /// desktop leaked an undo group (feedback 30, after Escape and a tab switch). Here it
-    /// cannot leak one — no group is held open across calls — but the preview would
-    /// otherwise outlive the tool that justified it, which is the same rule saying the same
-    /// thing about a cheaper failure.
+    /// ways a gesture ends without a release (feedback 30, after Escape and a tab switch).
+    /// The eraser's open group is closed by the caller, [`set_tool`], through
+    /// [`finish_erase`], which needs the board this does not hold.
     pub fn arm(&mut self, tool: Tool) -> bool {
         if tool.refusal().is_some() {
             return false;
         }
         self.gesture = None;
-        self.tool = tool;
+        self.set_tool(tool);
         true
     }
 
@@ -527,32 +392,29 @@ impl ToolState {
     ///
     /// Idempotent, and free when nothing is in flight. `CLAUDE.md` feedback 27's rule,
     /// which this repository has paid for on five separate gestures now: **give every way a
-    /// gesture can end without a release a call to the function that closes it.**
-    ///
-    /// Takes no projection, unlike `EditState::cancel`, and that is a property of the
-    /// design rather than luck: a placing preview writes nothing into the projection, so
-    /// dropping it puts nothing back.
+    /// gesture can end without a release a call to the function that closes it.** A placing
+    /// preview writes nothing into the projection, so dropping it puts nothing back; an
+    /// eraser sweep's group is closed by [`finish_erase`], which every caller of this runs.
     pub fn cancel(&mut self) {
         self.gesture = None;
     }
 
     /// A press at a world point. Answers whether the tool layer claimed it.
     ///
-    /// `false` means "not mine" and the caller should offer the press to `edit.rs` exactly
-    /// as it does today. `true` covers **Hand**, which claims a press in order to create
-    /// nothing: see [`Tool::claims_the_press`].
+    /// `false` means "not mine" and the caller should offer the press to `handles.rs` and
+    /// then `edit.rs` exactly as it does today. `true` covers **Hand**, which claims a press
+    /// in order to create nothing: see [`Tool::claims_the_press`].
+    ///
+    /// `context` is what a placing box snaps against; the other tools ignore it.
     ///
     /// A live gesture is cancelled first, for the reason `EditState::press` does the same —
     /// a `pointerup` the browser swallowed, or a system gesture, leaves one behind, and
     /// layering a second on top of it would preview two placements at once.
-    pub fn press(&mut self, at: WorldPoint, zoom: f64) -> bool {
+    pub fn press(&mut self, at: WorldPoint, zoom: f64, context: &Context) -> bool {
         self.gesture = None;
-        // ⚠ Belt and braces against the one failure this module exists to avoid. `arm`
-        // already refuses a tool this build has not got, so a refused tool cannot be in
-        // `self.tool` — but `Tool::Text` **has** a `default_size`, so if one ever did get
-        // in, the arm below would give it a full preview for an item `kind_for_tool`
-        // silently declines to make. That is a described gesture the user cannot perform,
-        // produced by the code meant to prevent it. Refused here as well, by construction.
+        // ⚠ Belt and braces: `arm` already refuses a tool this build has not got, so a
+        // refused tool cannot be in `self.tool` — but if one ever did get in, the arms below
+        // would give it a preview for an item `kind_for_tool` declines to make.
         if self.tool.refusal().is_some() {
             return false;
         }
@@ -560,25 +422,26 @@ impl ToolState {
             return false;
         }
         self.gesture = match self.tool {
+            // The press is the stroke's first point, as on the desktop: a pen has to start
+            // where the nib was put down.
             Tool::Pen => Some(Gesture::Stroke { points: vec![at] }),
-            Tool::Eraser => Some(Gesture::Erase { at, doomed: Vec::new() }),
+            Tool::Eraser => Some(Gesture::Erase { at }),
             Tool::Connector => Some(Gesture::Line {
                 from: at,
                 to: at,
                 floor: world_units(CONNECTOR_FLOOR_PIXELS, zoom),
             }),
-            tool if tool.default_size().is_some() => Some(Gesture::Box {
-                tool,
-                from: at,
-                to: at,
-                click_floor: world_units(CLICK_FLOOR_PIXELS, zoom),
-            }),
-            // Hand, and anything that claims the press without making a box: the press is
-            // taken so `edit.rs` does not act on it, and no gesture is started so the
-            // pointer move falls through to the camera.
-            _ => None,
+            // Every box tool, and Hand — which makes no box, so `box_gesture` answers `None`
+            // and the pointer move falls through to the camera.
+            tool => box_gesture(tool, at, at, world_units(CLICK_FLOOR_PIXELS, zoom), context),
         };
         true
+    }
+
+    /// Whether the next press or move needs a snap context: a box tool is armed.
+    #[must_use]
+    pub(crate) fn snaps(&self) -> bool {
+        self.tool.default_size().is_some()
     }
 
     /// The pointer moved with the button down. Answers whether the tool layer consumed it.
@@ -586,10 +449,13 @@ impl ToolState {
     /// `zoom` is the live one, and it is used only for the pen's decimation — which *must*
     /// read the live value, since it is a filter on what the hand is doing right now rather
     /// than a decision captured at the press.
-    pub fn drag_to(&mut self, at: WorldPoint, zoom: f64, projection: &Projection) -> bool {
+    pub fn drag_to(&mut self, at: WorldPoint, zoom: f64, context: &Context) -> bool {
         match self.gesture.as_mut() {
-            Some(Gesture::Box { to, .. }) => {
+            Some(Gesture::Box { tool, from, to, click_floor, placed, guides }) => {
                 *to = at;
+                if let Some(swept) = swept_placement(*tool, *from, at, *click_floor) {
+                    (*placed, *guides) = snapping::placement(swept, context);
+                }
                 true
             }
             Some(Gesture::Stroke { points }) => {
@@ -598,13 +464,8 @@ impl ToolState {
                 }
                 true
             }
-            Some(Gesture::Erase { at: where_, doomed }) => {
-                *where_ = at;
-                for id in erasable_under(at, projection) {
-                    if !doomed.contains(&id) {
-                        doomed.push(id);
-                    }
-                }
+            Some(Gesture::Erase { at: disc }) => {
+                *disc = at;
                 true
             }
             Some(Gesture::Line { to, .. }) => {
@@ -628,26 +489,30 @@ impl ToolState {
     pub fn release(&mut self) -> Option<Create> {
         let gesture = self.gesture.take()?;
         if !self.tool.is_continuous() {
-            self.tool = Tool::Select;
+            self.set_tool(Tool::Select);
         }
         match gesture {
-            Gesture::Box { tool, from, to, click_floor } => {
-                swept_placement(tool, from, to, click_floor)
-                    .map(|placement| Create::Item { tool, placement })
-            }
+            Gesture::Box { tool, placed, .. } => Some(Create::Item { tool, placement: placed }),
             Gesture::Stroke { points } => Some(Create::Stroke { points }),
-            Gesture::Erase { doomed, .. } => {
-                if doomed.is_empty() { None } else { Some(Create::Erase { doomed }) }
-            }
+            Gesture::Erase { .. } => Some(Create::Erase),
             Gesture::Line { from, to, floor } => {
                 // A tap rather than a drag: two ends in the same place is not a connector,
                 // and silently making a one-unit one leaves an invisible item on the board.
                 if (to.x - from.x).hypot(to.y - from.y) < floor {
-                    log::info!("velm tools: a connector needs two ends — drag from one item to another");
+                    notify(wire::TOO_SHORT);
                     return None;
                 }
                 Some(Create::Connector { from, to })
             }
+        }
+    }
+
+    /// The guides the placing box is showing, for the painter.
+    #[must_use]
+    pub fn guides(&self) -> &[Guide] {
+        match &self.gesture {
+            Some(Gesture::Box { guides, .. }) => guides,
+            _ => &[],
         }
     }
 }
@@ -655,125 +520,138 @@ impl ToolState {
 /// What a released gesture asks the document to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Create {
-    Item { tool: Tool, placement: Placement },
-    Stroke { points: Vec<WorldPoint> },
-    Erase { doomed: Vec<SceneId> },
-    Connector { from: WorldPoint, to: WorldPoint },
+    /// A box tool's item, at the placement the preview showed.
+    Item {
+        tool: Tool,
+        placement: Placement,
+    },
+    Stroke {
+        points: Vec<WorldPoint>,
+    },
+    /// The eraser's sweep is over: its dabs are already written, and its group closes.
+    Erase,
+    Connector {
+        from: WorldPoint,
+        to: WorldPoint,
+    },
 }
 
-/// What an eraser dab at `at` may take.
+/// Whether an item may be erased at all: not locked, and not clipped out of the drawing by
+/// a frame.
 ///
-/// Candidates come from the R-tree — the same index the painter culls with — and are then
-/// filtered on the two rules the desktop's object eraser applies: **locked items survive**
-/// (a lock means "I did not mean to touch this", and an eraser is exactly the accident it
-/// exists to survive), and an item a frame has clipped out of the drawing is not erasable,
+/// **Locked items survive** — a lock means "I did not mean to touch this", and an eraser is
+/// exactly the accident it exists to survive. The desktop's object eraser applies this and
+/// its *stroke* eraser does not, which is recorded in `docs/embed/vf1.md` as a desktop gap:
+/// here both modes honour it. An item a frame has clipped away is not erasable either,
 /// because something you cannot see must not be something you can destroy by sweeping over
 /// where it is not.
-///
-/// Roots-only is deliberately *not* decided here: `edit::delete` already drops anything with
-/// a doomed ancestor, and doing it twice would be two answers to one question.
-fn erasable_under(at: WorldPoint, projection: &Projection) -> Vec<SceneId> {
+fn erasable(projected: &vellum_project::project::Projected, projection: &Projection) -> bool {
+    !projected.item.style.locked && !vellum_project::frame::clipped_by_frame(projected, projection)
+}
+
+/// What a dab of `radius` at `at` may reach: the R-tree's candidates, the index the painter
+/// culls with. Their boxes are axis-aligned, so the real test is against the geometry, by
+/// the caller.
+fn under_dab(at: WorldPoint, radius: f64, projection: &Projection) -> Vec<SceneId> {
     let reach = WorldRect::from_corners(
-        WorldPoint::new(at.x - ERASER_RADIUS, at.y - ERASER_RADIUS),
-        WorldPoint::new(at.x + ERASER_RADIUS, at.y + ERASER_RADIUS),
+        WorldPoint::new(at.x - radius, at.y - radius),
+        WorldPoint::new(at.x + radius, at.y + radius),
     );
-    projection
-        .scene()
-        .query_rect(reach)
-        .map(|item| item.id)
-        .filter(|id| {
-            projection.get(*id).is_some_and(|projected| {
-                !projected.item.style.locked
-                    && !vellum_project::frame::clipped_by_frame(projected, projection)
-            })
-        })
-        .collect()
+    projection.scene().query_rect(reach).map(|item| item.id).collect()
 }
 
 // ---------------------------------------------------------------------------------------
 // What the painter needs.
 //
-// One call, one shared borrow, and every geometry decision below is the same function the
-// commit uses. See the module header on previews that disagree with what they preview.
+// One call, one shared borrow, and every geometry decision below is the value the commit
+// uses. See the module header on previews that disagree with what they preview.
 // ---------------------------------------------------------------------------------------
 
-/// How a placing preview is drawn.
+/// How a placing preview is drawn. `vellum_app::draw::PlacingLook`, arm for arm.
 ///
 /// Resolved from the tool **here** rather than in the painter, which draws the board and
-/// knows nothing about a tool palette — `vellum_app::draw::PlacingLook`'s own split, and it
-/// is what keeps `lib.rs`'s frame loop free of a `match` on a tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// knows nothing about a tool palette — which is what keeps `lib.rs`'s frame loop free of a
+/// `match` on a tool.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Look {
-    /// Opaque white with a hairline edge — a frame previews as the thing it will be.
+    /// The frame's own fill with a hairline edge — a frame previews as the thing it will be.
     Frame,
-    /// The board's own sticky colour.
-    Sticky,
-    /// Through the same rectangle SDF the placed shape is drawn with.
-    Shape,
-    /// An accent ghost, for everything whose final look is not known until it exists: a
-    /// table, a chart, a kanban and a mind map are all laid out from content that does not
-    /// exist yet, and a wash is honest about that where a fake grid would not be.
+    /// The note's colour: the sticky pack's choice, or the palette's own yellow.
+    ///
+    /// ⚠ **The chosen colour, where the desktop previews every note in the default yellow.**
+    /// Recorded as a deliberate difference: the desktop's own rule is that a preview which
+    /// disagrees with what it previews is worse than none, and a pink note previewed yellow
+    /// is exactly that.
+    Sticky(Option<Color>),
+    /// The chosen shape: analytic where the form allows it, an accent ghost where it does
+    /// not — the desktop's two arms.
+    Shape(Shape),
+    /// An accent wash, for everything whose final look is not known until it exists: a
+    /// table, a chart, a kanban, a mind map and a text box are all laid out from content
+    /// that does not exist yet, and a wash is honest about that where a fake grid would not
+    /// be.
     Ghost,
 }
 
 /// The gesture in flight, as the painter wants it.
 #[derive(Debug, Clone)]
 pub enum Preview {
-    Box { placement: Placement, look: Look },
-    Stroke { points: Vec<vellum_doc::Point>, centre: WorldPoint, thickness: f64 },
-    Line { from: WorldPoint, to: WorldPoint },
-    /// The eraser's disc, and a ring around everything the sweep has claimed so far.
-    ///
-    /// The rings are `edit::Ring`s so the painter draws them with the loop it already has
-    /// for a selection rather than a second one that could come to disagree about how a
-    /// rotated item's outline is placed.
-    Erase { at: WorldPoint, radius: f64, doomed: Vec<Ring> },
+    Box {
+        placement: Placement,
+        look: Look,
+    },
+    /// The live stroke, in the pen's own width and colour — translucency included, so a
+    /// highlighter previews as a highlighter.
+    Stroke {
+        points: Vec<vellum_doc::Point>,
+        centre: WorldPoint,
+        thickness: f64,
+        color: Color,
+    },
+    Line {
+        from: WorldPoint,
+        to: WorldPoint,
+    },
+    /// The eraser's reach, under the pointer. Its dabs are already on the board.
+    Erase {
+        at: WorldPoint,
+        radius: f64,
+    },
 }
 
 impl ToolState {
     /// The gesture in flight, or `None`.
     ///
-    /// Recomputed every frame rather than cached: a preview held between frames is state
-    /// the painter reads and the gesture writes, which is one more thing that can go stale
+    /// Recomputed every frame rather than cached: a preview held between frames is state the
+    /// painter reads and the gesture writes, which is one more thing that can go stale
     /// mid-drag — and all of this is a handful of arithmetic over at most a few hundred
-    /// points.
+    /// points. The placing box itself is *not* recomputed: it is the one stored on the
+    /// gesture, which is what the release writes.
     #[must_use]
-    pub fn preview(&self, projection: &Projection) -> Option<Preview> {
+    pub fn preview(&self) -> Option<Preview> {
+        let choices = choices();
         match self.gesture.as_ref()? {
-            Gesture::Box { tool, from, to, click_floor } => {
-                let placement = swept_placement(*tool, *from, *to, *click_floor)?;
+            Gesture::Box { tool, placed, .. } => {
                 let look = match tool {
                     Tool::Frame => Look::Frame,
-                    Tool::Sticky => Look::Sticky,
-                    Tool::Shape => Look::Shape,
+                    Tool::Sticky => Look::Sticky(choices.sticky),
+                    Tool::Shape => Look::Shape(choices.shape),
                     _ => Look::Ghost,
                 };
-                Some(Preview::Box { placement, look })
+                Some(Preview::Box { placement: *placed, look })
             }
             Gesture::Stroke { points } => {
                 let (placement, relative) = stroke_placement(points)?;
                 Some(Preview::Stroke {
                     points: relative,
                     centre: WorldPoint::new(placement.x, placement.y),
-                    thickness: PEN_WIDTH,
+                    thickness: f64::from(choices.pen.width),
+                    color: choices.pen.stroke_color(),
                 })
             }
-            Gesture::Erase { at, doomed } => Some(Preview::Erase {
-                at: *at,
-                radius: ERASER_RADIUS,
-                doomed: doomed
-                    .iter()
-                    .filter_map(|id| projection.get(*id))
-                    .map(|projected| Ring {
-                        centre: WorldPoint::new(
-                            projected.item.placement.x,
-                            projected.item.placement.y,
-                        ),
-                        size: projected.item.placement.scaled_size(),
-                        rotation: projected.rotation(),
-                    })
-                    .collect(),
-            }),
+            Gesture::Erase { at } => {
+                Some(Preview::Erase { at: *at, radius: choices.pen.eraser_radius() })
+            }
             Gesture::Line { from, to, .. } => Some(Preview::Line { from: *from, to: *to }),
         }
     }
@@ -784,10 +662,10 @@ thread_local! {
     /// and by nothing else. A `Cell` rather than a field on `ToolState` because the painter
     /// holds that by shared reference, and widening it to `&mut` for one counter would put a
     /// mutable borrow through the whole paint pass.
-    static DREW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DREW: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Draw whatever gesture is in flight.
+/// Draw whatever gesture is in flight, and the guides its snap found.
 ///
 /// ⚠ **The list must be in the *board* view.** Everything below is in camera-relative world
 /// units, because the board view's clip transform already carries the zoom — multiplying by
@@ -797,168 +675,122 @@ thread_local! {
 ///
 /// The one thing that *is* divided by the zoom is a **stroke width**, for the opposite
 /// reason: a hairline sized in world units is invisible at 4% and a slab at 8×.
+///
+/// `_projection` is unused since the placing box stopped being re-derived per frame; the
+/// parameter stays so `lib.rs`'s call does not have to change.
 pub fn push_preview(
     list: &mut DrawList,
     camera: &Camera,
     tools: &ToolState,
-    projection: &Projection,
+    _projection: &Projection,
     theme: &Theme,
 ) {
-    let Some(preview) = tools.preview(projection) else {
+    let Some(preview) = tools.preview() else {
         DREW.with(|count| count.set(0));
         return;
     };
     let before = list.pushed();
     let zoom = camera.zoom();
-    let outline = (PREVIEW_WIDTH / zoom) as f32;
+    let outline = world_units(PREVIEW_WIDTH, zoom) as f32;
+    let hairline = world_units(HAIRLINE, zoom) as f32;
 
     match preview {
         Preview::Box { placement, look } => {
-            // ⚠ A `Placement` is a centre. The top-left is where the quad goes, and it is
-            // derived exactly as the selection rings' is, in `lib.rs`.
-            let (width, height) = placement.scaled_size();
-            let origin = camera.to_camera_relative(WorldPoint::new(
-                placement.x - width / 2.0,
-                placement.y - height / 2.0,
-            ));
-            let size = [width as f32, height as f32];
+            // ⚠ A `Placement` is a centre. The top-left comes from `placement_bounds`, the
+            // function every item on the board is positioned by — `draw::push_placing`'s
+            // own route.
+            let rect = vellum_project::project::placement_bounds(&placement);
+            let origin = camera.to_camera_relative(rect.min);
+            let size = [(rect.max.x - rect.min.x) as f32, (rect.max.y - rect.min.y) as f32];
             match look {
-                Look::Shape => {
-                    // The same path a placed shape takes. This build's shape tool makes a
-                    // rectangle and nothing else — there is no shape flyout in a tab — and
-                    // `Shape::Rectangle` is analytic, so the preview costs one instance and
-                    // no tessellation. A form that needed triangles would need a cache, and
-                    // a cache is why this is the only shape the browser offers.
+                Look::Frame => {
+                    list.push_quad(
+                        QuadInstance::solid(origin, size, theme.frame_fill)
+                            .with_border(theme.border, hairline),
+                    );
+                }
+                Look::Sticky(colour) => {
+                    let fill = colour.map_or(theme.sticky, vellum_project::theme::convert);
+                    list.push_quad(
+                        QuadInstance::solid(origin, size, fill).with_corner_radius(STICKY_RADIUS),
+                    );
+                }
+                Look::Shape(shape) => {
                     let extent = vellum_shapes::Size::new(size[0], size[1]);
-                    if let Some(params) = vellum_shapes::Shape::Rectangle.sdf_params(extent) {
-                        list.push_shape(
+                    match shape.sdf_params(extent) {
+                        Some(params) => list.push_shape(
                             &params,
                             [origin[0] + size[0] / 2.0, origin[1] + size[1] / 2.0],
                             &ShapeStyle {
-                                fill: theme.surface.with_alpha(theme.surface.a * 0.6),
-                                border: theme.accent,
-                                border_width: outline,
+                                fill: theme.surface,
+                                border: theme.border,
+                                border_width: hairline,
                                 rotation: 0.0,
                                 opacity: 1.0,
                             },
-                        );
+                        ),
+                        // A form with no analytic path is drawn as a ghost rather than
+                        // skipped: an empty preview is the bug this whole function exists
+                        // to prevent.
+                        None => push_ghost(list, theme, origin, size, hairline),
                     }
                 }
-                Look::Frame => {
-                    // Opaque, and behind nothing: a frame is white and a preview that was a
-                    // wash would read as a selection rather than as the thing being made.
-                    list.push_quad(
-                        QuadInstance::solid(origin, size, theme.frame_fill)
-                            .with_border(theme.border, outline),
-                    );
-                }
-                Look::Sticky => {
-                    list.push_quad(
-                        QuadInstance::solid(origin, size, theme.sticky)
-                            .with_border(theme.accent, outline),
-                    );
-                }
-                Look::Ghost => {
-                    list.push_quad(
-                        QuadInstance::solid(origin, size, theme.accent.with_alpha(0.10))
-                            .with_border(theme.accent, outline),
-                    );
-                }
+                Look::Ghost => push_ghost(list, theme, origin, size, hairline),
             }
+            // An accent outline on top of every look, at the marquee's weight: it says *this
+            // is a gesture, not an item yet*, and keeps a note's own fill from being the only
+            // thing on screen when the sweep is a few pixels across.
+            list.push_quad(
+                QuadInstance::solid(origin, size, Rgba::TRANSPARENT)
+                    .with_border(theme.accent, outline),
+            );
         }
-        Preview::Stroke { points, centre, thickness } => {
+        Preview::Stroke { points, centre, thickness, color } => {
             // Tessellated fresh every frame, with no cache. A live stroke is a few hundred
             // points and it changes on every one of them, so a cache keyed on anything
             // would miss every time and cost a hash lookup for the privilege.
             let coordinates: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
             // ⚠ **The same band `strokes.rs` tessellates a committed stroke at**, so the
             // preview and the item it previews are flattened to the same tolerance and a
-            // stroke does not visibly change shape at the moment the button comes up. The
-            // item's scale is not in the product because a stroke being drawn has none yet
-            // — a new `Placement` is scale 1.0.
+            // stroke does not visibly change shape at the moment the button comes up.
             let mesh = vellum_ink::Stroke::from_miro(&coordinates, Some(thickness))
                 .render(vellum_ink::Lod::new(2f64.powi(vellum_project::look::lod_band(zoom))))
                 .unwrap_or_else(|error| {
                     // Logged, not swallowed: "the pen draws nothing" and "the pen is not
-                    // wired up" look identical on screen, and the one line that tells them
-                    // apart costs a console write on a path that does not normally run.
+                    // wired up" look identical on screen.
                     log::warn!("velm tools: previewing a stroke: {error}");
                     vellum_ink::Mesh::default()
                 });
-            if mesh.indices.is_empty() {
-                return;
-            }
-            // The points are relative to the stroke's own centre — the same centre the
-            // committed item will have — so the transform carries the board's absolute
-            // extent and the vertices never do. At 41,282 world units wide that is the
-            // difference between `f32` holding the geometry and not.
-            let transform = list.meshes_mut().push_transform(
-                vellum_render::MeshTransform::at(camera.to_camera_relative(centre)),
-            );
-            let start = list.meshes().indices().len() as u32;
-            list.meshes_mut().push_ink(&mesh, theme.stroke, transform);
-            let end = list.meshes().indices().len() as u32;
-            if end > start {
-                list.push_meshes(start..end);
-            }
-        }
-        Preview::Line { from, to } => {
-            // A rotated quad rather than a routed path: the route depends on what the two
-            // ends bind to, and that is not resolved until the release. A straight line
-            // between the fingers is what the gesture actually promises.
-            let (dx, dy) = (to.x - from.x, to.y - from.y);
-            let length = dx.hypot(dy);
-            if length <= 0.0 {
-                return;
-            }
-            let width = CONNECTOR_THICKNESS.max(world_units(PREVIEW_WIDTH, zoom));
-            let size = [length as f32, width as f32];
-            // Rotation is about the quad's own centre — the convention the selection rings
-            // already rely on — so the origin is the midpoint less half the extent.
-            let origin = camera.to_camera_relative(WorldPoint::new(
-                (from.x + to.x) / 2.0 - length / 2.0,
-                (from.y + to.y) / 2.0 - width / 2.0,
-            ));
-            list.push_quad(
-                QuadInstance::solid(origin, size, theme.accent)
-                    .with_rotation(dy.atan2(dx) as f32),
-            );
-        }
-        Preview::Erase { at, radius, doomed } => {
-            // Everything the sweep has claimed. Drawn before the disc, so the pointer's own
-            // mark is on top of them.
-            //
-            // ⚠ **In the accent, which on this board means *selected* rather than *going
-            // away*, and that is a named gap rather than a choice.** Feedback 22 split those
-            // two roles deliberately — *"delete looked like selected"* — and gave destruction
-            // its own red. That red is `vellum_ui`'s, and `vellum_project::theme::Theme`
-            // carries no destructive token at all, so this crate cannot reach it. The
-            // alternative is `text_muted`, which on a near-white board is a grey ring on a
-            // grey board: invisible is worse than ambiguous when the thing being said is
-            // "these are about to go". A `danger` field on `Theme` is the fix, and it would
-            // serve both front ends.
-            for ring in doomed {
-                let origin = camera.to_camera_relative(WorldPoint::new(
-                    ring.centre.x - ring.size.0 / 2.0,
-                    ring.centre.y - ring.size.1 / 2.0,
+            if !mesh.indices.is_empty() {
+                // The points are relative to the stroke's own centre — the same centre the
+                // committed item will have — so the transform carries the board's absolute
+                // extent and the vertices never do.
+                let transform = list.meshes_mut().push_transform(vellum_render::MeshTransform::at(
+                    camera.to_camera_relative(centre),
                 ));
-                let mut wash = theme.accent;
-                wash.a = 0.12;
-                list.push_quad(
-                    QuadInstance::solid(origin, [ring.size.0 as f32, ring.size.1 as f32], wash)
-                        .with_border(theme.accent, outline)
-                        .with_rotation(ring.rotation),
-                );
+                let start = list.meshes().indices().len() as u32;
+                // The colour the stroke is written in, converted the way `strokes.rs`
+                // converts an explicit one — and made legible on a dark canvas by
+                // `theme_mode::on_canvas`, the draw-time rule VA set for every explicit ink
+                // (identity in light mode), so the preview is the stroke.
+                let ink = crate::theme_mode::on_canvas(vellum_project::theme::convert(color));
+                list.meshes_mut().push_ink(&mesh, ink, transform);
+                let end = list.meshes().indices().len() as u32;
+                if end > start {
+                    list.push_meshes(start..end);
+                }
             }
-            // A **disc**, through the same analytic ellipse a placed shape would use. A
-            // square outline here would read as a marquee — the one other thing on this
-            // canvas drawn as a thin box under the pointer — and the whole job of this mark
-            // is to say what the sweep is about to take.
-            let origin = camera
-                .to_camera_relative(WorldPoint::new(at.x - radius, at.y - radius));
+        }
+        Preview::Line { from, to } => push_wire(list, camera, theme, from, to),
+        Preview::Erase { at, radius } => {
+            // ⚠ A web addition: the desktop draws no mark for its eraser. On a touchscreen
+            // there is no cursor at all, and the reach changes with the Size row, so the disc
+            // is the only way to see what a dab will take. Through the same analytic ellipse a
+            // placed shape uses; a square here would read as a marquee.
+            let origin = camera.to_camera_relative(WorldPoint::new(at.x - radius, at.y - radius));
             let side = (radius * 2.0) as f32;
             let extent = vellum_shapes::Size::new(side, side);
-            if let Some(params) = vellum_shapes::Shape::Ellipse.sdf_params(extent) {
+            if let Some(params) = Shape::Ellipse.sdf_params(extent) {
                 list.push_shape(
                     &params,
                     [origin[0] + side / 2.0, origin[1] + side / 2.0],
@@ -973,38 +805,127 @@ pub fn push_preview(
             }
         }
     }
+    push_guides(list, camera, theme, tools.guides());
 
     // ⚠ **What was actually pushed, not what was asked for.** `is_placing` says a gesture is
     // live and says nothing about whether anything reached the screen — and *that* is the
     // defect this application has now shipped three times (feedback 7 the pen, 23 the frame,
-    // 34 the agent prompt): state accumulating where the painter cannot see it, so the tool
-    // appears to do nothing until the button comes up. A fixture reading `is_placing` alone
-    // would have passed through all three.
+    // 34 the agent prompt). A fixture reading `is_placing` alone would have passed all three.
     DREW.with(|count| count.set(list.pushed().saturating_sub(before)));
+}
+
+/// The accent wash a preview falls back to when the finished item's look is not known.
+/// `draw::push_ghost`.
+fn push_ghost(list: &mut DrawList, theme: &Theme, origin: [f32; 2], size: [f32; 2], hairline: f32) {
+    list.push_quad(
+        QuadInstance::solid(origin, size, theme.accent.with_alpha(0.12))
+            .with_border(theme.accent, hairline),
+    );
+}
+
+/// The connector being drawn, as a straight accent line with a blob at each end.
+/// `draw::push_pending_connector`.
+///
+/// Straight rather than routed: the route depends on what the two ends bind to, and that is
+/// not decided until the release. Shared by the connector tool, a drag from a port, and an
+/// end being re-attached (`handles.rs`), so all three draw the same line.
+pub(crate) fn push_wire(
+    list: &mut DrawList,
+    camera: &Camera,
+    theme: &Theme,
+    from: WorldPoint,
+    to: WorldPoint,
+) {
+    let zoom = camera.zoom();
+    // `SELECTION_WIDTH * 1.5` in device pixels, so it holds its weight on screen.
+    let width = world_units(PREVIEW_WIDTH * 1.5, zoom).max(0.01);
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let length = dx.hypot(dy);
+    if length.is_finite() && length > 0.0 {
+        // Rotation is about the quad's own centre — the convention the selection rings
+        // already rely on — so the origin is the midpoint less half the extent.
+        let origin = camera.to_camera_relative(WorldPoint::new(
+            (from.x + to.x) / 2.0 - length / 2.0,
+            (from.y + to.y) / 2.0 - width / 2.0,
+        ));
+        list.push_quad(
+            QuadInstance::solid(origin, [length as f32, width as f32], theme.accent)
+                .with_rotation(dy.atan2(dx) as f32),
+        );
+    }
+    // A blob at each end, so it is visible where the line will attach even when the drag is
+    // a few pixels long and the line is a smear.
+    let blob = width * 2.5;
+    for at in [from, to] {
+        let origin =
+            camera.to_camera_relative(WorldPoint::new(at.x - blob / 2.0, at.y - blob / 2.0));
+        list.push_quad(
+            QuadInstance::solid(origin, [blob as f32, blob as f32], theme.accent)
+                .with_corner_radius((blob / 2.0) as f32),
+        );
+    }
+}
+
+/// A round grip: a connector port, or one end of a selected connector. `draw::push_ports`.
+///
+/// **Filled with the accent and ringed in the surface colour** — the inverse of a resize
+/// grip, which is surface filled and accent ringed, so at a glance the dots are solid and
+/// the handles hollow and which grip is under the pointer is answerable without aiming.
+pub(crate) fn push_dot(list: &mut DrawList, camera: &Camera, theme: &Theme, at: WorldPoint) {
+    let zoom = camera.zoom();
+    let radius = world_units(f64::from(vellum_project::handle::PORT_RADIUS), zoom);
+    let ring = world_units(PREVIEW_WIDTH, zoom) as f32;
+    let side = (radius * 2.0) as f32;
+    list.push_quad(
+        QuadInstance::solid(
+            camera.to_camera_relative(WorldPoint::new(at.x - radius, at.y - radius)),
+            [side, side],
+            theme.accent,
+        )
+        .with_corner_radius(side / 2.0)
+        .with_border(theme.surface, ring),
+    );
+}
+
+/// Miro's alignment guides — `draw::push_guides`: dashed, translucent, one device pixel.
+///
+/// The desktop draws these in the screen view. The dashes are worked out in device pixels
+/// here too ([`snapping::guide_quads`], tested), then each is placed in the **board** view
+/// at its world position with its size divided by the zoom — the same pixels, without a
+/// view switch the frame loop in `lib.rs` would have to make for it.
+pub(crate) fn push_guides(list: &mut DrawList, camera: &Camera, theme: &Theme, guides: &[Guide]) {
+    if guides.is_empty() {
+        return;
+    }
+    let zoom = camera.zoom();
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return;
+    }
+    let colour = theme.accent.with_alpha(snapping::GUIDE_ALPHA);
+    let viewport = camera.viewport();
+    for guide in guides {
+        let (a, b) = snapping::guide_ends(guide);
+        let (a, b) = (camera.world_to_screen(a), camera.world_to_screen(b));
+        for [x, y, w, h] in snapping::guide_quads(
+            guide.axis,
+            (a.x, a.y),
+            (b.x, b.y),
+            guide.gap.is_some(),
+            (viewport.width, viewport.height),
+        ) {
+            let origin = camera.screen_to_world(ScreenPoint::new(x, y));
+            list.push_quad(QuadInstance::solid(
+                camera.to_camera_relative(origin),
+                [(w / zoom) as f32, (h / zoom) as f32],
+                colour,
+            ));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
 // Document operations.
 // ---------------------------------------------------------------------------------------
-
-/// Runs `f` inside one undo group, and closes the group on **every** path.
-///
-/// The third copy of this function in this crate; see the module header for why it exists
-/// separately today and what the durable fix is. It takes an **infallible** closure, so
-/// trap 11's failure — a `?` escaping between begin and end — is unrepresentable rather
-/// than recovered.
-fn grouped<T>(board: &mut Board, f: impl FnOnce(&mut Board) -> T) -> Result<T, String> {
-    if let Err(error) = board.begin_undo_group() {
-        // Not `?`. A group already open is a leak from somewhere, and closing it is the
-        // whole point of being here: the alternative is a board on which no grouped
-        // operation works again until the tab is reloaded. The next operation succeeds.
-        board.end_undo_group();
-        return Err(format!("could not start an undo step: {error}"));
-    }
-    let value = f(&mut *board);
-    board.end_undo_group();
-    Ok(value)
-}
 
 /// Rebuilds the projection from the document, logging rather than failing.
 ///
@@ -1028,35 +949,34 @@ pub(crate) fn add_one(
     kind: ItemKind,
     placement: Placement,
 ) -> Result<DocId, String> {
-    let added = grouped(&mut *board, |board| {
+    let added = crate::edit::grouped(&mut *board, |board| {
         board.add(NewItem::new(kind, placement)).map_err(|error| error.to_string())
     });
     resettle(board, projection);
     added?
 }
 
-/// What each tool makes.
+/// What each tool makes, with the flyouts' choices applied.
 ///
 /// `None` for the tools that make nothing rectangular; the caller has already established
 /// that a placement exists, and the two answer `Some` for exactly the same set — this pairs
 /// them without either answering for the other, which is `place`'s own arrangement on the
 /// desktop.
-fn kind_for_tool(tool: Tool) -> Option<ItemKind> {
+fn kind_for_tool(tool: Tool, choices: &Choices) -> Option<ItemKind> {
     match tool {
-        // `background: None` means "the board theme's default", not "transparent", so a
-        // sticky made here is the same yellow one made on the Mac is. There is no sticky
-        // colour flyout in a tab to read a choice from.
-        Tool::Sticky => Some(ItemKind::Sticky { text: StyledText::default(), background: None }),
-        // ⚠ A rectangle, and only a rectangle. There is no shape flyout in this build, so
-        // there is no choice to read — and the preview above draws the same form through the
-        // same analytic path, which is what keeps the two agreeing.
+        // The sticky pack's colour, or `None` — which means "the board theme's default", not
+        // "transparent", so an unchosen sticky is the same yellow one made on the Mac is.
+        Tool::Sticky => {
+            Some(ItemKind::Sticky { text: StyledText::default(), background: choices.sticky })
+        }
+        // The picker's shape — `ToolbarState::shape`, carried by name in the document's
+        // token, which every reader decodes and degrades from.
         Tool::Shape => Some(ItemKind::Shape {
-            form: encode_token(&vellum_shapes::Shape::Rectangle, "shape"),
+            form: catalogue::token(choices.shape),
             text: StyledText::default(),
         }),
-        // The title is a placeholder, exactly as the desktop's is — and here it is doing
-        // more work than there: it is the only thing that makes a new frame visible at a
-        // fitted zoom, and this build has no caret to replace it with.
+        // The title is a placeholder, exactly as the desktop's is, and the caret opened on
+        // the new frame selects it, so the first keystroke replaces it.
         Tool::Frame => Some(ItemKind::Frame {
             title: StyledText::plain("Frame"),
             order: None,
@@ -1066,19 +986,15 @@ fn kind_for_tool(tool: Tool) -> Option<ItemKind> {
         Tool::Chart => Some(ItemKind::Chart { spec: encode_token(&default_chart(), "chart") }),
         Tool::Kanban => Some(ItemKind::Kanban { board: encode_token(&default_kanban(), "kanban") }),
         Tool::MindMap => Some(ItemKind::MindMap { model: default_mindmap_token() }),
-        // ⚠ **Wordless on purpose, and only safe now that there is a caret.** A text item is
-        // *only* its words: with none it draws nothing at all, so before `caret.rs` landed
-        // this tool was refused outright rather than shipped as a way to make invisible items.
-        // `pointer_up` drops a caret into it the moment it exists, which is what makes placing
-        // and typing one flow rather than two — and is the reason the placeholder every other
-        // kind carries would be wrong here.
+        // ⚠ **Wordless on purpose, and only safe because there is a caret.** A text item is
+        // *only* its words: with none it draws nothing at all. `pointer_up` drops a caret
+        // into it the moment it exists, which is what makes placing and typing one flow
+        // rather than two — and is the reason the placeholder every other kind carries would
+        // be wrong here.
         Tool::Text => Some(ItemKind::Text { text: StyledText::default() }),
-        Tool::Select
-        | Tool::Hand
-        | Tool::Pen
-        | Tool::Eraser
-        | Tool::Connector
-        | Tool::Image => None,
+        Tool::Select | Tool::Hand | Tool::Pen | Tool::Eraser | Tool::Connector | Tool::Image => {
+            None
+        }
     }
 }
 
@@ -1138,16 +1054,9 @@ fn default_kanban() -> vellum_flow::Kanban {
     board
 }
 
-/// A mind map's token: `vellum_app::mindmap::default_mindmap`'s tree, encoded by hand.
-///
-/// ⚠ **The wrapper object is written directly rather than through a fourth copy of
-/// `MindMapModel`.** That type is `vellum-app`'s, and `widgets.rs` already carries a
-/// hand-copy of it with a note explaining that the copy is the price of the type living in
-/// the wrong crate. A *third* copy — a `Serialize` one, here — would be one more thing to
-/// keep in step with a rename nobody would notice. Both existing readers mark `kind` and
-/// `connectors` `#[serde(default)]`, which is exactly what makes `{"map": …}` a complete
-/// token: it decodes to the default layout and the default connector shape on the desktop
-/// and in this tab alike.
+/// A mind map's token: `vellum_app::mindmap::default_mindmap`'s tree, in the document's own
+/// `MindMapModel` (`caret/model.rs`, the one definition the painter, the caret and the panel
+/// decode with), with the default layout and connector shape written out as native writes them.
 ///
 /// The **styling** is deliberately not copied. The desktop's default map paints white nodes
 /// with a frost border and a teal root, from four constants in `vellum-app`; those are the
@@ -1169,99 +1078,281 @@ fn default_mindmap_token() -> String {
             let _ = map.add_child(parent, Node::new(*leaf));
         }
     }
-    encode_token(&serde_json::json!({ "map": map }), "mind map")
+    let model = crate::caret::model::MindMapModel {
+        map,
+        kind: vellum_mindmap::LayoutKind::default(),
+        connectors: vellum_mindmap::ConnectorShape::default(),
+    };
+    encode_token(&model, "mind map")
 }
 
-/// Writes a connector between whatever the two ends landed on.
+/// The item a connector end landed on, if one may take it: `draw_connector_from`'s `under`.
 ///
-/// `vellum_app::draw_connector`, less the port pin — there are no anchor dots on the canvas
-/// in a tab, so every end is resolved from where the pointer went. Four rules, each the
-/// desktop's and each earned by the case that goes wrong without it:
+/// `hit_test_where`, never `hit_test` then a filter: `scene.rs` states the rule verbatim —
+/// the predicate is applied *before* "topmost", so a rejected item is genuinely
+/// transparent. The desktop filters afterwards, so a connector lying over a sticky
+/// **swallows** the end and the sticky underneath never gets it; here it does. Rejected:
 ///
-/// - **A connector never binds to another connector.** `ConnectorEnd::target` names an
-///   item, and routing one to another would need a point on a path rather than on a box.
-/// - **The far end must not bind to the item the drag started on.** A line from a sticky to
-///   itself is drawn straight through the box, which reads as a rendering fault rather than
-///   as a loop anybody asked for.
-/// - **Each anchor faces the *other* end**, measured against the other item's centre when
-///   there is one and against the raw pointer when there is not. A release lands *inside*
-///   the target roughly always, so measuring to the release point joins two side-by-side
-///   boxes top-to-top as often as right-to-left.
-/// - **The arrowhead is on the far end only**, which is what a connector drawn by dragging
-///   means: the direction is the direction of the drag.
-fn add_connector(
+/// - **another connector** — `ConnectorEnd::target` names an item, and routing one to
+///   another would need a point on a path rather than on a box;
+/// - **an item a frame has clipped away** — something you cannot see must not be something
+///   a line silently binds to.
+///
+/// Shared by the connector tool, a drag from a port and an end being re-attached
+/// (`handles.rs`), so all three bind to the same things.
+pub(crate) fn connectable_under(
+    projection: &Projection,
+    at: WorldPoint,
+) -> Option<(DocId, Placement)> {
+    let scene = projection.scene().hit_test_where(at, |id| {
+        projection.get(id).is_some_and(|projected| {
+            !matches!(projected.item.kind, ItemKind::Connector { .. })
+                && !vellum_project::frame::clipped_by_frame(projected, projection)
+        })
+    })?;
+    let projected = projection.get(scene)?;
+    Some((projected.doc_id, projected.item.placement))
+}
+
+/// Writes a connector from `from` to `to` and answers its id and how many ends bound.
+/// `vellum_app::draw_connector_from`.
+///
+/// `pinned` is a port: the item and the exact anchor the drag began on. A port sits
+/// **outside** its item, so the hit test at `from` finds bare board, and the pinned item is
+/// looked up by id instead — and looked up rather than trusted, so an item deleted mid-drag
+/// degrades to a free end instead of a binding to nothing. The rules for each end are
+/// [`wire::drawn`]'s, tested there.
+pub(crate) fn add_connector(
     board: &mut Board,
     projection: &mut Projection,
     from: WorldPoint,
     to: WorldPoint,
-) -> Result<DocId, String> {
+    pinned: Option<(DocId, (f64, f64))>,
+) -> Result<(DocId, usize), String> {
     // ⚠ **Scoped, and the shared reborrow is named.** `projection` arrives as `&mut`, so a
     // closure that reached for it directly would capture the mutable borrow and then be
-    // alive across the write below. `edit.rs` names the same `let view: &Projection` for the
-    // same reason; the block is what guarantees the borrow is over before `add_one` runs
-    // rather than leaving it to where the last use happens to fall.
-    let (start_item, end_item) = {
+    // alive across the write below.
+    let (kind, own, bound) = {
         let view: &Projection = projection;
-        // `hit_test_where`, never `hit_test` then a filter: `scene.rs` states the rule
-        // verbatim — the predicate is applied *before* "topmost", so a rejected item is
-        // genuinely transparent. Filtered afterwards, a clipped card lying over a sticky
-        // does not merely fail to bind, it **swallows** the end and the sticky underneath
-        // never gets it.
-        let under = |at: WorldPoint| -> Option<(DocId, Placement)> {
-            let scene = view.scene().hit_test_where(at, |id| {
-                view.get(id).is_some_and(|projected| {
-                    !matches!(projected.item.kind, ItemKind::Connector { .. })
-                        && !vellum_project::frame::clipped_by_frame(projected, view)
-                })
-            })?;
-            let projected = view.get(scene)?;
-            Some((projected.doc_id, projected.item.placement))
-        };
-        let start_item = under(from);
-        let end_item =
-            under(to).filter(|(doc, _)| start_item.is_none_or(|(held, _)| held != *doc));
-        (start_item, end_item)
+        let start_item = pinned
+            .and_then(|(doc, _)| Some((doc, view.placement_of(doc)?)))
+            .or_else(|| connectable_under(view, from));
+        let end_item = connectable_under(view, to);
+        wire::drawn(from, to, start_item, end_item, pinned)
     };
+    add_one(board, projection, kind, own).map(|doc| (doc, bound))
+}
 
-    let toward = |item: Option<&(DocId, Placement)>, fallback: WorldPoint| {
-        item.map_or((fallback.x, fallback.y), |(_, p)| (p.x, p.y))
+// ---------------------------------------------------------------------------------------
+// The eraser: live, per dab, inside one undo group for the whole sweep.
+// ---------------------------------------------------------------------------------------
+
+/// One dab of the eraser at `at` — `erase_at`, which hands over to `erase_objects_at` in
+/// object mode. Answers whether the board changed.
+///
+/// The mode is the flyout's, **inverted while ⇧ is held** — read from the page's own
+/// modifiers ([`Pointer`]), and through `EraserMode::with_shift`, so the flyout's hint and
+/// the dab cannot disagree about what ⇧ does. The reach is the pen's width with a floor:
+/// one number, one control, as on the desktop.
+fn erase_dab(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
+    let choices = choices();
+    let radius = choices.pen.eraser_radius();
+    let changed = match choices.eraser.with_shift(pointer().shift) {
+        EraserMode::Stroke => erase_strokes(viewer, at, radius),
+        EraserMode::Object => erase_objects(viewer, at, radius),
     };
-    // The connector's own box. Only the **free** ends are normalised against it: a bound
-    // end's anchor is a fraction of its *target's* box and does not care what this is.
-    let own = vellum_project::connector::placement_for((from.x, from.y), (to.x, to.y));
-    let start = match &start_item {
-        Some((doc, placement)) => ConnectorEnd::bound(
-            *doc,
-            vellum_project::connector::facing_anchor(placement, toward(end_item.as_ref(), to)),
-        ),
-        None => ConnectorEnd::free(vellum_project::connector::free_anchor(
-            &own,
-            (from.x, from.y),
-        )),
-    };
-    let end = match &end_item {
-        Some((doc, placement)) => ConnectorEnd::bound(
-            *doc,
-            vellum_project::connector::facing_anchor(placement, toward(start_item.as_ref(), from)),
-        ),
-        None => ConnectorEnd::free(vellum_project::connector::free_anchor(&own, (to.x, to.y))),
+    if changed {
+        viewer.tools.dabs = viewer.tools.dabs.saturating_add(1);
+        let crate::Viewer { board, projection, edit, push, .. } = viewer;
+        edit.sync(projection);
+        // Per dab, as the caret pushes per keystroke inside its own open group: a sweep is
+        // live for everybody else on the board too. `Pusher::tick` refuses while a push is
+        // out, so a fast sweep cannot stack requests.
+        finish(true, board, push);
     }
-    .with_arrowhead(ArrowKind::FilledTriangle);
+    changed
+}
 
-    add_one(
-        board,
-        projection,
-        ItemKind::Connector {
-            start,
-            end,
-            routing: Routing::default(),
-            dash: Dash::default(),
-            thickness: CONNECTOR_THICKNESS,
-            color: None,
-            captions: Vec::new(),
-        },
-        own,
-    )
+/// Opens the sweep's undo group on the first dab that changes anything, and makes sure it
+/// is still open on every dab after.
+///
+/// ⚠ **"Still open" is checked, not assumed.** Something outside this module that writes
+/// mid-sweep — a paste, a style change from the panel — goes through `edit::grouped`, which
+/// closes whatever group it finds open, *ours included*. Without the re-open here the rest of
+/// the sweep would be written outside any group, one undo step per dab. `begin_undo_group`
+/// is the question: it fails only when a group is open, and failing changes nothing. The
+/// first dab goes through `undo::open` instead, which closes a *leaked* group rather than
+/// joining it.
+fn hold_sweep_group(tools: &mut ToolState, board: &mut Board) {
+    if tools.erasing {
+        let _ = board.begin_undo_group();
+        return;
+    }
+    if let Err(error) = undo::open(board) {
+        log::error!("velm tools: this sweep gets no undo step: {error}");
+    }
+    tools.erasing = true;
+}
+
+/// A dab of the **stroke** eraser: cuts the ink under it, splitting a stroke it crosses.
+///
+/// The desktop's rule for which strokes, with two differences recorded in
+/// `docs/embed/vf1.md`: a **locked** stroke survives (the desktop's stroke eraser cuts it;
+/// its object eraser does not, and a lock means the same thing to both), and so does a
+/// stroke a frame has clipped out of sight. A cut stroke's pieces keep its **parent and
+/// style**, where the desktop's become loose top-level strokes — a stroke inside a frame
+/// that left the frame because part of it was erased would be a second, unrequested edit.
+fn erase_strokes(viewer: &mut crate::Viewer, at: WorldPoint, radius: f64) -> bool {
+    /// One stroke the dab crossed: what it was, its style, and the pieces that replace it.
+    type Cut = (DocId, vellum_doc::Style, Vec<(ItemKind, Placement)>);
+    let crate::Viewer { board, projection, tools, .. } = viewer;
+    let mut cuts: Vec<Cut> = Vec::new();
+    for scene in under_dab(at, radius, projection) {
+        let Some(projected) = projection.get(scene) else { continue };
+        let ItemKind::Ink { points, color, thickness } = &projected.item.kind else {
+            // Only ink: whole items are the *other* mode.
+            continue;
+        };
+        if !erasable(projected, projection) {
+            continue;
+        }
+        let Some(pieces) =
+            erase::cut(points, *color, *thickness, &projected.item.placement, (at.x, at.y), radius)
+        else {
+            continue;
+        };
+        cuts.push((projected.doc_id, projected.item.style.clone(), pieces));
+    }
+    if cuts.is_empty() {
+        return false;
+    }
+    hold_sweep_group(tools, board);
+    for (doc, style, pieces) in cuts {
+        let parent = board.parent_of(doc);
+        if let Err(error) = board.remove(doc) {
+            log::warn!("velm tools: erasing {doc}: {error}");
+            continue;
+        }
+        for (kind, placement) in pieces {
+            let piece = NewItem::new(kind, placement).with_style(style.clone()).with_parent(parent);
+            if let Err(error) = board.add(piece) {
+                log::warn!("velm tools: keeping a piece of {doc}: {error}");
+            }
+        }
+    }
+    resettle(board, projection);
+    true
+}
+
+/// A dab of the **object** eraser: removes whole items under it. `erase_objects_at`.
+///
+/// Candidates by box, as on the desktop; locked and clipped items survive, roots only —
+/// `edit::removable_roots`, the rule `delete` uses, because `Board::remove` refuses an id
+/// its own previous call took with a frame. The item count is noted on the first dab that
+/// removes anything, so the sentence at the end counts what left the board, subtrees
+/// included. The selection is cleared, as the desktop's is: whatever was selected may be
+/// what just went.
+fn erase_objects(viewer: &mut crate::Viewer, at: WorldPoint, radius: f64) -> bool {
+    let crate::Viewer { board, projection, tools, edit, .. } = viewer;
+    let hit: Vec<SceneId> = under_dab(at, radius, projection)
+        .into_iter()
+        .filter(|id| projection.get(*id).is_some_and(|projected| erasable(projected, projection)))
+        .collect();
+    let roots = crate::edit::removable_roots(board, projection, &hit);
+    if roots.is_empty() {
+        return false;
+    }
+    hold_sweep_group(tools, board);
+    if tools.erased_from.is_none() {
+        tools.erased_from = Some(board.item_count());
+    }
+    for id in roots {
+        if let Err(error) = board.remove(id) {
+            log::debug!("velm tools: erasing {id}: {error}");
+        }
+    }
+    resettle(board, projection);
+    edit.clear();
+    true
+}
+
+/// Ends an eraser sweep: closes its undo group and says how many items left the board.
+/// `finish_erase`.
+///
+/// ⚠ **Idempotent, and called from every way a sweep can end**, because each of them is a
+/// way for the group to leak — the desktop's list, which it found one leak at a time:
+/// the release ([`pointer_up`]), `pointercancel` and a second finger ([`pointer_cancel`]), a
+/// new press after a lost release ([`pointer_down`]), a change of tool ([`set_tool`]),
+/// Escape (`edit::velm_escape`), editing being switched off, an undo or a redo, and a
+/// delete (`edit.rs`, through [`settle_sweep`]). A spare call costs a branch.
+///
+/// The sentence is the object eraser's only: a stroke cut takes one item and adds its
+/// pieces, and "Erased 0 items" for a sweep that visibly erased ink would be false.
+fn finish_erase(viewer: &mut crate::Viewer) {
+    let crate::Viewer { board, tools, .. } = viewer;
+    if !tools.erasing {
+        return;
+    }
+    tools.erasing = false;
+    board.end_undo_group();
+    if let Some(before) = tools.erased_from.take() {
+        let count = before.saturating_sub(board.item_count());
+        if let Some(sentence) = erase::erased_notice(count) {
+            notify(sentence);
+        }
+    }
+}
+
+/// Closes an open eraser sweep before something else writes — the desktop's `settle`, for
+/// the half of it this module owns (the caret's is `caret::settle`).
+///
+/// The gesture itself is left alone: a finger still down keeps erasing, and its next dab
+/// opens a fresh group, so the sweep becomes two undo steps rather than none.
+pub(crate) fn settle_sweep(viewer: &mut crate::Viewer) {
+    finish_erase(viewer);
+}
+
+// ---------------------------------------------------------------------------------------
+// Snapping: what a gesture may align to, gathered once per pointer sample.
+// ---------------------------------------------------------------------------------------
+
+/// The snap context for a gesture right now, leaving out `moving`.
+///
+/// The desktop's `snapping`, `snap_candidates`, `snap_tolerance` and `grid_snap_step`
+/// together. Candidates are **on screen only** — a guide to something off screen would be
+/// drawn to nowhere — and never the dragged items themselves, which would match themselves
+/// at a distance of zero and stop moving. ⌘ (Ctrl off a Mac) suspends both snaps for as
+/// long as it is held.
+///
+/// The grid gate reads what the painter drew with: the board's pattern and the theme's
+/// grid ink, which is `theme_mode`'s and follows the host's light or dark mode.
+pub(crate) fn snap_context(viewer: &crate::Viewer, moving: &[SceneId]) -> Context {
+    let settings = choices().snapping;
+    let command = pointer().command;
+    let zoom = viewer.camera.zoom();
+    let grid = snapping::grid_step(
+        settings.grid,
+        command,
+        viewer.background.pattern != vellum_doc::Pattern::Plain,
+        crate::theme_mode::theme().grid.a,
+        zoom,
+    );
+    let align = settings.align && !command;
+    if !align && grid.is_none() {
+        return Context::off();
+    }
+    let candidates = if align {
+        viewer
+            .projection
+            .scene()
+            .query_viewport(&viewer.camera)
+            .filter(|item| !moving.contains(&item.id))
+            .map(|item| item.bounds)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Context { candidates, tolerance: snapping::tolerance(zoom), align, grid }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1283,8 +1374,23 @@ pub fn pointer_down(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
     if !viewer.edit.enabled() {
         return false;
     }
+    // A sweep whose release the browser swallowed is closed before anything new starts.
+    finish_erase(viewer);
     let zoom = viewer.camera.zoom();
-    viewer.tools.press(at, zoom)
+    let context = if viewer.tools.snaps() { snap_context(viewer, &[]) } else { Context::off() };
+    if !viewer.tools.press(at, zoom, &context) {
+        return false;
+    }
+    if viewer.tools.tool() == Tool::Eraser {
+        // ⚠ **The caret settles before the first dab, not after it.** `input.rs` settles it
+        // once this answers `true` — but the eraser writes *at the press*, and a caret still
+        // holding its group would have that group closed by the sweep's `open`, and then
+        // close the sweep's own group when it settled a moment later.
+        crate::caret::settle(viewer);
+        viewer.tools.dabs = 0;
+        erase_dab(viewer, at);
+    }
+    true
 }
 
 /// The pointer moved with the button down. Answers whether the tool layer consumed it.
@@ -1292,9 +1398,20 @@ pub fn pointer_down(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
 /// `false` when nothing is in flight — which is the common case, and the Hand tool's case,
 /// so the caller falls through to the camera pan.
 pub fn pointer_move(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
+    if !viewer.tools.is_placing() {
+        return false;
+    }
     let zoom = viewer.camera.zoom();
-    let crate::Viewer { tools, projection, .. } = viewer;
-    tools.drag_to(at, zoom, projection)
+    let context = if viewer.tools.snaps() { snap_context(viewer, &[]) } else { Context::off() };
+    if !viewer.tools.drag_to(at, zoom, &context) {
+        return false;
+    }
+    // Every sample is a dab, as on the desktop. Gated on editing for `pointer_up`'s reason:
+    // the switch can go off mid-sweep, from another finger on the page's own control.
+    if viewer.tools.tool() == Tool::Eraser && viewer.edit.enabled() {
+        erase_dab(viewer, at);
+    }
+    true
 }
 
 /// The pointer came up. Writes whatever the gesture asks for, and answers whether the
@@ -1303,7 +1420,18 @@ pub fn pointer_move(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
 /// `true` also suppresses `input.rs`'s badge-opening tap, which is right: a gesture that
 /// just made an item is not a request to open the page of whatever was underneath it.
 pub fn pointer_up(viewer: &mut crate::Viewer) -> bool {
-    let Some(what) = viewer.tools.release() else { return false };
+    let Some(what) = viewer.tools.release() else {
+        // A connector too short to write, or nothing in flight. The sweep is closed either
+        // way — `release` takes the gesture, so nothing later would.
+        finish_erase(viewer);
+        return false;
+    };
+    if matches!(what, Create::Erase) {
+        let changed = viewer.tools.dabs > 0;
+        viewer.tools.dabs = 0;
+        finish_erase(viewer);
+        return changed;
+    }
     // ⚠ **Editing can be switched off *between* the press and the release, and this is the
     // only place that can refuse the write.** `velm_set_editing(false)` cancels `edit.rs`'s
     // gesture and knows nothing about this one, and on a touchscreen the sequence is
@@ -1323,10 +1451,11 @@ pub fn pointer_up(viewer: &mut crate::Viewer) -> bool {
         what,
         Create::Item { tool: Tool::Sticky | Tool::Text | Tool::Shape | Tool::Frame, .. }
     );
+    let choices = choices();
     let crate::Viewer { board, projection, edit, push, .. } = viewer;
 
     let outcome: Result<Option<DocId>, String> = match what {
-        Create::Item { tool, placement } => match kind_for_tool(tool) {
+        Create::Item { tool, placement } => match kind_for_tool(tool, &choices) {
             Some(kind) => add_one(board, projection, kind, placement).map(Some),
             // Unreachable today — `kind_for_tool` and `Tool::default_size` answer `Some` for
             // exactly the same set — and an early return rather than a panic, because
@@ -1339,9 +1468,10 @@ pub fn pointer_up(viewer: &mut crate::Viewer) -> bool {
                 projection,
                 ItemKind::Ink {
                     points: relative,
-                    // The theme's own ink. See `PEN_WIDTH` on why this is not a constant.
-                    color: None,
-                    thickness: PEN_WIDTH,
+                    // The pen's own colour, translucency folded in — a highlighter is a
+                    // translucent stroke, which is all the desktop's is too.
+                    color: Some(choices.pen.stroke_color()),
+                    thickness: f64::from(choices.pen.width),
                 },
                 placement,
             )
@@ -1350,27 +1480,15 @@ pub fn pointer_up(viewer: &mut crate::Viewer) -> bool {
             // is the behaviour `Tool::is_continuous` is built on, not a failure.
             None => Ok(None),
         },
-        Create::Erase { doomed } => {
-            // ⚠ **`edit::delete`, rather than a second removal path here.** It already owns
-            // the three rules — locked items survive, roots only (a frame takes its subtree
-            // and `Board::remove` refuses an id its own previous call removed), and the
-            // count is what *left the board* rather than how many removals were asked for.
-            // It also opens the group at `edit.rs`'s own chokepoint, so a sweep is one undo
-            // step and this file's `grouped` is not involved.
-            //
-            // This diverges from the desktop, which erases live per dab inside a group held
-            // open for the whole sweep — the arrangement that leaked a group three separate
-            // ways (Escape, a tab switch, changing tool). Deleting once on release cannot,
-            // and the preview above is what makes the sweep visible in the meantime.
-            match crate::edit::delete(board, projection, &doomed) {
-                Ok(count) => {
-                    edit.sync(projection);
-                    return finish(count > 0, board, push);
-                }
-                Err(error) => Err(error),
+        // Handled above, before the editing gate: a sweep's writes are already made.
+        Create::Erase => Ok(None),
+        Create::Connector { from, to } => match add_connector(board, projection, from, to, None) {
+            Ok((doc, bound)) => {
+                notify(wire::drawn_notice(bound));
+                Ok(Some(doc))
             }
-        }
-        Create::Connector { from, to } => add_connector(board, projection, from, to).map(Some),
+            Err(error) => Err(error),
+        },
     };
 
     match outcome {
@@ -1419,8 +1537,32 @@ pub(crate) fn finish(changed: bool, board: &Board, push: &mut Option<crate::push
 }
 
 /// The gesture ended without a release. Idempotent, and free when nothing is in flight.
+///
+/// Closes an eraser sweep as well — `pointercancel`, a second finger, the page hiding are
+/// three of the ways the desktop leaked that group.
 pub fn pointer_cancel(viewer: &mut crate::Viewer) {
     viewer.tools.cancel();
+    viewer.tools.dabs = 0;
+    finish_erase(viewer);
+}
+
+/// Escape's first rung, for this layer: drops a placing box or a pen stroke and closes an
+/// eraser sweep. Answers whether there was anything to stop — `cancel_drag`'s pen and
+/// eraser arms. A dropped stroke is gone; what a sweep already erased stays erased, and one
+/// ⌘Z puts it back.
+pub(crate) fn escape(viewer: &mut crate::Viewer) -> bool {
+    let busy = viewer.tools.is_placing() || viewer.tools.erasing;
+    pointer_cancel(viewer);
+    busy
+}
+
+/// Escape's last rung: arms Select when a create tool is armed. Answers whether it did.
+pub(crate) fn disarm(viewer: &mut crate::Viewer) -> bool {
+    if viewer.tools.tool() == Tool::Select {
+        return false;
+    }
+    finish_erase(viewer);
+    viewer.tools.arm(Tool::Select)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1465,6 +1607,8 @@ pub fn set_tool(name: &str) -> bool {
     }
     let Some(held) = viewer() else { return false };
     let Ok(mut viewer) = held.try_borrow_mut() else { return false };
+    // A change of tool mid-sweep is one of the ways a sweep ends without its release.
+    finish_erase(&mut viewer);
     viewer.tools.arm(tool)
 }
 
@@ -1482,15 +1626,15 @@ pub fn set_tool(name: &str) -> bool {
 pub fn current_tool() -> String {
     viewer()
         .and_then(|held| held.try_borrow().ok().map(|viewer| viewer.tools.tool().name().to_owned()))
-        .unwrap_or_else(|| Tool::Select.name().to_owned())
+        .unwrap_or_else(|| armed().name().to_owned())
 }
 
 /// The tools this build will arm, space-separated.
 ///
 /// ⚠ **This exists so the palette can be honest before it is pressed.** `CLAUDE.md`
 /// feedback 36: *"never describe a gesture the user cannot perform"*, and *"a disabled
-/// control with a tooltip naming what is missing is the house style"*. Two of the fourteen
-/// are refused here — see the module header — and without this the page would draw them
+/// control with a tooltip naming what is missing is the house style"*. One of the fourteen
+/// is refused here — see the module header — and without this the page would draw it
 /// enabled and discover the refusal only on a click, which is the worse half of the same
 /// mistake.
 ///
@@ -1514,23 +1658,20 @@ pub fn tools_available() -> String {
 /// have named.
 #[wasm_bindgen]
 pub fn tool_refusal(name: &str) -> String {
-    Tool::from_name(name)
-        .and_then(Tool::refusal)
-        .unwrap_or("")
-        .to_owned()
+    Tool::from_name(name).and_then(Tool::refusal).unwrap_or("").to_owned()
 }
 
 /// The tool layer, as a string, for a fixture to read.
 ///
-/// The only honest check available in a crate where **no test is ever compiled**. It exists
-/// for the reason `velm_edit_report` and `camera_report` exist: `input.rs` is driven by DOM
-/// events, so the only way to verify a gesture is to dispatch real events at the real
-/// listeners and then ask what happened. Trap 9's lesson in a fourth place — a fixture that
-/// calls the handler directly starts downstream of everything that can go wrong between the
-/// browser and the handler, and stays green on a build where the listener was never
-/// attached.
+/// It exists for the reason `velm_edit_report` and `camera_report` exist: `input.rs` is
+/// driven by DOM events, so the only way to verify a gesture end to end is to dispatch real
+/// events at the real listeners and then ask what happened. Trap 9's lesson in a fourth
+/// place — a fixture that calls the handler directly starts downstream of everything that
+/// can go wrong between the browser and the handler, and stays green on a build where the
+/// listener was never attached. (The decisions themselves are tested natively; see the
+/// module header.)
 ///
-/// `tool placing points doomed items`, space-separated:
+/// `tool placing points erased items drawn`, space-separated:
 ///
 /// - `tool` — what is armed *now*, which after a placement is `select`;
 /// - `placing` — 1 while a gesture is in flight, so a fixture can photograph the **preview**
@@ -1539,28 +1680,209 @@ pub fn tool_refusal(name: &str) -> String {
 ///   are indistinguishable from the finished item alone;
 /// - `points` — how many samples the pen has kept, which is what tells a working decimation
 ///   from a filter that is throwing the hand's movement away;
-/// - `doomed` — how many items the eraser has swept over but not yet removed;
+/// - `erased` — how many dabs of the sweep in flight have changed the board (the eraser
+///   writes as it goes, so there is no "doomed but not yet removed" any more);
+/// - `items` — the projection's item count, so a creation and an undo can each be measured
+///   against it;
 /// - `drawn` — how many draw-list entries the **last painted frame's** preview added, which
 ///   is the assertion `placing` cannot make: a gesture can be perfectly live and reach the
-///   painter through nothing at all;
-/// - `items` — the projection's item count, so a creation and an undo can each be measured
-///   against it.
+///   painter through nothing at all.
 #[wasm_bindgen]
 pub fn velm_tool_report() -> String {
     let Some(held) = viewer() else { return "select 0 0 0 0 0".to_owned() };
     let Ok(viewer) = held.try_borrow() else { return "select 0 0 0 0 0".to_owned() };
-    let (points, doomed) = match viewer.tools.gesture.as_ref() {
-        Some(Gesture::Stroke { points }) => (points.len(), 0),
-        Some(Gesture::Erase { doomed, .. }) => (0, doomed.len()),
-        _ => (0, 0),
+    let points = match viewer.tools.gesture.as_ref() {
+        Some(Gesture::Stroke { points }) => points.len(),
+        _ => 0,
     };
     format!(
         "{} {} {} {} {} {}",
         viewer.tools.tool().name(),
         u8::from(viewer.tools.is_placing()),
         points,
-        doomed,
+        viewer.tools.dabs,
         viewer.projection.len(),
-        DREW.with(std::cell::Cell::get)
+        DREW.with(Cell::get)
     )
+}
+
+// ---------------------------------------------------------------------------------------
+// The flyouts: shape, pen, eraser, sticky, and the two snapping switches.
+//
+// Each setter answers whether it took, and none of them needs the board: a choice is about
+// the next thing placed (see the module header).
+// ---------------------------------------------------------------------------------------
+
+/// The shape picker's catalogue — every shape in `vellum_shapes::CATALOGUE`, in its order,
+/// as JSON: `[{"index","label","group","key","path"}]`.
+///
+/// `path` is an SVG path for the tile's icon, traced from the **same outline the board
+/// draws** (`catalogue::svg_path`) at `icon_size` CSS pixels, so a tile cannot show a shape
+/// the board would draw differently. `group` is `"basic"` or `"flowchart"`; `key` is the
+/// shortcut letter, or `null`. Read once by the page, the first time the picker opens.
+#[wasm_bindgen]
+pub fn velm_shape_catalogue(icon_size: f32) -> String {
+    catalogue::json(icon_size)
+}
+
+/// The catalogue indices whose names match the picker's search, space-separated, in
+/// catalogue order — `toolbar::matches`: trimmed, case-insensitive substring, and an empty
+/// query matches everything. Here rather than re-implemented in the page so "rect" finds
+/// what it finds on the desktop.
+#[wasm_bindgen]
+pub fn velm_shape_search(query: &str) -> String {
+    vellum_shapes::CATALOGUE
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| catalogue::matches(**shape, query))
+        .map(|(index, _)| index.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A bare shape key — `R` for the rectangle, `O` for the ellipse
+/// (`vellum_ui::tool::SHAPE_SHORTCUTS`): chooses the shape and arms the shape tool. `false`
+/// for any other key, so the page can let it fall through to the tool letters.
+#[wasm_bindgen]
+pub fn velm_shape_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let (Some(only), None) = (chars.next(), chars.next()) else { return false };
+    let Some(shape) = catalogue::for_key(only) else { return false };
+    update_choices(|choices| choices.shape = shape);
+    set_tool(Tool::Shape.name())
+}
+
+/// The flyouts' fixed contents, as JSON, for the page to build them from once:
+/// `{"pen":[{"name","label"}],"widths":[{"width","dot"}],"eraser":[{"name","label","hint"}],
+/// "groups":[{"id","title"}]}` — [`pen::pickers_json`], tested there.
+///
+/// The labels, the eraser's hints (which name ⇧ in place) and the width tiles' dot radii are
+/// `vellum_ui`'s, restated in `tools/pen.rs` and `tools/catalogue.rs` under test — the page
+/// spells none of them. The colours are the board palette `web/tools.js` already carries.
+#[wasm_bindgen]
+pub fn velm_tool_catalogue() -> String {
+    pen::pickers_json()
+}
+
+/// Chooses the shape tool's shape by its index in the catalogue, and arms the shape tool —
+/// a pick from the picker is a request to place one, as on the desktop. `false` for an
+/// index outside the catalogue.
+#[wasm_bindgen]
+pub fn velm_set_shape(index: usize) -> bool {
+    let Some(shape) = catalogue::at(index) else { return false };
+    update_choices(|choices| choices.shape = shape);
+    set_tool(Tool::Shape.name())
+}
+
+/// The flyouts' state, as JSON, for the page to draw them from:
+/// `{"shape","pen":{"kind","width","color"},"eraser","sticky","align","grid"}`.
+///
+/// `shape` is a catalogue index; `color` and `sticky` are `#rrggbb` (`sticky` is `""` for
+/// the palette's own yellow); `kind` and `eraser` are the names the setters take.
+#[wasm_bindgen]
+pub fn velm_tool_settings() -> String {
+    let choices = choices();
+    serde_json::json!({
+        "shape": catalogue::index_of(choices.shape).unwrap_or(0),
+        "pen": {
+            "kind": choices.pen.kind.name(),
+            "width": choices.pen.width,
+            "color": pen::hex(choices.pen.color),
+        },
+        "eraser": choices.eraser.name(),
+        "sticky": choices.sticky.map(pen::hex).unwrap_or_default(),
+        "align": choices.snapping.align,
+        "grid": choices.snapping.grid,
+    })
+    .to_string()
+}
+
+/// Chooses the pen's kind — `"pen"`, `"marker"` or `"highlighter"` — which also resets its
+/// width and its translucency to that kind's, exactly as the desktop's Tool row does.
+#[wasm_bindgen]
+pub fn velm_set_pen_kind(name: &str) -> bool {
+    let Some(kind) = pen::PenKind::from_name(name) else { return false };
+    update_choices(|choices| choices.pen = choices.pen.with_kind(kind));
+    true
+}
+
+/// Chooses the pen's width, in world units — one of `PenPreset::WIDTHS`, the five tiles the
+/// flyout shows. Also the eraser's size. `false` for any other number: the page offers the
+/// five, and a width nobody can choose again is a state the flyout could not show.
+#[wasm_bindgen]
+pub fn velm_set_pen_width(width: f32) -> bool {
+    if !pen::is_offered_width(width) {
+        return false;
+    }
+    update_choices(|choices| choices.pen.width = width);
+    true
+}
+
+/// Chooses the pen's colour, `#rrggbb`. The kind's translucency is kept: a highlighter
+/// stays a highlighter in every colour.
+#[wasm_bindgen]
+pub fn velm_set_pen_color(hex: &str) -> bool {
+    let Some(color) = pen::parse_hex(hex) else { return false };
+    update_choices(|choices| choices.pen.color = color);
+    true
+}
+
+/// Chooses the eraser's mode — `"strokes"` or `"objects"`.
+#[wasm_bindgen]
+pub fn velm_set_eraser_mode(name: &str) -> bool {
+    let Some(mode) = EraserMode::from_name(name) else { return false };
+    update_choices(|choices| choices.eraser = mode);
+    true
+}
+
+/// Chooses the sticky tool's colour, `#rrggbb`, or `""` for the palette's own yellow, and
+/// arms the sticky tool — a pick from the pack is a request to place one.
+#[wasm_bindgen]
+pub fn velm_set_sticky_color(hex: &str) -> bool {
+    let sticky = if hex.trim().is_empty() {
+        None
+    } else {
+        match pen::parse_hex(hex) {
+            Some(color) => Some(color),
+            None => return false,
+        }
+    };
+    update_choices(|choices| choices.sticky = sticky);
+    set_tool(Tool::Sticky.name())
+}
+
+/// The two snapping switches, `"align grid"` as `1`s and `0`s.
+#[wasm_bindgen]
+pub fn velm_snap_settings() -> String {
+    let settings = choices().snapping;
+    format!("{} {}", u8::from(settings.align), u8::from(settings.grid))
+}
+
+/// Sets *Align objects* and *Snap to grid*. Says the desktop's sentence when *Align
+/// objects* changes, since that one switch changes how every drag feels.
+#[wasm_bindgen]
+pub fn velm_set_snapping(align: bool, grid: bool) {
+    let before = choices().snapping;
+    update_choices(|choices| choices.snapping = snapping::Settings { align, grid });
+    if before.align != align {
+        notify(snapping::align_notice(align));
+    }
+}
+
+/// The page's last pointer event, from `web/tools.js`'s window-capture listeners: where it
+/// is in **CSS** pixels from the viewport's top-left (when `over` the canvas), and the three
+/// modifiers. See [`Pointer`] for why this exists beside `input.rs`.
+#[wasm_bindgen]
+pub fn velm_pointer_state(x: f64, y: f64, over: bool, shift: bool, command: bool, alt: bool) {
+    let over = (over && x.is_finite() && y.is_finite()).then_some((x, y));
+    POINTER.with(|cell| cell.set(Pointer { over, shift, command, alt }));
+}
+
+/// The last sentence a gesture had for the page, once — `""` when there is none. Polled by
+/// `web/tools.js`, which shows it where the page shows its own notices.
+#[wasm_bindgen]
+pub fn velm_take_tool_notice() -> String {
+    NOTICE
+        .with(|slot| slot.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .unwrap_or_default()
 }

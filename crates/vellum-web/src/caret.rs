@@ -79,11 +79,35 @@
 //! same font-size ceiling the greek test uses, so an empty sticky gets a caret on the frame
 //! the session opens.
 //!
-//! # No blink
+//! # The blink
 //!
-//! The caret is drawn solid. A blink needs a timer driving redraws while nothing is
-//! happening, which is what this application exists not to do — and in a tab it would also
-//! keep `requestAnimationFrame` alive on a board nobody is touching.
+//! The desktop's: solid for half a second after the last thing that moved the caret, then a
+//! 1.06 s cycle, half on (`crate::edit::caret_is_visible`, natively tested in
+//! `tools/blink.rs`). It costs no timer —
+//! `lib.rs` already draws every animation frame while the tab is visible and stops when it is
+//! paused — so [`push_caret`] only has to ask the clock.
+//!
+//! # Structured widgets: a cell, a card, a node
+//!
+//! A table cell, a kanban card, column header or title, and a mind-map node are edited by the
+//! same session as a sticky's words, with three differences, each of them native's:
+//!
+//! - **The words live inside the item's JSON token**, so a keystroke is *decode, change one
+//!   field, encode, `Board::set_kind`* ([`model::write_part`]) rather than `Board::set_text`.
+//!   The session's [`EditPart`] says which field, and its `slot` is the painter's text-cache
+//!   key for that field's label ([`widget::Laid`]), which is what the caret is measured
+//!   against.
+//! - **Tab, ⇧Tab, ⌘⌫ and ⌥⏎ mean something.** Tab walks to the next field and grows one where
+//!   the widget's convention says so (a card at the end of a column, a child node), ⌘⌫
+//!   removes the field the caret is in, ⌥⏎ folds a branch — `vellum_app::actions`'
+//!   `advance_part`, `remove_part` and `toggle_branch`, rule for rule ([`model`]).
+//! - **Everything a session does is one undo step**, the structural changes included: the
+//!   session's group is opened before Tab grows a card or ⌘⌫ removes one, so ⌘Z after
+//!   filling in a column puts the whole column back. Native's `move_caret_to_part` carries
+//!   the group across a Tab for the same reason.
+//!
+//! A chart has no field a caret can stand in; its data is edited in the properties panel
+//! ([`panel`]), as are every widget's rows, columns, cards, branches and formats.
 //!
 //! # ⚠ `panic = "abort"`, and strings
 //!
@@ -93,7 +117,12 @@
 //! this repository on real board titles (feedback 30), and on wasm a panic is a dead tab
 //! with nothing on screen.
 
-use vellum_doc::ItemKind;
+pub(crate) mod links;
+pub(crate) mod model;
+pub(crate) mod panel;
+pub(crate) mod widget;
+
+use vellum_doc::{Board, ItemKind};
 use vellum_project::edit::{EditPart, Editing, Motion, TextBuffer};
 use vellum_project::project::Projection;
 use vellum_render::{DrawList, QuadInstance, Rgba};
@@ -244,6 +273,27 @@ pub struct CaretState {
     session: Option<Editing>,
     drawn: Option<Drawn>,
     pending: Pending,
+    /// Where the session's widget field is, for a caret with no shaped words to sit in — an
+    /// empty card, a greeked cell. Laid out when the session reaches the field and again when
+    /// a write could have moved it; `None` for a session in an ordinary item, whose box comes
+    /// from `crate::layout::text_slot` instead.
+    spot: Option<widget::Spot>,
+    /// Whether the last [`measure`] fell back to [`fallback`], so the next write re-lays the
+    /// spot out — the field a greeked caret sits on can move as its words change.
+    unshaped: bool,
+    /// The widget field the properties panel describes: the session's while one is open, and
+    /// the last one it was in — or the row or card the panel itself just made — afterwards.
+    focus: Option<(SceneId, EditPart)>,
+    /// A card or a table rule being dragged. See [`widget`].
+    gesture: Option<widget::Gesture>,
+    /// What the drag in progress draws, in device pixels, rebuilt every frame by [`measure`].
+    preview: Vec<widget::Mark>,
+    /// A sentence for the panel: a refusal (⌘⌫ on a table cell) or what a key did ("Branch
+    /// folded"). Native shows these as toasts; this client has no toast of its own, so the
+    /// panel takes it with [`velm_caret_notice`] or in its description.
+    notice: Option<String>,
+    /// When the caret last moved or typed, in `Date.now()` milliseconds. The blink's clock.
+    touched: f64,
 }
 
 impl CaretState {
@@ -270,7 +320,38 @@ impl CaretState {
     fn forget(&mut self) {
         self.drawn = None;
         self.pending = Pending::default();
+        self.unshaped = false;
     }
+
+    /// Restarts the blink: the caret stays solid while somebody is typing or moving it.
+    fn touch(&mut self) {
+        self.touched = js_sys::Date::now();
+    }
+
+    /// The field a caret is in, when it is a widget's.
+    #[must_use]
+    pub fn part(&self) -> Option<EditPart> {
+        self.session.as_ref().map(|session| session.part).filter(|part| *part != EditPart::Item)
+    }
+}
+
+/// A kanban column header being typed into, as `(item, slot, the header's own words)`.
+///
+/// For the item loop in `lib.rs`, which queues every column header as `"To do  3/5"` — the
+/// words plus the count. Native draws the *field* in place of that label while the caret is
+/// in it, so the count does not sit inside the words being typed; the loop asks this and
+/// queues `field` for that one slot instead. `None` for every other session.
+#[must_use]
+pub fn edited_field(caret: &CaretState) -> Option<(SceneId, u16, String)> {
+    let session = caret.session.as_ref()?;
+    matches!(session.part, EditPart::KanbanColumn(_))
+        .then(|| (session.scene, session.slot, session.buffer.text().to_owned()))
+}
+
+/// Leaves a sentence for the panel — a refusal, or what a key did. The panel takes it, so
+/// each is shown once.
+pub fn notice(viewer: &mut crate::Viewer, sentence: impl Into<String>) {
+    viewer.caret.notice = Some(sentence.into());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -483,8 +564,160 @@ pub fn begin(viewer: &mut crate::Viewer, scene: SceneId, replacing: bool) -> boo
         Editing::new(scene, doc, SLOT, plain)
     };
     caret.session = Some(session.with_styling(styled));
+    caret.spot = None;
     caret.forget();
+    caret.touch();
     true
+}
+
+/// Whether an item is one of the four structured widgets, whose words live in its token.
+fn is_widget(kind: &ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::Table { .. }
+            | ItemKind::Kanban { .. }
+            | ItemKind::MindMap { .. }
+            | ItemKind::Chart { .. }
+    )
+}
+
+/// The widget field under a world point on `scene`, laid out now.
+///
+/// Native `widget_part_under`: the item-local point from the **unrotated** top-left, the
+/// convention every label of a widget is drawn in. `None` off every field — a kanban's
+/// column body, a table that is all rule — and for a chart, a token this build cannot read,
+/// or an item that is not a widget.
+fn part_under(
+    viewer: &mut crate::Viewer,
+    scene: SceneId,
+    at: WorldPoint,
+) -> Option<(EditPart, widget::Spot)> {
+    let projected = viewer.projection.get(scene)?;
+    let widget = model::Widget::decode(&projected.item.kind).ok()?;
+    let (origin, size) = projected.rect();
+    let laid = widget::Laid::of(&widget, size, viewer.text.engine_mut())?;
+    laid.under(widget::local_of(origin, at))
+}
+
+/// Starts a session in the widget field under `at`, ending whatever was running first.
+///
+/// [`begin`]'s three refusals — editing off, locked or clipped out, nothing to type into —
+/// plus a fourth that is particular to widgets: a token this build cannot read is never
+/// opened, because the first keystroke would re-encode a default widget over it
+/// ([`model::Widget::decode`]).
+///
+/// The cursor goes to the end of the field and the click then places it, as a double-click
+/// on a sticky does; Tab arriving in a field selects it instead ([`move_to_part`]).
+fn begin_widget(viewer: &mut crate::Viewer, scene: SceneId, at: WorldPoint) -> bool {
+    if !viewer.edit.enabled() {
+        return false;
+    }
+    settle(viewer);
+    if !crate::edit::pickable(scene, &viewer.projection) {
+        return false;
+    }
+    let Some((part, spot)) = part_under(viewer, scene, at) else { return false };
+    let Some(projected) = viewer.projection.get(scene) else { return false };
+    let doc = projected.doc_id;
+    let Ok(widget) = model::Widget::decode(&projected.item.kind) else { return false };
+    let Some(text) = model::field(&widget, part) else { return false };
+
+    let caret = &mut viewer.caret;
+    caret.session = Some(Editing::new(scene, doc, spot.slot, text).in_part(part));
+    caret.spot = Some(spot);
+    caret.focus = Some((scene, part));
+    caret.forget();
+    caret.touch();
+    true
+}
+
+/// Moves the session onto another field of the same widget, **keeping its undo group**.
+///
+/// `vellum_app::actions::move_caret_to_part`: the session is rebuilt rather than mutated
+/// because the slot has to be re-derived — a card added above this one renumbers every label
+/// after it — and `opened` is carried across, so walking a row with Tab is one undo step.
+/// `replacing` selects the field's words, which is what arriving by Tab means; a click
+/// arrives with the cursor at the end and the click then places it.
+///
+/// Answers whether the caret moved. `false` — the field is gone, or folded out of sight —
+/// leaves the old session in place for the caller to settle.
+fn move_to_part(viewer: &mut crate::Viewer, part: EditPart, replacing: bool) -> bool {
+    let Some(session) = viewer.caret.session.as_ref() else { return false };
+    let (scene, doc, opened) = (session.scene, session.doc, session.opened());
+    let Some(projected) = viewer.projection.get(scene) else { return false };
+    let Ok(widget) = model::Widget::decode(&projected.item.kind) else { return false };
+    let size = projected.rect().1;
+    let Some(text) = model::field(&widget, part) else { return false };
+    let laid = widget::Laid::of(&widget, size, viewer.text.engine_mut());
+    let Some(spot) = laid.and_then(|laid| laid.spot(part)) else { return false };
+    let mut next = if replacing {
+        Editing::replacing(scene, doc, spot.slot, text)
+    } else {
+        Editing::new(scene, doc, spot.slot, text)
+    }
+    .in_part(part);
+    if opened {
+        next.mark_opened();
+    }
+    let caret = &mut viewer.caret;
+    caret.session = Some(next);
+    caret.spot = Some(spot);
+    caret.focus = Some((scene, part));
+    caret.forget();
+    caret.touch();
+    true
+}
+
+/// Lays the session's field out again, after a write that may have moved it.
+fn respot(viewer: &mut crate::Viewer) {
+    let Some(session) = viewer.caret.session.as_ref() else { return };
+    let (scene, part) = (session.scene, session.part);
+    if part == EditPart::Item {
+        return;
+    }
+    let spot = viewer.projection.get(scene).and_then(|projected| {
+        let widget = model::Widget::decode(&projected.item.kind).ok()?;
+        widget::Laid::of(&widget, projected.rect().1, viewer.text.engine_mut())?.spot(part)
+    });
+    if let Some(spot) = spot {
+        if let Some(session) = viewer.caret.session.as_mut() {
+            session.slot = spot.slot;
+        }
+        viewer.caret.spot = Some(spot);
+    }
+}
+
+/// Opens the session's undo group if nothing has opened it yet.
+///
+/// Called before the first keystroke's write **and** before a structural change — Tab growing
+/// a card, ⌘⌫, ⌥⏎ — so all of a session's changes are one undo step. A group that ends up
+/// seeing no write records nothing (`tests/structured.rs` pins that), so opening one ahead of
+/// a change that is then refused costs nothing.
+fn open_group(board: &mut Board, session: &mut Editing) {
+    if session.opened() {
+        return;
+    }
+    // ⚠ `crate::edit::open_group`, the crate's one rescue rule: a group found already open has
+    // leaked from somewhere, so it is closed and a fresh one taken — refusing here would leave
+    // a board on which nothing can be grouped again until the tab is reloaded.
+    if let Err(error) = crate::edit::open_group(board) {
+        log::error!("velm caret: this edit gets no undo step: {error}");
+    }
+    // Marked whether or not the group opened, because this flag is also "have we written
+    // yet" — and `settle` reads it to decide whether to close. Marking it only on success
+    // would leak the group the *second* attempt opened.
+    session.mark_opened();
+}
+
+/// Ends the session, closing its group, after the document refused it.
+fn abandon(viewer: &mut crate::Viewer) {
+    let crate::Viewer { caret, board, projection, .. } = viewer;
+    if caret.session.take().is_some_and(|session| session.opened()) {
+        board.end_undo_group();
+    }
+    caret.spot = None;
+    caret.forget();
+    crate::edit::resettle(board, projection);
 }
 
 /// Ends the session and **closes its undo group**.
@@ -497,6 +730,7 @@ pub fn begin(viewer: &mut crate::Viewer, scene: SceneId, replacing: bool) -> boo
 /// branch.
 pub fn settle(viewer: &mut crate::Viewer) {
     let crate::Viewer { caret, board, .. } = viewer;
+    caret.spot = None;
     let Some(session) = caret.session.take() else {
         caret.forget();
         return;
@@ -506,6 +740,8 @@ pub fn settle(viewer: &mut crate::Viewer) {
         // what makes every rescue in this file free.
         board.end_undo_group();
     }
+    // `focus` is deliberately kept: the panel goes on describing the cell the caret was just
+    // in, which is the cell somebody who pressed Escape and reached for the panel means.
     caret.forget();
 }
 
@@ -520,58 +756,44 @@ pub fn settle(viewer: &mut crate::Viewer) {
 /// Answers whether the session survived. `false` means the item refused the write and the
 /// session has been ended, group and all.
 fn flush(viewer: &mut crate::Viewer) -> bool {
-    let crate::Viewer { caret, board, projection, push, .. } = viewer;
-    let Some(session) = caret.session.as_mut() else { return false };
-    // Defensive, and it should be unreachable: `begin` only ever creates `EditPart::Item`.
-    // A structured widget's fields live inside an opaque JSON token and `set_text` has
-    // nowhere to put them, so a session on one would write to the wrong place rather than
-    // fail — which is the failure worth a branch.
-    if session.part != EditPart::Item {
-        let opened = session.opened();
-        caret.session = None;
-        caret.forget();
-        if opened {
-            board.end_undo_group();
-        }
-        return false;
-    }
-    let doc = session.doc;
+    let widget_field = {
+        let crate::Viewer { caret, board, .. } = &mut *viewer;
+        let Some(session) = caret.session.as_mut() else { return false };
+        let doc = session.doc;
+        let part = session.part;
+        open_group(board, session);
 
-    if !session.opened() {
-        if let Err(error) = board.begin_undo_group() {
-            // ⚠ The one failure `begin_undo_group` has is *"there is already an active
-            // group"*, which means one has leaked from somewhere. Closing it and taking the
-            // next one is the rescue `crate::edit::grouped` performs for the same reason:
-            // refusing here would leave a board on which nothing can be grouped again until
-            // the tab is reloaded.
-            log::warn!("velm caret: an undo group had leaked ({error}); closing it");
-            board.end_undo_group();
-            if let Err(error) = board.begin_undo_group() {
-                log::error!("velm caret: this edit gets no undo step: {error}");
+        let written = if part == EditPart::Item {
+            // The keystroke spliced into the item's own runs rather than a flat replacement.
+            let styled = session.styled_now();
+            board.set_text(doc, styled).map(|()| true).map_err(|error| error.to_string())
+        } else {
+            // A widget field: decode the token, change the one field, encode, `set_kind`.
+            // A table cell's runs are spliced the same way a sticky's are
+            // (`model::splice_cell_text`), so a bold word in an imported cell stays bold.
+            model::write_part(board, doc, part, session.buffer.text())
+        };
+        match written {
+            Ok(true) => {}
+            // `Ok(false)` is a field that has gone — its card deleted by an undo, its node
+            // folded away by a collaborator — and `Err` an item that has gone or a token that
+            // stopped being readable. Either way the session ends rather than typing into
+            // nothing, and its group closes with it.
+            Ok(false) => {
+                log::info!("velm caret: the field being typed into on {doc} is no longer there");
+                abandon(viewer);
+                return false;
+            }
+            Err(error) => {
+                log::warn!("velm caret: {doc} would not take the edit: {error}");
+                abandon(viewer);
+                return false;
             }
         }
-        // Marked whether or not the group opened, because this flag is also "have we
-        // written yet" — and `settle` reads it to decide whether to close. Marking it only
-        // on success would leak the group the *second* attempt opened.
-        session.mark_opened();
-    }
-
-    // The keystroke spliced into the item's own runs rather than a flat replacement.
-    let styled = session.styled_now();
-    if let Err(error) = board.set_text(doc, styled) {
-        // The item is gone — deleted from under the caret by an undo, or by a frame that
-        // took its children. End the session rather than typing into nothing, and close the
-        // group with it.
-        log::warn!("velm caret: {doc} would not take the edit: {error}");
-        let opened = session.opened();
-        caret.session = None;
-        caret.forget();
-        if opened {
-            board.end_undo_group();
-        }
-        crate::edit::resettle(board, projection);
-        return false;
-    }
+        part != EditPart::Item
+    };
+    let crate::Viewer { caret, board, projection, push, .. } = &mut *viewer;
+    let Some(doc) = caret.session.as_ref().map(|session| session.doc) else { return false };
 
     // ⚠ **`refresh_item`, not `rebuild`.** A keystroke changes one item's words and cannot
     // move anything, so the projection is patched and one item's generation is bumped —
@@ -591,7 +813,135 @@ fn flush(viewer: &mut crate::Viewer) -> bool {
     // own documentation states it: `tick` exports the board as it stands, so announcing
     // first would send an empty delta and mark the real edit acknowledged.
     crate::edit::announce(push, board);
+
+    // A field emptied by this keystroke has no shaped words for the next frame to measure
+    // the caret against, and a greeked one never had any: both draw from the spot, which a
+    // write can move — a card that lost a line, a node that narrowed. Re-laid only then,
+    // because it costs one layout of the whole widget and the painter is paying for one too.
+    let stale = caret.unshaped
+        || caret.session.as_ref().is_some_and(|session| session.buffer.text().is_empty());
+    if widget_field && stale {
+        respot(viewer);
+    }
     true
+}
+
+/// Runs one structural change on the session's widget **inside the session's undo group**.
+///
+/// The structural half of a session — Tab growing a card, ⌘⌫, ⌥⏎ — through the board helpers
+/// `tests/structured.rs` drives against a real document ([`model::step_part`] and its two
+/// siblings). The group is opened first whether or not the change then writes: a group that
+/// sees no write records nothing (pinned in those tests), and opening it ahead is what makes
+/// the change and the typing around it one undo step. `wrote` says whether the answer means
+/// the token changed, so the projection is patched and the edit pushed only then.
+fn structural<T>(
+    viewer: &mut crate::Viewer,
+    change: impl FnOnce(&mut Board, vellum_doc::ItemId) -> Result<Option<T>, String>,
+    wrote: impl FnOnce(&T) -> bool,
+) -> Result<Option<T>, String> {
+    let crate::Viewer { caret, board, projection, push, .. } = &mut *viewer;
+    let Some(session) = caret.session.as_mut() else { return Ok(None) };
+    let doc = session.doc;
+    open_group(board, session);
+    let answer = change(board, doc)?;
+    if answer.as_ref().is_some_and(wrote) {
+        match projection.refresh_item(board, doc) {
+            Ok(true) => {}
+            _ => crate::edit::resettle(board, projection),
+        }
+        crate::edit::announce(push, board);
+    }
+    Ok(answer)
+}
+
+/// Tab or ⇧Tab in a widget field. Answers whether the key was consumed; `false` sends Tab on
+/// to its ordinary meaning, which ends the session — native's `advance_part`, which stops at
+/// a table's last cell rather than growing the grid.
+fn advance(viewer: &mut crate::Viewer, backwards: bool) -> bool {
+    let Some(part) = viewer.caret.part() else { return false };
+    let stepped = structural(
+        viewer,
+        |board, doc| model::step_part(board, doc, part, backwards),
+        |step| step.grew,
+    );
+    match stepped {
+        Ok(Some(step)) => {
+            if !move_to_part(viewer, step.part, true) {
+                settle(viewer);
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(why) => {
+            log::warn!("velm caret: Tab: {why}");
+            notice(viewer, why);
+            settle(viewer);
+            true
+        }
+    }
+}
+
+/// ⌘⌫ in a widget field: removes the card, column or node the caret is in, and moves to the
+/// neighbour it leaves behind. Answers whether the key was consumed — a refusal is consumed
+/// too, with its sentence, because letting it fall through would delete one character and
+/// look like the refusal had not happened.
+fn remove(viewer: &mut crate::Viewer) -> bool {
+    let Some(part) = viewer.caret.part() else { return false };
+    let removed = structural(
+        viewer,
+        |board, doc| model::remove_on_board(board, doc, part),
+        |removal| matches!(removal, model::Removal::Removed { .. }),
+    );
+    match removed {
+        Ok(Some(model::Removal::Refused(why))) => {
+            notice(viewer, why);
+            true
+        }
+        Ok(Some(model::Removal::Removed { next })) => {
+            // Onto the neighbour, or out of the session if the widget has nothing left there
+            // — the caret is never left pointing at something that has gone.
+            if !next.is_some_and(|part| move_to_part(viewer, part, true)) {
+                settle(viewer);
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(why) => {
+            log::warn!("velm caret: ⌘⌫: {why}");
+            notice(viewer, why);
+            settle(viewer);
+            true
+        }
+    }
+}
+
+/// ⌥⏎ in a mind-map node: folds or unfolds its branch. `None` when the caret is not in a node,
+/// so the key goes on to be an Enter.
+fn fold(viewer: &mut crate::Viewer) -> Option<Handled> {
+    let Some(EditPart::MindMapNode(node)) = viewer.caret.part() else { return None };
+    let folded = structural(
+        viewer,
+        |board, doc| model::fold_on_board(board, doc, node),
+        |fold| matches!(fold, model::Fold::Folded(_)),
+    );
+    match folded {
+        Ok(Some(model::Fold::Folded(now))) => {
+            // The node is still on the canvas either way, but its slot moved: folding takes
+            // every descendant out of the layout. Selected again, as native's re-entry does.
+            if !move_to_part(viewer, EditPart::MindMapNode(node), true) {
+                settle(viewer);
+            }
+            notice(viewer, if now { "Branch folded" } else { "Branch unfolded" });
+        }
+        Ok(Some(model::Fold::Leaf)) => notice(viewer, "this node has no branch to fold"),
+        Ok(None) => return None,
+        Err(why) => {
+            log::warn!("velm caret: ⌥⏎: {why}");
+            notice(viewer, why);
+            settle(viewer);
+        }
+    }
+    Some(Handled::Yes)
 }
 
 /// One key press, as the DOM reports it.
@@ -621,6 +971,25 @@ pub fn key(viewer: &mut crate::Viewer, key: &str, mods: Mods) -> Handled {
                 .get(session.scene)
                 .is_some_and(|projected| matches!(projected.item.kind, ItemKind::Frame { .. }))
     });
+
+    viewer.caret.touch();
+
+    // The structured widgets' own keys, before the text keys they resemble — native
+    // `type_key`'s order. Each answers `false`/`None` outside a widget field, so Tab on a
+    // sticky still ends the session and ⌥⏎ in a text item still inserts a break.
+    //
+    // ⌥⏎ comes first because on a mind-map node it means *fold* rather than *commit*, and ⌥
+    // is also the word-motion modifier, so it has to be read here or it is swallowed as one.
+    match key {
+        "Enter" if mods.alt => {
+            if let Some(handled) = fold(viewer) {
+                return handled;
+            }
+        }
+        "Tab" if advance(viewer, mods.shift) => return Handled::Yes,
+        "Backspace" | "Delete" if mods.command() && remove(viewer) => return Handled::Yes,
+        _ => {}
+    }
 
     // Escape and Tab end the session, so they cannot be folded into the buffer arms below:
     // both need `settle`, which needs the whole viewer.
@@ -743,6 +1112,7 @@ pub fn insert(viewer: &mut crate::Viewer, text: &str) -> bool {
         .session
         .as_mut()
         .is_some_and(|session| session.buffer.insert(&cleaned));
+    viewer.caret.touch();
     if changed {
         flush(viewer);
     }
@@ -781,6 +1151,7 @@ pub fn cut(viewer: &mut crate::Viewer) -> String {
         .session
         .as_mut()
         .is_some_and(|session| session.buffer.backspace());
+    viewer.caret.touch();
     if changed {
         flush(viewer);
     }
@@ -807,8 +1178,31 @@ pub fn press(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
         settle(viewer);
         return false;
     }
+    // ⚠ **In a widget the *field* is hit-tested, not the item.** A table is many fields in
+    // one item, so "the nearest character" of the field the caret happens to be in would put
+    // a click on the next cell into the wrong one. A press on another field moves the session
+    // there — one session, one undo step, like a Tab — and a press on no field at all (a
+    // kanban's column body, between two cards) ends it and is the board's, as a press off the
+    // item is. Native clamps every click into the current field; moving is the deliberate
+    // difference, because on a tablet a tap on the next cell is how the next cell is reached.
+    if let Some(part) = viewer.caret.part() {
+        match part_under(viewer, scene, at) {
+            Some((other, _)) if other == part => {}
+            Some((other, _)) => {
+                if !move_to_part(viewer, other, false) {
+                    settle(viewer);
+                    return false;
+                }
+            }
+            None => {
+                settle(viewer);
+                return false;
+            }
+        }
+    }
     let screen = viewer.camera.world_to_screen(at);
     viewer.caret.pending.click = Some(([screen.x as f32, screen.y as f32], false));
+    viewer.caret.touch();
     true
 }
 
@@ -844,7 +1238,16 @@ pub fn measure(
     projection: &Projection,
     camera: &Camera,
 ) {
-    let Some(scene) = caret.scene() else {
+    // A widget drag draws whether or not a caret is up, so it is worked out first.
+    caret.preview = caret
+        .gesture
+        .as_ref()
+        .map(|gesture| widget::preview(gesture, projection, camera))
+        .unwrap_or_default();
+
+    let Some((scene, slot_key, part)) =
+        caret.session.as_ref().map(|session| (session.scene, session.slot, session.part))
+    else {
         caret.drawn = None;
         return;
     };
@@ -855,29 +1258,54 @@ pub fn measure(
         caret.drawn = None;
         return;
     };
-    let theme = &vellum_project::theme::Theme::LIGHT;
-    // The same function the item loop asked, so the caret is measured against the box the
-    // words were set in rather than against the item's own rectangle. A sticky's words are
-    // inset by Miro's 8%; a frame's name sits *above* the frame.
-    let Some(slot) = crate::layout::text_slot(projected, theme.text, theme.text_muted) else {
+
+    let zoom = camera.zoom() as f32;
+    // The box the words are set in, for a caret with no shaped words to stand in.
+    let frame = if part == EditPart::Item {
+        let theme = &vellum_project::theme::Theme::LIGHT;
+        // The same function the item loop asked, so the caret is measured against the box
+        // the words were set in rather than against the item's own rectangle. A sticky's
+        // words are inset by Miro's 8%; a frame's name sits *above* the frame.
+        crate::layout::text_slot(projected, theme.text, theme.text_muted).map(|slot| {
+            let corner = camera.world_to_screen(slot.rect.min);
+            (
+                [corner.x as f32, corner.y as f32],
+                [slot.rect.width() as f32, slot.rect.height() as f32],
+                slot.font_size,
+                slot.anchor,
+            )
+        })
+    } else {
+        // A widget field's box, laid out when the session reached it, from the item's
+        // **unrotated** top-left — where `widgets.rs` sets the field's label.
+        caret.spot.map(|spot| {
+            let origin = projected.rect().0;
+            let corner = camera
+                .world_to_screen(WorldPoint::new(origin.x + spot.rect[0], origin.y + spot.rect[1]));
+            (
+                [corner.x as f32, corner.y as f32],
+                [spot.rect[2] as f32, spot.rect[3] as f32],
+                Some(spot.font_size),
+                spot.anchor,
+            )
+        })
+    };
+    let Some((origin, size, font_size, anchor)) = frame else {
         caret.drawn = None;
         return;
     };
 
-    let zoom = camera.zoom() as f32;
-    let corner = camera.world_to_screen(slot.rect.min);
-    let origin = [corner.x as f32, corner.y as f32];
-    let size = [slot.rect.width() as f32, slot.rect.height() as f32];
-
-    let Some((layout, placed, drawn_zoom)) = text.placed(scene, SLOT) else {
+    let Some((layout, placed, drawn_zoom)) = text.placed(scene, slot_key) else {
         // Empty, or greeked. A pending click cannot be resolved against a block that was
         // never shaped, so it is dropped rather than guessed at — a caret that jumped to
         // offset zero on every click at a fitted zoom would be worse than one that did not
         // move.
         caret.pending = Pending::default();
-        caret.drawn = Some(fallback(origin, size, slot.font_size, zoom, slot.anchor));
+        caret.drawn = Some(fallback(origin, size, font_size, zoom, anchor));
+        caret.unshaped = true;
         return;
     };
+    caret.unshaped = false;
 
     // Taken out of `pending` before the session is borrowed, so the resolution below reads
     // plain locals. `pending` is emptied whether or not it can be honoured -- a request that
@@ -957,12 +1385,28 @@ pub fn push_selection(caret: &CaretState, list: &mut DrawList, accent: Rgba) {
     }
 }
 
-/// The caret itself.
+/// The caret itself, and the outline of a widget drag in progress.
 ///
 /// After the glyphs, so a caret between two characters is not hidden by the one to its
-/// right. In the **screen** view, and sized in device pixels — see [`CARET_WIDTH`].
+/// right — and so a card's drop outline is drawn over the cards it falls between. In the
+/// **screen** view, and sized in device pixels — see [`CARET_WIDTH`].
+///
+/// The caret blinks; the drag outline does not, because it is an answer to where the card
+/// will land and an answer that flickers reads as two answers.
 pub fn push_caret(caret: &CaretState, list: &mut DrawList, accent: Rgba) {
+    for mark in &caret.preview {
+        let quad = if mark.outline {
+            QuadInstance::solid(mark.origin, mark.size, Rgba::TRANSPARENT)
+                .with_border(accent, widget::MARK_WIDTH)
+        } else {
+            QuadInstance::solid(mark.origin, mark.size, accent)
+        };
+        list.push_quad(quad.with_rotation(mark.rotation));
+    }
     let Some(drawn) = caret.drawn.as_ref() else { return };
+    if !crate::edit::caret_is_visible((js_sys::Date::now() - caret.touched) / 1000.0) {
+        return;
+    }
     list.push_quad(QuadInstance::solid(
         drawn.origin,
         [CARET_WIDTH, drawn.height.max(CARET_WIDTH)],
@@ -1026,7 +1470,13 @@ pub fn velm_caret_open_at(x: f64, y: f64) -> bool {
             settle(viewer);
             return false;
         };
-        if !begin(viewer, scene, false) {
+        // A table, kanban board or mind map opens the field under the point — the cell, the
+        // card, the node — rather than the item, which has no words of its own.
+        let widget =
+            viewer.projection.get(scene).is_some_and(|projected| is_widget(&projected.item.kind));
+        let begun =
+            if widget { begin_widget(viewer, scene, at) } else { begin(viewer, scene, false) };
+        if !begun {
             return false;
         }
         // Aim the caret at the character that was double-clicked rather than dropping it at
@@ -1077,7 +1527,7 @@ pub fn velm_caret_selection() -> String {
 /// The selected characters, removed. The page's `cut` handler.
 #[wasm_bindgen]
 pub fn velm_caret_cut() -> String {
-    with(String::new(), |viewer| cut(viewer))
+    with(String::new(), cut)
 }
 
 /// Ends the session and closes its undo group.
@@ -1099,25 +1549,136 @@ pub fn velm_caret_commit() {
 /// handler directly starts downstream of everything that can go wrong between the browser
 /// and the handler.
 ///
-/// `open item cursor anchor chars group drawn`, space-separated so a fixture that splits on
-/// whitespace cannot be broken by a change of punctuation. `group` is whether the session's
-/// undo group is open, which is the one piece of state trap 11 is about and the one a
-/// screenshot can never show.
+/// `open item cursor anchor chars group drawn part slot gesture`, space-separated so a
+/// fixture that splits on whitespace cannot be broken by a change of punctuation. `group` is
+/// whether the session's undo group is open, which is the one piece of state trap 11 is about
+/// and the one a screenshot can never show.
+///
+/// The last three were added for the widgets and come after the first seven, so a fixture
+/// reading the first seven reads them unchanged. `part` is the field — `item`, `cell:r,c`,
+/// `title`, `column:N`, `card:N`, `node:i:g` — `slot` the text-cache key the caret is measured
+/// against, and `gesture` `card`, `rule` or `-`.
 #[wasm_bindgen]
 pub fn velm_caret_report() -> String {
-    with("0 - 0 0 0 0 0".to_owned(), |viewer| {
+    with("0 - 0 0 0 0 0 - 0 -".to_owned(), |viewer| {
         let caret = &viewer.caret;
+        let gesture = match &caret.gesture {
+            Some(widget::Gesture::Card { .. }) => "card",
+            Some(widget::Gesture::Rule { .. }) => "rule",
+            None => "-",
+        };
         let Some(session) = caret.session.as_ref() else {
-            return format!("0 - 0 0 0 0 {}", u8::from(caret.drawn.is_some()));
+            return format!("0 - 0 0 0 0 {} - 0 {gesture}", u8::from(caret.drawn.is_some()));
         };
         format!(
-            "1 {} {} {} {} {} {}",
+            "1 {} {} {} {} {} {} {} {} {gesture}",
             session.doc,
             session.buffer.cursor(),
             session.buffer.anchor(),
             session.buffer.text().chars().count(),
             u8::from(session.opened()),
             u8::from(caret.drawn.is_some()),
+            part_token(session.part),
+            session.slot,
         )
     })
+}
+
+/// A field as one whitespace-free word, for [`velm_caret_report`].
+fn part_token(part: EditPart) -> String {
+    match part {
+        EditPart::Item => "item".to_owned(),
+        EditPart::TableCell(at) => format!("cell:{},{}", at.row, at.col),
+        EditPart::KanbanTitle => "title".to_owned(),
+        EditPart::KanbanColumn(column) => format!("column:{}", column.raw()),
+        EditPart::KanbanCard(card) => format!("card:{}", card.raw()),
+        EditPart::MindMapNode(node) => format!("node:{}", model::node_key(node)),
+    }
+}
+
+/// The sentence the last widget key or drag left, if any, taken so it is shown once — "a
+/// mind map's central idea cannot be removed", "Branch folded". Empty when there is none.
+///
+/// Native puts these in a toast. The page shows this in the properties panel, which also
+/// receives it as `notice` in [`panel::velm_widget_describe`]; either read takes it.
+#[wasm_bindgen]
+pub fn velm_caret_notice() -> String {
+    with(String::new(), |viewer| viewer.caret.notice.take().unwrap_or_default())
+}
+
+// ---------------------------------------------------------------------------------------
+// The widget drags, for `input.rs`.
+//
+// Four hooks in the pointer ladder, each inert unless a lone-selected kanban board was pressed
+// on a card or a lone-selected table on an interior rule. The geometry is in [`widget`]; these
+// are the doors `input.rs` calls, so the pointer code needs to know nothing about widgets.
+// ---------------------------------------------------------------------------------------
+
+/// A press that may start a widget drag. `true` means the press is the drag's, and the
+/// caller must not also select or move.
+#[allow(dead_code)] // `input.rs` calls it once wired: docs/embed/coordination.md
+pub fn gesture_down(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
+    widget::down(viewer, at)
+}
+
+/// A pointer move. `true` while a widget drag is in progress.
+#[allow(dead_code)] // `input.rs` calls it once wired: docs/embed/coordination.md
+pub fn gesture_move(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
+    widget::drag(viewer, at)
+}
+
+/// The button came up. `true` if it ended a widget drag, which has then been written as one
+/// undo step (or was a no-op — a card dropped back into its own gap).
+#[allow(dead_code)] // `input.rs` calls it once wired: docs/embed/coordination.md
+pub fn gesture_up(viewer: &mut crate::Viewer) -> bool {
+    widget::up(viewer)
+}
+
+/// A cancelled pointer, a second finger, a board switch: the drag ends and writes nothing.
+#[allow(dead_code)] // `input.rs` calls it once wired: docs/embed/coordination.md
+pub fn gesture_cancel(viewer: &mut crate::Viewer) {
+    widget::cancel(viewer);
+}
+
+/// One panel or drag edit to a widget, as **one undo step**: the board-side chokepoint for
+/// [`panel`] and [`widget::up`].
+///
+/// The caret's own session is settled first. A panel edit is a command — something the user
+/// just asked for — and its group must not nest inside a session's (Loro has no depth count,
+/// trap 11), so typing in a cell and then inserting a row from the panel is two steps: the
+/// words, then the row. Every edit in `edits` is applied to one decoded copy before anything is
+/// written, so a refusal half-way leaves the document untouched rather than half-changed.
+///
+/// A change that changes nothing writes nothing, so it is not an undo step that undoes
+/// nothing. `focus` is where the panel's attention goes next — the row just inserted.
+pub(crate) fn commit_widget(
+    viewer: &mut crate::Viewer,
+    scene: SceneId,
+    doc: vellum_doc::ItemId,
+    edits: &[model::WidgetEdit],
+) -> Result<model::Applied, String> {
+    if !viewer.edit.enabled() {
+        return Err("this board cannot be edited here".to_owned());
+    }
+    // A lock means *"I did not mean to touch this"* — native's `begin_editing_at` refuses a
+    // locked widget the caret, and the browser's style and transform verbs skip locked items.
+    // Read from the document, which is the authority at write time.
+    if viewer.board.item(doc).is_ok_and(|item| item.style.locked) {
+        return Err("it is locked — unlock it to change it".to_owned());
+    }
+    settle(viewer);
+    let apply = |board: &mut Board| model::apply_all_on_board(board, doc, edits);
+    let applied = crate::edit::grouped(&mut viewer.board, apply)??;
+    if applied.changed {
+        let crate::Viewer { board, projection, .. } = &mut *viewer;
+        match projection.refresh_item(board, doc) {
+            Ok(true) => {}
+            _ => crate::edit::resettle(board, projection),
+        }
+        crate::after_edit(viewer);
+    }
+    if let Some(part) = applied.focus {
+        viewer.caret.focus = Some((scene, part));
+    }
+    Ok(applied)
 }

@@ -356,8 +356,19 @@ impl TextLayer {
         }
         let area = vellum_text::FitBox::new(size[0].max(1.0), size[1].max(1.0));
         let params = LayoutParams { max_width: Some(area.width), ..Default::default() };
-        let resolved =
-            self.engine.fit_font_size(text, &params, area, &vellum_text::AutoFit::default());
+        let options = vellum_text::AutoFit::default();
+        let fitted = self.engine.fit_font_size(text, &params, area, &options);
+        // Never a word cut across two lines where a smaller size keeps it whole: the largest
+        // size that fits can be one at which a long word no longer fits its line ("reconnec /
+        // t"), and Miro shrinks the type instead. See `crate::words`.
+        let resolved = crate::words::whole_word_size(
+            &mut self.engine,
+            text,
+            &params,
+            area.width,
+            fitted,
+            &options,
+        );
         self.fitted.insert(key, (generation, w, h, resolved));
         resolved
     }

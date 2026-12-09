@@ -59,8 +59,16 @@ serde_json.workspace = true
 # every filesystem use is confined to the on-disk index, which a tab does not have — so the
 # browser searches a board with the same code the desktop does rather than a smaller matcher.
 vellum-search.workspace = true
+# VG's pure halves of export, restore and Miro paste (restore via `revert_to`, the desktop's CSV,
+# PNG tile planning, paste placement): natively tested in their own crate, because nothing in
+# this wasm-only crate can run under `cargo test`. Requested in docs/embed/coordination.md.
+vellum-io = { path = "../vellum-io" }
 vellum-scene.workspace = true
 vellum-text.workspace = true
+# The line breaker cosmic-text forms its words with, at the version it already uses: `words.rs`
+# asks it where a break is a word boundary, so a sticky's auto-fit never settles on a size that
+# cuts a word in two. Adds no code to the bundle -- cosmic-text links it already.
+unicode-linebreak = "0.1.5"
 wgpu.workspace = true
 log.workspace = true
 futures-channel = { version = "0.3", default-features = false, features = ["std"] }

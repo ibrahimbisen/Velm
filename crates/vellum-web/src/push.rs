@@ -191,6 +191,18 @@ const MAX_PUSH_BYTES: usize = 8 * 1024 * 1024;
 /// evidence.
 const BEACON_LIMIT: usize = 64 * 1024;
 
+thread_local! {
+    /// Whether the unload flush goes out as a `keepalive` fetch instead of a beacon.
+    ///
+    /// ⚠ **A beacon cannot carry a header**, and inside a host application the token travels
+    /// only as `Authorization: Bearer` — `web/embed.js` adds it to every request under the API
+    /// base, by wrapping `window.fetch`. A beacon to that API would arrive with no credential and
+    /// be refused, silently, at the one moment there is no second chance. So a page in a host
+    /// turns this on (`set_flush_by_fetch(true)`) and the flush becomes `fetch(.., {keepalive})`,
+    /// which goes through the wrapper. Off by default: the standalone page's beacon is unchanged.
+    static FLUSH_BY_FETCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The most a reply may be, in bytes, before it is copied into wasm memory.
 ///
 /// The point is not to bound a board, it is to bound a *wrong address*: a URL that answers
@@ -685,6 +697,9 @@ impl Pusher {
         // does not have time for. `velmd` needs `Content-Length`, which the browser sets, and
         // never looks at the type.
         let payload = js_sys::Uint8Array::from(body);
+        if FLUSH_BY_FETCH.with(std::cell::Cell::get) {
+            return keepalive_post(&window, &self.endpoint, &payload, body.len());
+        }
         match window.navigator().send_beacon_with_opt_js_u8_array(&self.endpoint, Some(&payload)) {
             Ok(true) => {
                 log::info!("velm push: flushed {} bytes on the way out", body.len());
@@ -914,6 +929,68 @@ pub fn push_unsaved() -> bool {
         let Some(held) = slot.borrow().clone() else { return false };
         let Ok(viewer) = held.try_borrow() else { return false };
         viewer.push.as_ref().is_some_and(|push| push.status().unsaved())
+    })
+}
+
+/// The flush as a `keepalive` POST, for a page whose credential is a header. See
+/// [`FLUSH_BY_FETCH`].
+///
+/// Fire and forget, like a beacon: the page is being torn down and nothing will be awake to read
+/// an answer. `true` means the browser took the request, which is all a beacon promises either.
+/// `keepalive` is set through `Reflect` because this `web-sys` has no setter for it.
+fn keepalive_post(
+    window: &web_sys::Window,
+    endpoint: &str,
+    payload: &js_sys::Uint8Array,
+    bytes: usize,
+) -> bool {
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_body(payload);
+    if js_sys::Reflect::set(&init, &JsValue::from_str("keepalive"), &JsValue::TRUE).is_err() {
+        log::warn!("velm push: could not mark the unload flush keepalive");
+    }
+    // `fetch_with_str_and_init` looks `window.fetch` up when it is called, so the host page's
+    // wrapper — the thing that adds the token — is the function that runs.
+    let _pending = window.fetch_with_str_and_init(endpoint, &init);
+    log::info!("velm push: flushed {bytes} bytes on the way out (keepalive)");
+    true
+}
+
+/// Send the unload flush as a `keepalive` fetch (`true`) or a beacon (`false`, the default).
+/// `web/viewer.js` turns it on inside a host, where the token is a header a beacon cannot carry.
+#[wasm_bindgen]
+pub fn set_flush_by_fetch(on: bool) {
+    FLUSH_BY_FETCH.with(|cell| cell.set(on));
+}
+
+/// Push now, without waiting for the timer or a backoff — the host is about to stop the server.
+///
+/// The same `tick(true)` a tab coming back into view runs: it clears the backoff and sends
+/// whatever is pending. Free when there is nothing to send; a no-op while a frame holds the
+/// viewer, which the caller covers by asking [`push_state`] again.
+#[wasm_bindgen]
+pub fn push_now() {
+    tick(true);
+}
+
+/// The one question a quit flush asks, without the ambiguity `push_unsaved` has.
+///
+/// `"clean"` — every edit acknowledged; `"unsaved"` — something is not; `"off"` — this board
+/// has no server and nothing to send; `"starting"` — boot has not finished, so nothing was
+/// edited; `"busy"` — a frame holds the viewer, ask again. `push_unsaved` answers `false` for
+/// both "clean" and "busy", which is the one confusion a caller deciding whether to stop the
+/// server cannot afford.
+#[wasm_bindgen]
+pub fn push_state() -> String {
+    crate::VIEWER.with(|slot| {
+        let Some(held) = slot.borrow().clone() else { return "starting".to_owned() };
+        let Ok(viewer) = held.try_borrow() else { return "busy".to_owned() };
+        match viewer.push.as_ref() {
+            None => "off".to_owned(),
+            Some(push) if push.status().unsaved() => "unsaved".to_owned(),
+            Some(_) => "clean".to_owned(),
+        }
     })
 }
 

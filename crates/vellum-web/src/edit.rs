@@ -68,6 +68,14 @@
 //! to `?` on.** Per-item failures are logged and folded into a count, which is also the
 //! honest answer — a frame's children go with the frame, so a later id in the same batch
 //! being gone is success, not failure.
+//!
+//! It is the begin/end pairing for this file, `tools.rs`, `handles.rs` and `caret.rs`. It
+//! lives in `tools/undo.rs`, a pure module with real-board tests
+//! (`crates/vellum-web/tests/tools_logic.rs`), and is re-exported here as
+//! `crate::edit::grouped`, the name every caller already used. There used to be three copies
+//! that disagreed about a leaked group; see that module's header for which answer won and why
+//! it is the desktop's. `style::grouped` is the one copy left, in a file another stream owns;
+//! making it a wrapper over this one is an open request in `docs/embed/coordination.md`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -79,6 +87,9 @@ use vellum_doc::{Board, ItemId as DocId, ItemKind, Placement};
 use vellum_project::frame::clipped_by_frame;
 use vellum_project::project::Projection;
 use vellum_scene::{ItemId as SceneId, WorldPoint, WorldRect};
+
+use crate::tools::snap::Guide;
+use crate::tools::snapping::{self, Context};
 
 /// How deep a parent chain is walked before giving up.
 ///
@@ -297,7 +308,10 @@ enum Gesture {
         /// preview mid-gesture.
         items: Vec<(SceneId, Placement)>,
         from: WorldPoint,
+        /// The offset the preview shows: the pointer's travel **after** the snap.
         offset: (f64, f64),
+        /// What the snap aligned to, for the painter — `ActiveState::guides`.
+        guides: Vec<Guide>,
     },
     Marquee {
         from: WorldPoint,
@@ -487,7 +501,7 @@ impl EditState {
         if items.is_empty() {
             return None;
         }
-        Some(Gesture::Move { items, from: at, offset: (0.0, 0.0) })
+        Some(Gesture::Move { items, from: at, offset: (0.0, 0.0), guides: Vec::new() })
     }
 
     /// The pointer moved with the button down — preview a move, or extend a marquee.
@@ -504,13 +518,29 @@ impl EditState {
     /// `MOVE_FLOOR` for why it does not and cannot live here.
     ///
     /// The offset is recomputed from the press point every time. See the module header.
-    pub fn drag_to(&mut self, at: WorldPoint, projection: &mut Projection) {
+    ///
+    /// **Snapped on the offset, before anything is previewed** — `ActiveState::drag_to`'s
+    /// order: *Align objects* against the whole carried set's box, then the grid on each
+    /// axis alignment left alone (`snapping::drag`, tested). The preview and the commit both
+    /// read the one corrected offset, so where the item is drawn is where it lands.
+    /// `context` comes from `tools::snap_context` with the carried items left out.
+    pub fn drag_to(&mut self, at: WorldPoint, projection: &mut Projection, context: &Context) {
         // Resolved inside the match and written after it, because the selection and the
         // gesture are two fields of the same `self` and the marquee arm needs both.
         let swept = match self.gesture.as_mut() {
-            Some(Gesture::Move { items, from, offset }) => {
-                let by = (at.x - from.x, at.y - from.y);
+            Some(Gesture::Move { items, from, offset, guides }) => {
+                let raw = (at.x - from.x, at.y - from.y);
+                let originals: Vec<Placement> = items.iter().map(|(_, p)| *p).collect();
+                let bounds_at = |by: (f64, f64)| {
+                    let moved: Vec<Placement> = originals
+                        .iter()
+                        .map(|p| Placement { x: p.x + by.0, y: p.y + by.1, ..*p })
+                        .collect();
+                    snapping::union(&moved)
+                };
+                let (by, found) = snapping::drag(snapping::Kind::Move, raw, bounds_at, context);
                 *offset = by;
+                *guides = found;
                 for (id, original) in items.iter() {
                     let mut placement = *original;
                     placement.x = original.x + by.0;
@@ -646,6 +676,24 @@ impl EditState {
         }
     }
 
+    /// The guides a move's snap found, for the painter. Empty when nothing is moving.
+    #[must_use]
+    pub fn guides(&self) -> &[Guide] {
+        match &self.gesture {
+            Some(Gesture::Move { guides, .. }) => guides,
+            _ => &[],
+        }
+    }
+
+    /// The items a move carries, for the snap to leave out. Empty when nothing is moving.
+    #[must_use]
+    pub(crate) fn carried(&self) -> Vec<SceneId> {
+        match &self.gesture {
+            Some(Gesture::Move { items, .. }) => items.iter().map(|(id, _)| *id).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The marquee rectangle, in **world** units, for the painter. `None` when not sweeping.
     #[must_use]
     pub fn marquee(&self) -> Option<WorldRect> {
@@ -724,31 +772,25 @@ fn marquee_hits_visible(projection: &Projection, rect: WorldRect) -> Vec<SceneId
 // Document operations.
 // ---------------------------------------------------------------------------------------
 
-/// Runs `f` inside one undo group, and closes the group on **every** path.
+/// Runs `f` inside one undo group, and closes the group on **every** path — the crate's only
+/// begin/end pairing, which lives in `tools/undo.rs` where it is tested against a real
+/// board.
 ///
-/// This crate's answer to `Editor::edit`, and it is deliberately stronger than that one.
-/// `Editor::edit` takes a fallible closure and rescues the group when it fails; this takes
-/// an **infallible** one, so there is nothing to `?` on and trap 11's failure — a `?`
-/// escaping between begin and end — is unrepresentable rather than recovered. Per-item
-/// errors are logged inside and folded into whatever `T` the caller counts, which is also
-/// the truthful shape: a frame takes its subtree, so a later id in the same batch already
-/// being gone is success.
-///
-/// # The begin-failure path
-///
-/// `begin_undo_group` has exactly one failure, *"there is already an active group"*, which
-/// means a group has leaked from somewhere. Closing it and refusing this operation is the
-/// rescue `Editor::edit` performs for the same reason: the alternative is a board on which
-/// no grouped operation works again until the tab is reloaded. The next operation succeeds.
-pub(crate) fn grouped<T>(board: &mut Board, f: impl FnOnce(&mut Board) -> T) -> Result<T, String> {
-    if let Err(error) = board.begin_undo_group() {
-        // Not `?` — closing the leaked group is the whole point of being here.
-        board.end_undo_group();
-        return Err(format!("could not start an undo step: {error}"));
-    }
-    let value = f(&mut *board);
-    board.end_undo_group();
-    Ok(value)
+/// This crate's answer to `Editor::edit`, and it is deliberately stronger than that one: it
+/// takes an **infallible** closure, so trap 11's failure — a `?` escaping between begin and
+/// end — is unrepresentable rather than recovered. A group already open (a leak) is closed
+/// and the edit still runs in a fresh one: the desktop's "close it, for something the user
+/// just asked for". `open_group` is the same rescue for a gesture that holds a group across
+/// calls — the caret's session and the eraser's sweep.
+pub(crate) use crate::tools::undo::{grouped, open as open_group};
+
+/// Whether the caret is drawn this frame, `idle_seconds` after the last thing that moved it
+/// — the desktop's blink: solid for half a second after a key, then a 1.06 s period, half
+/// on. The numbers and the rule are `tools/blink.rs`'s, tested there; this is the `f64`
+/// door `caret.rs` asked for (it measures with `js_sys::Date::now()`).
+#[must_use]
+pub(crate) fn caret_is_visible(idle_seconds: f64) -> bool {
+    crate::tools::blink::caret_is_visible(idle_seconds as f32)
 }
 
 /// Rebuilds the projection from the document, logging rather than failing.
@@ -891,24 +933,10 @@ pub fn delete(
     projection: &mut Projection,
     items: &[SceneId],
 ) -> Result<usize, String> {
-    let doomed: Vec<DocId> = items
-        .iter()
-        .filter_map(|id| projection.get(*id))
-        .filter(|projected| !projected.item.style.locked)
-        .map(|projected| projected.doc_id)
-        .collect();
-    if doomed.is_empty() {
+    let roots = removable_roots(board, projection, items);
+    if roots.is_empty() {
         return Ok(0);
     }
-    let set: HashSet<DocId> = doomed.iter().copied().collect();
-    let roots: Vec<DocId> = {
-        let view: &Board = board;
-        doomed
-            .iter()
-            .copied()
-            .filter(|id| !has_doomed_ancestor(view, *id, &set))
-            .collect()
-    };
 
     let before = board.item_count();
     let removed = grouped(&mut *board, |board| {
@@ -922,6 +950,33 @@ pub fn delete(
 
     resettle(board, projection);
     removed
+}
+
+/// What removing `items` must actually ask `Board::remove` for: the unlocked ones, **roots
+/// only**.
+///
+/// A frame or a group takes its subtree with it, and `Board::remove` refuses an id its own
+/// previous call already took — so a batch holding a frame and its child must ask for the
+/// frame alone. Ancestors are found in either order (`has_doomed_ancestor` walks up), which
+/// is the desktop's second pass. Shared by [`delete`] and the object eraser
+/// (`tools::erase_objects`), so the two cannot disagree about what a lock protects.
+pub(crate) fn removable_roots(
+    board: &Board,
+    projection: &Projection,
+    items: &[SceneId],
+) -> Vec<DocId> {
+    let doomed: Vec<DocId> = items
+        .iter()
+        .filter_map(|id| projection.get(*id))
+        .filter(|projected| !projected.item.style.locked)
+        .map(|projected| projected.doc_id)
+        .collect();
+    let set: HashSet<DocId> = doomed.iter().copied().collect();
+    let mut seen = HashSet::new();
+    doomed
+        .into_iter()
+        .filter(|id| seen.insert(*id) && !has_doomed_ancestor(board, *id, &set))
+        .collect()
 }
 
 /// Whether any ancestor of `id` is also being deleted. Bounded, for the reason
@@ -1049,11 +1104,20 @@ pub fn pointer_down(viewer: &mut crate::Viewer, at: WorldPoint, additive: bool) 
 /// Answers whether the edit layer consumed the motion, so the caller can skip the camera
 /// pan.
 pub fn pointer_move(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
-    let crate::Viewer { edit, projection, .. } = viewer;
-    if !edit.is_dragging() {
+    if !viewer.edit.is_dragging() {
         return false;
     }
-    edit.drag_to(at, projection);
+    // Gathered only for a move: a marquee snaps to nothing, and the candidates are a
+    // viewport query. The carried items are left out, or they would match themselves at a
+    // distance of zero and stop moving.
+    let carried = viewer.edit.carried();
+    let context = if carried.is_empty() {
+        Context::off()
+    } else {
+        crate::tools::snap_context(viewer, &carried)
+    };
+    let crate::Viewer { edit, projection, .. } = viewer;
+    edit.drag_to(at, projection, &context);
     true
 }
 
@@ -1137,7 +1201,12 @@ pub(crate) fn viewer() -> Option<Rc<RefCell<crate::Viewer>>> {
 pub fn velm_set_editing(on: bool) {
     let Some(held) = viewer() else { return };
     let Ok(mut viewer) = held.try_borrow_mut() else { return };
-    let crate::Viewer { edit, projection, .. } = &mut *viewer;
+    // Every gesture, not only this module's: a grip drag would otherwise commit on a board
+    // whose editing was just switched off, and an eraser sweep would keep its group open.
+    crate::tools::pointer_cancel(&mut viewer);
+    crate::caret::gesture_cancel(&mut viewer);
+    let crate::Viewer { edit, handles, projection, .. } = &mut *viewer;
+    handles.cancel(projection);
     edit.cancel(projection);
     edit.set_enabled(on);
 }
@@ -1182,6 +1251,11 @@ fn rewind(backwards: bool) -> bool {
     // Neither is reachable through the textarea guard or the blur commit: the keyboard is on
     // the field during an edit, and a grip drag has no field at all.
     crate::caret::settle(&mut viewer);
+    // The eraser's sweep holds a group too, and a placing gesture would land on the rewound
+    // board — both are ended before the history moves. So is a kanban card or a table rule in
+    // flight: its release would write a move measured against the board before the rewind.
+    crate::tools::pointer_cancel(&mut viewer);
+    crate::caret::gesture_cancel(&mut viewer);
     {
         // Split, because both fields belong to the same struct and the borrow checker will
         // not take one through a method call on the other.
@@ -1218,8 +1292,10 @@ pub fn velm_delete_selection() -> u32 {
     let Ok(mut viewer) = held.try_borrow_mut() else { return 0 };
     // The item being typed into is the item about to be deleted, and its session is holding
     // an undo group open over it. Ended first, or the delete joins that group and every
-    // grouped operation after it fails for the life of the tab.
+    // grouped operation after it fails for the life of the tab. An eraser sweep's group is
+    // closed for the same reason.
     crate::caret::settle(&mut viewer);
+    crate::tools::settle_sweep(&mut viewer);
     let crate::Viewer { edit, board, projection, push, .. } = &mut *viewer;
     if !edit.enabled() {
         return 0;
@@ -1303,7 +1379,127 @@ pub fn context_target(x: f64, y: f64) -> String {
     }
 }
 
-/// Escape, and the page's own "deselect" control.
+/// Escape — the desktop's ladder, each rung undoing less than the one above. Answers
+/// whether the board had anything to stop, so the page lets Escape keep its own meaning
+/// (`chrome.js` leaves the board) only when it did not.
+///
+/// 1. **A gesture in flight is put back**: a grip or a connector end being dragged, a
+///    placing box, a pen stroke, an eraser sweep (its group is closed and what it took
+///    stays taken, as on the desktop), a move, a marquee, or a kanban card or table rule
+///    being dragged.
+/// 2. Otherwise **the selection is dropped** — and the tool is left alone, or somebody
+///    placing five stickies in a row would lose the tool on the first Escape.
+/// 3. Otherwise, with nothing selected and a create tool armed, **Select is armed**: the
+///    user's own words, *"when i dont have anything selected and if i press escape butotn it
+///    should autmatically select the seelct"*.
+///
+/// A text session never sees this: the caret claims Escape first (`velm_caret_key`), and
+/// ending the session is its own rung.
+#[wasm_bindgen]
+pub fn velm_escape() -> bool {
+    // A kanban card or a table rule being dragged (`crate::caret::gesture_down`) is a gesture
+    // in flight too, and its widget is the lone selection — so without this rung the first
+    // Escape would drop the selection and leave the drag running, to land on release. Read
+    // before the borrow below, because the report borrows the viewer itself; its last field is
+    // the drag (`card`, `rule` or `-`).
+    let widget = crate::caret::velm_caret_report().rsplit(' ').next().is_some_and(|g| g != "-");
+    let Some(held) = viewer() else { return false };
+    let Ok(mut viewer) = held.try_borrow_mut() else { return false };
+    crate::caret::gesture_cancel(&mut viewer);
+    let grip = crate::handles::escape(&mut viewer);
+    let tool = crate::tools::escape(&mut viewer);
+    let crate::Viewer { edit, projection, .. } = &mut *viewer;
+    let moving = edit.is_dragging();
+    edit.cancel(projection);
+    if widget || grip || tool || moving {
+        return true;
+    }
+    if !edit.selection().is_empty() {
+        edit.clear();
+        return true;
+    }
+    crate::tools::disarm(&mut viewer)
+}
+
+/// The arrow keys: moves the selection by `(dx, dy)` world units — one board pixel, ten with
+/// ⇧, which the page decides (`app.rs`'s `NUDGE` and `COARSE_NUDGE`). Answers whether
+/// anything moved.
+///
+/// `ActiveState::nudge`: locked items stay put, a frame carries what is in it, the whole
+/// press is **one** undo step, and nothing is refiled — an arrow key nudges, it does not
+/// drop an item into the frame it crossed. Refused while a caret is open, where the arrows
+/// belong to the words being typed (the desktop's `text_session_owns_keyboard` guard: `↑`
+/// mid-word must not move the item being typed into).
+#[wasm_bindgen]
+pub fn velm_nudge(dx: f64, dy: f64) -> bool {
+    if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
+        return false;
+    }
+    let Some(held) = viewer() else { return false };
+    let Ok(mut viewer) = held.try_borrow_mut() else { return false };
+    if viewer.caret.is_open() || !viewer.edit.enabled() {
+        return false;
+    }
+    crate::tools::settle_sweep(&mut viewer);
+    let crate::Viewer { edit, board, projection, push, .. } = &mut *viewer;
+    // A drag in flight owns the selection's position; a key press mid-drag is ignored rather
+    // than fought over.
+    if edit.is_dragging() {
+        return false;
+    }
+    let selection = edit.selection().to_vec();
+    match nudge(board, projection, &selection, (dx, dy)) {
+        Ok(changed) => {
+            if changed {
+                announce(push, board);
+            }
+            changed
+        }
+        Err(error) => {
+            log::error!("velm edit: nudging: {error}");
+            false
+        }
+    }
+}
+
+/// Moves the unlocked items of `selection`, and everything parented to them, by `by` in one
+/// undo step, refiling nothing. See [`velm_nudge`].
+pub fn nudge(
+    board: &mut Board,
+    projection: &mut Projection,
+    selection: &[SceneId],
+    by: (f64, f64),
+) -> Result<bool, String> {
+    let roots: Vec<SceneId> = selection
+        .iter()
+        .copied()
+        .filter(|id| projection.get(*id).is_some_and(|projected| !projected.item.style.locked))
+        .collect();
+    if roots.is_empty() {
+        return Ok(false);
+    }
+    let parent_of: Vec<(SceneId, Option<SceneId>)> =
+        projection.iter().map(|(id, projected)| (*id, projected.parent)).collect();
+    let docs: Vec<DocId> = widen_to_contents(&roots, &parent_of)
+        .into_iter()
+        .filter_map(|id| projection.get(id).map(|projected| projected.doc_id))
+        .collect();
+    let written = grouped(&mut *board, |board| {
+        docs.iter()
+            .filter(|doc| match board.translate(**doc, by.0, by.1) {
+                Ok(()) => true,
+                Err(error) => {
+                    log::debug!("velm edit: nudging {doc}: {error}");
+                    false
+                }
+            })
+            .count()
+    });
+    resettle(board, projection);
+    written.map(|count| count > 0)
+}
+
+/// The page's own "deselect" control.
 #[wasm_bindgen]
 pub fn velm_clear_selection() {
     let Some(held) = viewer() else { return };

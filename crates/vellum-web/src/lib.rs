@@ -100,7 +100,14 @@ mod handles;
 mod shapes;
 mod strokes;
 mod text;
+/// Public so its hooks (`on_canvas`, `legible`) are API for the sibling layers that adopt them,
+/// rather than dead code until each one does. Pure: `tests/theme_mode.rs` runs it natively.
+pub mod theme_mode;
 mod tools;
+/// Zoom as a person reads it and a fit clear of the islands. Pure: `tests/view.rs` runs it.
+mod view;
+/// Auto-fitted text keeps its words whole. Pure: `tests/words.rs` runs it.
+mod words;
 
 /// Everything a frame needs, once startup has resolved.
 struct Viewer {
@@ -174,6 +181,130 @@ thread_local! {
     /// editing interface at all on a board that was perfectly editable. `None` is the window
     /// before boot finishes and is the only honest "not yet".
     static EDITABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Where `boot` has got to, for [`boot_status`]. Its own cell for `EDITABLE`'s reason: the
+    /// page asks while the frame loop holds the viewer, and the answer must not be a coin flip.
+    static BOOT: RefCell<BootState> = const { RefCell::new(BootState::Starting) };
+    /// Whether the page asked the frame loop to stand still — a board tab nobody is looking at.
+    static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a `requestAnimationFrame` callback is outstanding, so un-pausing re-arms the loop
+    /// exactly once rather than starting a second one beside it.
+    static LOOPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The origin [`report`] echoes to: the API's, when the board came from an absolute URL.
+    static REPORT_ORIGIN: RefCell<String> = const { RefCell::new(String::new()) };
+    /// How far the floating islands reach in from the canvas's edges, in CSS pixels: a fit
+    /// keeps the board inside that. Set by the page ([`set_fit_inset`]) before [`start`], so the
+    /// first fit already uses it; its own cell because it must outlive, and precede, a viewer.
+    static FIT_INSET: std::cell::Cell<f64> =
+        const { std::cell::Cell::new(view::DEFAULT_FIT_INSET) };
+    /// The board's canvas, once `boot` has found it: the frame loop re-sizes it when the
+    /// page's device-pixel ratio changes without a `resize` event ([`follow_density`]).
+    static CANVAS: RefCell<Option<web_sys::HtmlCanvasElement>> = const { RefCell::new(None) };
+    /// Device pixels per CSS pixel the canvas was last sized at, by [`size_of`].
+    static CANVAS_RATIO: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+    /// The ratio the camera's zoom was last expressed for. Differs from `CANVAS_RATIO` for the
+    /// one frame between a re-size and [`follow_density`] rescaling the zoom to match.
+    static CAMERA_RATIO: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Device pixels per CSS pixel of the canvas as it is sized now: what turns the camera's
+/// device-pixel zoom into the zoom a person reads, and a CSS-pixel inset into device pixels.
+fn device_ratio() -> f64 {
+    CANVAS_RATIO.with(std::cell::Cell::get)
+}
+
+/// Keep the canvas, and the zoom a person reads, through a change of device-pixel ratio.
+///
+/// A ratio that changes with no change of size — a window dragged to a screen of another
+/// density, a page zoomed inside a frame that keeps its box — fires no `resize`, so the canvas
+/// kept its old backing size: soft on the denser screen, and every CSS-pixel figure converted
+/// with a ratio the canvas did not have. So the frame asks, once, which is one property read.
+///
+/// And whichever way the canvas was re-sized — here, or `input.rs` on a `resize` — the camera's
+/// zoom is rescaled by the change, so the board keeps the size it had on the page, as every
+/// other thing on the page does, rather than halving the moment the window reaches a Retina
+/// screen.
+fn follow_density(viewer: &RefCell<Viewer>) {
+    let Some(window) = web_sys::window() else { return };
+    let wanted = view::device_ratio(window.device_pixel_ratio());
+    if wanted != CANVAS_RATIO.with(std::cell::Cell::get)
+        && let Some(canvas) = CANVAS.with(|slot| slot.borrow().clone())
+    {
+        let (width, height) = size_of(&canvas, &window);
+        if let Ok(mut viewer) = viewer.try_borrow_mut() {
+            viewer.resize(width, height);
+        }
+    }
+    let now = CANVAS_RATIO.with(std::cell::Cell::get);
+    let before = CAMERA_RATIO.with(std::cell::Cell::get);
+    if now != before
+        && let Ok(mut viewer) = viewer.try_borrow_mut()
+    {
+        let size = viewer.camera.viewport();
+        let middle = vellum_scene::ScreenPoint::new(size.width / 2.0, size.height / 2.0);
+        let zoom = viewer.camera.zoom() * now / before;
+        viewer.camera.set_zoom_about(zoom, middle);
+        CAMERA_RATIO.with(|cell| cell.set(now));
+    }
+}
+
+/// Frame `rect` the way every fit in the tab does: inside the canvas less the islands' reach,
+/// with the desktop's `FIT_MARGIN` around it.
+fn fit_view(camera: &mut Camera, rect: vellum_scene::WorldRect) {
+    let inset = FIT_INSET.with(std::cell::Cell::get) * device_ratio();
+    view::fit(camera, rect, inset, FIT_MARGIN);
+}
+
+/// How far the page's floating islands reach in from each edge of the canvas, in CSS pixels.
+///
+/// Every fit — the board opening, the fit button and `0`, a search result — keeps the board
+/// inside the canvas less this on every side, so no edge of it opens under the tool column or
+/// an island. `web/viewer.js` measures it from `tokens.css` and calls this before [`start`].
+/// Answers `false`, and keeps the previous value, for a number a fit cannot use; values above
+/// `view::MAX_FIT_INSET` are capped there.
+#[wasm_bindgen]
+pub fn set_fit_inset(css_pixels: f64) -> bool {
+    match view::clean_inset(css_pixels) {
+        Some(inset) => {
+            FIT_INSET.with(|cell| cell.set(inset));
+            true
+        }
+        None => false,
+    }
+}
+
+/// How far `boot` got. `Failed` carries a code the page can act on and a sentence it can show.
+#[derive(Clone, Debug)]
+enum BootState {
+    Starting,
+    Ready,
+    Failed { code: &'static str, message: String },
+}
+
+/// A boot failure, with the code `docs/embed/protocol.md` names for it.
+///
+/// `From<String>` makes every existing `?` on a plain message an `internal` failure, so only
+/// the steps whose failure the host can explain differently carry a code of their own.
+struct BootError {
+    code: &'static str,
+    message: String,
+}
+
+impl BootError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+impl From<String> for BootError {
+    fn from(message: String) -> Self {
+        Self::new("internal", message)
+    }
+}
+
+impl From<&str> for BootError {
+    fn from(message: &str) -> Self {
+        Self::new("internal", message)
+    }
 }
 
 /// A URL with the credential taken off, for anything a person or a log will see.
@@ -207,13 +338,36 @@ fn without_token(url: &str) -> &str {
 pub fn start(canvas_id: String, board_url: String, blob_base: String, blob_suffix: String) {
     console_error_panic_hook::set_once();
     let _ = console_log::init_with_level(log::Level::Info);
+    REPORT_ORIGIN.with(|slot| *slot.borrow_mut() = origin_of(&board_url).unwrap_or_default());
+    BOOT.with(|slot| *slot.borrow_mut() = BootState::Starting);
     wasm_bindgen_futures::spawn_local(async move {
-        if let Err(error) = boot(&canvas_id, &board_url, &blob_base, &blob_suffix).await {
-            let message = error.to_string();
-            log::error!("velm: {message}");
-            report(&message);
+        match boot(&canvas_id, &board_url, &blob_base, &blob_suffix).await {
+            Ok(()) => BOOT.with(|slot| *slot.borrow_mut() = BootState::Ready),
+            Err(error) => {
+                log::error!("velm: {}", error.message);
+                report(&error.message);
+                BOOT.with(|slot| {
+                    *slot.borrow_mut() =
+                        BootState::Failed { code: error.code, message: error.message };
+                });
+            }
         }
     });
+}
+
+/// `scheme://host[:port]` of an absolute http(s) URL, or `None` for a relative one.
+///
+/// In a host application the board comes from `http://127.0.0.1:<port>/api/v1/...` while the
+/// page itself is on the host's origin, and a report sent to the page's own `/velm-report`
+/// would land in the host's asset handler and vanish. The API's origin is the server that logs.
+fn origin_of(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
+    let scheme_len = url.len() - rest.len();
+    let host_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if host_len == 0 {
+        return None;
+    }
+    Some(url[..scheme_len + host_len].to_owned())
 }
 
 fn report(message: &str) {
@@ -229,8 +383,104 @@ fn report(message: &str) {
     // not: it either arrives in the server's log or it does not. This is the same reason
     // `--demo` fixtures print a verdict line rather than leaving the answer on screen.
     if let Some(window) = web_sys::window() {
-        let url = format!("/velm-report?{}", js_sys::encode_uri_component(message));
+        let origin = REPORT_ORIGIN.with(|slot| slot.borrow().clone());
+        let url = format!("{origin}/velm-report?{}", js_sys::encode_uri_component(message));
         let _ = window.fetch_with_str(&url);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The host application: theme, accent, readiness and visibility
+//
+// Open Bot Code shows this page in an iframe and tells it, by `postMessage`, which theme it is
+// in (`web/embed.js`, `docs/embed/protocol.md`). These are the exports that message lands on.
+// None of them needs the viewer: the theme lives in `theme_mode`'s cells and every frame reads
+// it, so a switch is drawn on the next frame with nothing to borrow and nothing to reload.
+// ---------------------------------------------------------------------------------------
+
+/// Draw the canvas in `"light"` or `"dark"`. `false` for any other word, which changes nothing.
+///
+/// Safe before boot: the first frame is then drawn in the right theme, which is what keeps a
+/// dark host from flashing a light board while the GPU handshake runs.
+#[wasm_bindgen]
+pub fn set_theme(name: &str) -> bool {
+    let Some(mode) = theme_mode::Mode::parse(name) else {
+        log::warn!("velm: `{name}` is not a theme; it is light or dark");
+        return false;
+    };
+    theme_mode::set_mode(mode);
+    true
+}
+
+/// The theme the canvas is drawn in: `"light"` or `"dark"`.
+#[wasm_bindgen]
+pub fn current_theme() -> String {
+    theme_mode::mode().name().to_owned()
+}
+
+/// The selection colour, as `#rrggbb` — the host's accent, so the ring on the board matches the
+/// chrome around it. An empty string goes back to the palette's own. `false` for a string that
+/// is not a hex colour, which changes nothing.
+#[wasm_bindgen]
+pub fn set_accent(hex: &str) -> bool {
+    if hex.trim().is_empty() {
+        theme_mode::set_accent(None);
+        return true;
+    }
+    match theme_mode::parse_hex(hex) {
+        Some(colour) => {
+            theme_mode::set_accent(Some(colour.with_alpha(1.0)));
+            true
+        }
+        None => false,
+    }
+}
+
+/// `"<theme> canvas #rrggbb accent #rrggbb"`, for a fixture to read. The canvas is the colour
+/// the last frame was actually cleared to — not the one the palette names — because the board's
+/// own background can override it, and that override is the thing worth checking.
+#[wasm_bindgen]
+pub fn theme_report() -> String {
+    format!(
+        "{} canvas {} accent {}",
+        theme_mode::mode().name(),
+        theme_mode::to_hex(theme_mode::canvas()),
+        theme_mode::to_hex(theme_mode::theme().accent)
+    )
+}
+
+/// How boot is going, as JSON: `{"state":"starting"|"ready"|"failed","code":…,"message":…}`.
+///
+/// ⚠ **The answer to "did it work", where `camera_report` only answers "is it there yet".** A
+/// failed boot leaves `camera_report` at `"none"` for ever, and a page that waited on that could
+/// only time out — and then had nothing to say about *why*. `code` is one of protocol.md's.
+#[wasm_bindgen]
+pub fn boot_status() -> String {
+    BOOT.with(|slot| match &*slot.borrow() {
+        BootState::Starting => r#"{"state":"starting"}"#.to_owned(),
+        BootState::Ready => r#"{"state":"ready"}"#.to_owned(),
+        BootState::Failed { code, message } => serde_json::json!({
+            "state": "failed",
+            "code": code,
+            "message": message,
+        })
+        .to_string(),
+    })
+}
+
+/// Stop drawing (`true`) or start again (`false`) — a board tab that is not in front.
+///
+/// Sync and push keep running on their own timers; only the frame loop stands still, so a
+/// hidden board costs no GPU time and is current the moment it is shown. Un-pausing re-arms the
+/// loop once: [`LOOPING`] stops a second loop from starting beside a live one.
+#[wasm_bindgen]
+pub fn set_paused(paused: bool) {
+    PAUSED.with(|cell| cell.set(paused));
+    if !paused
+        && !LOOPING.with(std::cell::Cell::get)
+        && VIEWER.with(|slot| slot.borrow().is_some())
+    {
+        schedule_frame();
     }
 }
 
@@ -269,7 +519,7 @@ pub fn fit_board() {
             && let Ok(mut viewer) = viewer.try_borrow_mut()
             && let Some(bounds) = viewer.projection.content_bounds()
         {
-            viewer.camera.fit_to_rect(bounds, FIT_MARGIN);
+            fit_view(&mut viewer.camera, bounds);
         }
     });
 }
@@ -373,6 +623,28 @@ pub fn selection_summary() -> String {
     })
 }
 
+/// The words of what is selected, for the system clipboard's `text/plain` when the page copies
+/// or cuts (`web/pictures.js`): each selected item's own text, in selection order, a blank line
+/// between items. A shape, a picture or a stroke adds nothing; nothing with words answers `""`.
+///
+/// Read **before** a cut, which takes the items away.
+#[wasm_bindgen]
+pub fn velm_selection_text() -> String {
+    with_viewer(String::new(), |viewer| {
+        let mut words: Vec<String> = Vec::new();
+        for id in viewer.edit.selection() {
+            let Some(projected) = viewer.projection.get(*id) else { continue };
+            let Some(text) = projected.item.kind.text() else { continue };
+            let plain = text.to_plain();
+            let plain = plain.trim();
+            if !plain.is_empty() {
+                words.push(plain.to_owned());
+            }
+        }
+        words.join("\n\n")
+    })
+}
+
 /// Apply one style change to the selection. The JSON is a `style::StyleEdit`.
 ///
 /// Answers a sentence when the document cannot honour the change, and an empty string when it
@@ -453,11 +725,14 @@ pub fn focus_match(item: f64) -> bool {
             return false;
         }
         let Some(rect) = find::focus(&viewer.projection, item as u64) else { return false };
-        viewer.camera.fit_to_rect(rect, FIT_MARGIN);
-        // Backed off, so focusing one sticky does not fill the window with it.
+        fit_view(&mut viewer.camera, rect);
+        // Backed off, so focusing one sticky does not fill the window with it. The cap is a
+        // zoom a person would name — 150% as the readout shows it — so it is converted to the
+        // camera's device pixels rather than compared with them directly.
         let size = viewer.camera.viewport();
         let middle = vellum_scene::ScreenPoint::new(size.width / 2.0, size.height / 2.0);
-        let zoom = viewer.camera.zoom().min(find::FOCUS_MAX_ZOOM);
+        let cap = view::device_zoom(find::FOCUS_MAX_ZOOM, device_ratio());
+        let zoom = viewer.camera.zoom().min(cap);
         viewer.camera.set_zoom_about(zoom, middle);
         true
     })
@@ -470,13 +745,58 @@ pub fn focus_match(item: f64) -> bool {
 /// real listeners and then ask what the camera did — which needs a reader, and this is it.
 /// Trap 9's lesson in a second place: a fixture that calls the handler directly starts
 /// downstream of everything that can go wrong between the browser and the handler.
+///
+/// `"<zoom> <centre x> <centre y> <css zoom>"`: the camera's zoom in **device** pixels per
+/// world unit (what `world_to_screen` uses, so a page converting world units to its own CSS
+/// pixels divides by `devicePixelRatio`, as `tools.js` does), the centre in world units, and
+/// the zoom as a person reads it — world units per **CSS** pixel, `view::css_zoom` — which is
+/// the number a zoom readout shows and the one "100%" sets. The fourth field was added after
+/// the first three, so a reader that splits and takes three is unaffected. `"none"` before
+/// boot, `"busy"` while a frame holds the viewer.
 #[wasm_bindgen]
 pub fn camera_report() -> String {
     VIEWER.with(|slot| match slot.borrow().as_ref() {
         Some(viewer) => match viewer.try_borrow() {
             Ok(viewer) => {
                 let centre = viewer.camera.center();
-                format!("{:.6} {:.3} {:.3}", viewer.camera.zoom(), centre.x, centre.y)
+                let zoom = viewer.camera.zoom();
+                let css = view::css_zoom(zoom, device_ratio());
+                format!("{zoom:.6} {:.3} {:.3} {css:.6}", centre.x, centre.y)
+            }
+            Err(_) => "busy".to_owned(),
+        },
+        None => "none".to_owned(),
+    })
+}
+
+/// The view as JSON, for a fixture checking where a fit put the board: `{zoom, cssZoom,
+/// ratio, centre: [x, y], viewport: [w, h], content: [x, y, w, h] | null, inset}` — the
+/// camera's device-pixel zoom, the zoom a person reads, the device-pixel ratio, the centre in
+/// world units, the canvas in device pixels, the board's content bounds in world units, and
+/// the islands' reach a fit keeps clear of, in CSS pixels. `"none"` before boot, `"busy"`
+/// while a frame holds the viewer. Reads only.
+#[wasm_bindgen]
+pub fn view_report() -> String {
+    VIEWER.with(|slot| match slot.borrow().as_ref() {
+        Some(viewer) => match viewer.try_borrow() {
+            Ok(viewer) => {
+                let ratio = device_ratio();
+                let zoom = viewer.camera.zoom();
+                let centre = viewer.camera.center();
+                let size = viewer.camera.viewport();
+                let content = viewer.projection.content_bounds().map(|rect| {
+                    [rect.min.x, rect.min.y, rect.width(), rect.height()]
+                });
+                serde_json::json!({
+                    "zoom": zoom,
+                    "cssZoom": view::css_zoom(zoom, ratio),
+                    "ratio": ratio,
+                    "centre": [centre.x, centre.y],
+                    "viewport": [size.width, size.height],
+                    "content": content,
+                    "inset": FIT_INSET.with(std::cell::Cell::get),
+                })
+                .to_string()
             }
             Err(_) => "busy".to_owned(),
         },
@@ -500,7 +820,7 @@ async fn boot(
     board_url: &str,
     blob_base: &str,
     blob_suffix: &str,
-) -> Result<(), String> {
+) -> Result<(), BootError> {
     // Reported in the status line beside the item count. Cold start is the headline metric
     // this port is worst at — `docs/01` budgets 300ms for the desktop app and a tab will not
     // meet it — so it is measured on the device rather than estimated on this one.
@@ -512,6 +832,7 @@ async fn boot(
         .ok_or_else(|| format!("no element with id {canvas_id:?}"))?
         .dyn_into()
         .map_err(|_| "that element is not a <canvas>".to_owned())?;
+    CANVAS.with(|slot| *slot.borrow_mut() = Some(canvas.clone()));
 
     report("Asking for a GPU…");
 
@@ -521,7 +842,9 @@ async fn boot(
     let instance = wgpu::Instance::default();
     let surface = instance
         .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
-        .map_err(|e| format!("cannot draw on that canvas: {e}"))?;
+        .map_err(|e| {
+            BootError::new("gpu-unavailable", format!("cannot draw on that canvas: {e}"))
+        })?;
 
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -532,9 +855,11 @@ async fn boot(
         })
         .await
         .map_err(|_| {
-            "This browser has WebGPU but would not give the page a GPU. On an iPad that \
-             usually means iPadOS 25 or older — Safari only gained WebGPU in 26."
-                .to_owned()
+            BootError::new(
+                "gpu-unavailable",
+                "This browser has WebGPU but would not give the page a GPU. On an iPad that \
+                 usually means iPadOS 25 or older — Safari only gained WebGPU in 26.",
+            )
         })?;
 
     // Exactly what `vellum-app/src/surface.rs` asks for: the WebGPU baseline, and no
@@ -547,19 +872,32 @@ async fn boot(
             ..Default::default()
         })
         .await
-        .map_err(|e| format!("this GPU cannot meet the WebGPU baseline: {e}"))?;
+        .map_err(|e| {
+            BootError::new(
+                "gpu-unavailable",
+                format!("this GPU cannot meet the WebGPU baseline: {e}"),
+            )
+        })?;
 
     report("Fetching the board…");
-    let bytes = fetch(board_url).await?;
-    let board = Board::from_bytes(&bytes).map_err(|e| format!("that is not a Velm board: {e}"))?;
+    let bytes = fetch_board(board_url).await?;
+    let board = Board::from_bytes(&bytes)
+        .map_err(|e| BootError::new("bad-board", format!("that is not a Velm board: {e}")))?;
 
     let mut projection = Projection::new();
     projection
         .rebuild(&board)
-        .map_err(|e| format!("cannot lay the board out: {e}"))?;
+        .map_err(|e| BootError::new("bad-board", format!("cannot lay the board out: {e}")))?;
 
     let (width, height) = size_of(&canvas, &window);
     let mut camera = Camera::new(ScreenSize::new(width as f64, height as f64));
+    // An empty board opens at 100% as a person reads it — one world unit per CSS pixel — and
+    // the camera's zoom is expressed for the ratio the canvas was just sized at.
+    camera.set_zoom_about(
+        view::device_zoom(1.0, device_ratio()),
+        vellum_scene::ScreenPoint::new(width as f64 / 2.0, height as f64 / 2.0),
+    );
+    CAMERA_RATIO.with(|cell| cell.set(device_ratio()));
     // A camera from the URL, for comparing this against the desktop app at a matched view.
     // `?zoom=1&cx=…&cy=…` is the browser's `--zoom` and it exists for the same reason: two
     // screenshots of the same board at different cameras cannot be compared, and eyeballing
@@ -570,8 +908,9 @@ async fn boot(
         // meaning eighty-one times the board's own size, which drove the fit below
         // `MIN_ZOOM` and clamped — so every board opened at exactly 1.0% with its content
         // in a small clump in the middle, and the round number is the tell. Native's
-        // `FIT_MARGIN` is 0.02 and this matches it, so a board opens the same way in both.
-        camera.fit_to_rect(bounds, FIT_MARGIN);
+        // `FIT_MARGIN` is 0.02 and this matches it, so a board opens the same way in both —
+        // inside the canvas less the islands' reach, as the desktop fits inside its panels.
+        fit_view(&mut camera, bounds);
     }
     if let Some((zoom, centre)) = override_camera {
         let middle = vellum_scene::ScreenPoint::new(width as f64 / 2.0, height as f64 / 2.0);
@@ -589,7 +928,9 @@ async fn boot(
         .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
     let mut config = surface
         .get_default_config(&adapter, width, height)
-        .ok_or("this GPU cannot present to that canvas")?;
+        .ok_or_else(|| {
+            BootError::new("gpu-unavailable", "this GPU cannot present to that canvas")
+        })?;
     config.format = format;
     config.present_mode = wgpu::PresentMode::AutoVsync;
     surface.configure(&device, &config);
@@ -597,7 +938,10 @@ async fn boot(
     let renderer = Renderer::new(&device, format);
     let msaa = make_msaa(&device, format, width, height);
     let background = board.background();
-    let clear = board::clear_colour(&background, vellum_project::theme::Theme::LIGHT.canvas);
+    // The theme the page asked for before boot — `set_theme` is safe to call first, and the
+    // host does — so the very first frame is already the right colour.
+    let clear = clear_for(&background);
+    theme_mode::note_canvas(clear);
 
     let items = projection.len();
     // Derived from the URL the snapshot came back through, rather than from a new parameter:
@@ -669,7 +1013,7 @@ async fn boot(
         match bounds {
             Some(rect) => format!(
                 " · {:.1}% · board {:.0}x{:.0} at ({:.0}, {:.0})",
-                viewer.camera.zoom() * 100.0,
+                view::css_zoom(viewer.camera.zoom(), device_ratio()) * 100.0,
                 rect.width(),
                 rect.height(),
                 viewer.camera.center().x,
@@ -683,6 +1027,9 @@ async fn boot(
         Some(painted) if painted > 0 => {
             format!("{items} items · {painted} pixels painted{view} · {ms}ms")
         }
+        // A new board: nothing to paint is the right answer, not a fault. Without this arm
+        // every empty board — the first thing anyone opens — said it was "not drawing".
+        Some(_) if items == 0 => format!("0 items · an empty board{view} · {ms}ms"),
         Some(_) => {
             format!("{items} items · NOTHING PAINTED — the board is not drawing{view} · {ms}ms")
         }
@@ -749,7 +1096,8 @@ fn camera_from_url(window: &web_sys::Window) -> Option<(f64, Option<(f64, f64)>)
 /// Screen coordinates are physical pixels everywhere in Velm — trap 4 in `CLAUDE.md` — and
 /// mixing them with CSS pixels makes zoom-at-cursor drift by exactly the device ratio.
 fn size_of(canvas: &web_sys::HtmlCanvasElement, window: &web_sys::Window) -> (u32, u32) {
-    let ratio = window.device_pixel_ratio().max(1.0);
+    let ratio = view::device_ratio(window.device_pixel_ratio());
+    CANVAS_RATIO.with(|cell| cell.set(ratio));
     let rect = canvas.get_bounding_client_rect();
     let width = ((rect.width() * ratio).round() as u32).max(1);
     let height = ((rect.height() * ratio).round() as u32).max(1);
@@ -758,34 +1106,73 @@ fn size_of(canvas: &web_sys::HtmlCanvasElement, window: &web_sys::Window) -> (u3
     (width, height)
 }
 
-async fn fetch(url: &str) -> Result<Vec<u8>, String> {
+/// The colour the canvas clears to, for this board in the current theme.
+///
+/// ⚠ Light mode goes through `board::clear_colour` exactly as it always did, so a light board's
+/// background is decided by the same line it was decided by before dark mode existed; only dark
+/// mode takes `theme_mode`'s rule (a light background the board chose gives way to the dark
+/// canvas — see `theme_mode::DARK_BOARD_MAX_LUMINANCE`). One function for `boot`, every frame,
+/// and `live::merge`, so the three cannot come to disagree about a board's colour.
+fn clear_for(background: &vellum_doc::Background) -> Rgba {
+    match theme_mode::mode() {
+        theme_mode::Mode::Light => {
+            board::clear_colour(background, vellum_project::theme::Theme::LIGHT.canvas)
+        }
+        theme_mode::Mode::Dark => theme_mode::clear_colour(background),
+    }
+}
+
+/// The board's snapshot, with a failure the host can act on.
+///
+/// A 401 or 403 is the token, a 404 is a board that is not there, and a request that never
+/// answered is the server; `fetch` alone said all three as one sentence.
+async fn fetch_board(url: &str) -> Result<Vec<u8>, BootError> {
     let window = web_sys::window().ok_or("no window")?;
     let response = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url))
         .await
-        .map_err(|_| format!("could not reach {}", without_token(url)))?;
+        .map_err(|_| {
+            BootError::new("api-unreachable", format!("could not reach {}", without_token(url)))
+        })?;
     let response: web_sys::Response = response.dyn_into().map_err(|_| "bad response")?;
     if !response.ok() {
-        return Err(format!("{} answered {}", without_token(url), response.status()));
+        let status = response.status();
+        let code = match status {
+            401 | 403 => "unauthorized",
+            404 => "board-missing",
+            _ => "api-unreachable",
+        };
+        return Err(BootError::new(code, format!("{} answered {status}", without_token(url))));
     }
     let buffer = wasm_bindgen_futures::JsFuture::from(
         response.array_buffer().map_err(|_| "no body")?,
     )
     .await
-    .map_err(|_| "could not read the body")?;
+    .map_err(|_| BootError::new("api-unreachable", "could not read the board"))?;
     Ok(js_sys::Uint8Array::new(&buffer).to_vec())
 }
 
 fn schedule_frame() {
+    LOOPING.with(|cell| cell.set(true));
     let closure = Closure::<dyn FnMut()>::once(move || {
+        // ⚠ **Paused stops the loop rather than skipping frames.** A board tab behind another
+        // one would otherwise wake sixty times a second to do nothing; `set_paused(false)`
+        // re-arms it, and `LOOPING` is what stops that from starting a second loop.
+        if PAUSED.with(std::cell::Cell::get) {
+            LOOPING.with(|cell| cell.set(false));
+            return;
+        }
         VIEWER.with(|slot| {
             if let Some(viewer) = slot.borrow().as_ref() {
+                follow_density(viewer);
                 viewer.borrow_mut().frame();
             }
         });
         schedule_frame();
     });
-    if let Some(window) = web_sys::window() {
-        let _ = window.request_animation_frame(closure.as_ref().unchecked_ref());
+    if let Some(window) = web_sys::window()
+        && window.request_animation_frame(closure.as_ref().unchecked_ref()).is_err()
+    {
+        LOOPING.with(|cell| cell.set(false));
     }
     // Handed to the browser, which calls it once and releases it. Dropping it here would
     // cancel the frame instead.
@@ -947,6 +1334,14 @@ impl Viewer {
     }
 
     fn frame(&mut self) {
+        // ⚠ **The palette is read once per frame, from `theme_mode`, and never cached on the
+        // viewer.** That is the whole of live theme switching: `set_theme` writes a cell, and
+        // the next frame — this line — draws in it. The clear colour is re-derived for the same
+        // reason; a board's own background is document state and is honoured by `clear_for`.
+        let palette = theme_mode::theme();
+        self.clear = clear_for(&self.background);
+        theme_mode::note_canvas(self.clear);
+
         // The same arms `vellum-app/src/surface.rs` handles, and for the same reasons. The
         // one that matters most on the web is `Occluded`: a backgrounded tab is never
         // presented to, so a frame counter alone cannot tell a working composite from a
@@ -988,12 +1383,7 @@ impl Viewer {
         // The board's own surface, before anything on it. In the screen view, because a dot
         // sized in world units is a smear at a fitted 4% and a disc at 8x.
         list.use_view(screen);
-        board::push_grid(
-            &mut list,
-            &self.camera,
-            &self.background,
-            vellum_project::theme::Theme::LIGHT.grid,
-        );
+        board::push_grid(&mut list, &self.camera, &self.background, palette.grid);
         list.use_view(board);
 
         // Only what the camera can see. This is the project's whole thesis -- frame cost
@@ -1007,7 +1397,7 @@ impl Viewer {
         // which is decided once in `vellum_project::project` rather than here.
         visible.sort_by_key(|item| item.z);
         let zoom = self.camera.zoom() as f32;
-        let theme = &vellum_project::theme::Theme::LIGHT;
+        let theme = &palette;
         let stroke_colour = theme.stroke;
         let mut on_screen = Vec::with_capacity(visible.len());
 
@@ -1086,7 +1476,17 @@ impl Viewer {
                     );
                 }
                 _ => {
-                    list.push_scene_item(item, &self.camera);
+                    // The scene's own quad, in **this theme's** colour. `push_scene_item` would
+                    // draw the payload `vellum-project` baked at projection time, which is
+                    // `swatch(.., Theme::LIGHT)` by design ("a scene outlives a theme switch") —
+                    // so a card would stay a white slab on a dark board. In light mode this is
+                    // the identical colour at the identical rectangle.
+                    let fill = vellum_project::project::swatch(projected, *theme);
+                    list.push_quad(vellum_render::QuadInstance::solid(
+                        self.camera.to_camera_relative(item.bounds.min),
+                        [item.bounds.width() as f32, item.bounds.height() as f32],
+                        fill,
+                    ));
                     // A picture goes in the box `layout` gives it, which for a link card is a
                     // band at the top rather than the whole card. Drawing it over the card was
                     // both the stretch and most of the blur: a landscape photo squeezed into a
@@ -1145,8 +1545,11 @@ impl Viewer {
         // the board. It is the one deliberate departure from `draw.rs`'s ordering, and it is
         // the cheap half of a trade: glyphs live in the **screen** view while quads live in
         // the board view, so drawing text in place ends the quad batch twice per item.
-        let text_colour = vellum_project::theme::Theme::LIGHT.text;
-        let muted = vellum_project::theme::Theme::LIGHT.text_muted;
+        let text_colour = palette.text;
+        let muted = palette.text_muted;
+        let dark = theme_mode::mode() == theme_mode::Mode::Dark;
+        // The one kanban column header being typed into, if any — read once, not per label.
+        let edited = caret::edited_field(&self.caret);
         for item in &visible {
             let Some(projected) = self.projection.get(item.id) else { continue };
             // The same guard the geometry loop applies, and it has to be here too: without
@@ -1163,11 +1566,26 @@ impl Viewer {
             // geometry resolve to one entry and the second draws the first one's words.
             for label in self.widgets.text_slots(item.id, &self.projection, theme) {
                 let top_left = self.camera.world_to_screen(label.rect.min);
+                // A kanban column header with the caret in it shows its own words, not the
+                // label's `"To do  3/5"`, as native does: the count must not sit inside the
+                // words being typed. The generation is salted because the text cache reshapes
+                // only when the generation moves — every keystroke moves it, but opening the
+                // header does not, and the label shaped at this generation would stay.
+                let field = match &edited {
+                    Some((scene, slot, words)) if *scene == item.id && *slot == label.slot => {
+                        Some(vellum_text::StyledText::plain(words.as_str()))
+                    }
+                    _ => None,
+                };
+                let (words, generation) = match &field {
+                    Some(field) => (field, projected.generation ^ (1 << 63)),
+                    None => (&label.text, projected.generation),
+                };
                 self.text.queue(
                     item.id,
                     label.slot,
-                    projected.generation,
-                    &label.text,
+                    generation,
+                    words,
                     [top_left.x as f32, top_left.y as f32],
                     [label.rect.width() as f32, label.rect.height() as f32],
                     Some(label.font_size),
@@ -1205,7 +1623,22 @@ impl Viewer {
             // 8% and centred; a frame's name is small and sits *above* the frame; a card's
             // words start under its picture band. Using the box for all of them is what put a
             // sticky's text against its edges and a frame's name enormous across its middle.
-            let Some(slot) = layout::text_slot(projected, text_colour, muted) else { continue };
+            let Some(mut slot) = layout::text_slot(projected, text_colour, muted) else { continue };
+            // ⚠ **Dark mode only.** Words are inked for the paper they are on, not for the
+            // theme: a yellow sticky keeps dark words, an explicit `#1A1D1F` on the dark canvas
+            // is lifted until it reads, and an explicit colour that already reads is untouched.
+            // Light mode takes none of this, so a light board's text is exactly what it was.
+            if dark {
+                let is_frame = matches!(projected.item.kind, vellum_doc::ItemKind::Frame { .. });
+                let explicit = if is_frame {
+                    None
+                } else {
+                    projected.item.style.text_color.map(vellum_project::theme::convert)
+                };
+                let ground =
+                    theme_mode::text_ground(projected, &self.projection, *theme, self.clear);
+                slot.color = theme_mode::dark_text(explicit, is_frame, ground);
+            }
             let top_left = self.camera.world_to_screen(slot.rect.min);
             // ⚠ The box is in **world** units, not screen pixels, and this is the whole bug
             // the first version had. Shaping with a world-unit font size against a

@@ -90,12 +90,20 @@
 //! are copied, each naming its source. That is the precedent [`crate::shapes`] already sets
 //! for its own `HAIRLINE` and its shape decoder. **Every copy is a drift risk**: the durable
 //! fix is moving them down into `vellum-project`, which both front ends already depend on.
+//!
+//! # One layout inside this crate
+//!
+//! The caret's hit test (`crate::caret::widget`) lays a widget out again on every press,
+//! because a click must not depend on whether a frame was painted since the last edit. It does
+//! so with this module's own functions — [`lay_table`], [`lay_mindmap`], [`lay_kanban`],
+//! [`kanban_runs`], [`fit_scale`] and the constants they read — so the box a click resolves
+//! against is the box the words were drawn in. Change one of them and both follow.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
 use vellum_doc::ItemKind;
+use vellum_project::edit::EditPart;
 use vellum_project::project::{Projected, Projection};
 use vellum_project::theme::Theme;
 use vellum_render::{DrawList, MeshTransform, QuadInstance, Rgba};
@@ -106,13 +114,18 @@ use vellum_text::{LayoutParams, StyledText, TextEngine};
 use vellum_chart::{ChartGeometry, ChartSpec, Colour as ChartColour, Rect as ChartRect};
 use vellum_flow::{Kanban, KanbanLayout, Rect as FlowRect};
 use vellum_mindmap::{
-    Color as NodeColour, ConnectorOptions, ConnectorPath, ConnectorShape, Layout as MindMapLayout,
-    LayoutKind, LayoutOptions, MindMap, NodeStyle, Size as NodeSize, Vec2,
+    Color as NodeColour, ConnectorOptions, ConnectorPath, Layout as MindMapLayout, LayoutOptions,
+    MindMap, NodeStyle, Size as NodeSize, Vec2,
 };
 use vellum_table::{
     Fit, Intrinsic, Measure, MeasureCache, Orientation, Point as TablePoint,
     StyledText as TableText, Table, TableLayout, TextStyle as TableTextStyle,
 };
+
+// The document's mind-map token type: one definition, `caret/model.rs`'s, which the caret, the
+// properties panel, the mind-map template and this painter all decode with. It is
+// `vellum_app`'s `mindmap::MindMapModel` field for field, `#[serde(default)]`s included.
+use crate::caret::model::MindMapModel;
 
 // ---------------------------------------------------------------------------------------
 // Constants, all copied. Each names the file it was copied from.
@@ -142,21 +155,21 @@ const MIN_BRANCH_WIDTH: f32 = 0.75;
 const ARC_STEP_DEGREES: f32 = 6.0;
 
 /// Padding inside a kanban card, around its label. `vellum-app`'s `kanban::CARD_PADDING`.
-const CARD_PADDING: f64 = 10.0;
+pub(crate) const CARD_PADDING: f64 = 10.0;
 
 /// Kanban label sizes, in world px. `vellum-app`'s `kanban` module.
-const CARD_FONT_SIZE: f64 = 13.0;
-const HEADER_FONT_SIZE: f64 = 13.0;
-const TITLE_FONT_SIZE: f64 = 15.0;
+pub(crate) const CARD_FONT_SIZE: f64 = 13.0;
+pub(crate) const HEADER_FONT_SIZE: f64 = 13.0;
+pub(crate) const TITLE_FONT_SIZE: f64 = 15.0;
 
 /// A mind-map node's padding around its measured label. `vellum-app`'s `mindmap` module.
-const NODE_PADDING_X: f64 = 14.0;
-const NODE_PADDING_Y: f64 = 8.0;
-const MIN_NODE_WIDTH: f64 = 56.0;
+pub(crate) const NODE_PADDING_X: f64 = 14.0;
+pub(crate) const NODE_PADDING_Y: f64 = 8.0;
+pub(crate) const MIN_NODE_WIDTH: f64 = 56.0;
 
 /// The extent a map with no bounds is treated as having. `vellum-app`'s
 /// `mindmap::DEFAULT_SIZE`, and it is a divisor — never zero on either axis.
-const DEFAULT_MINDMAP_SIZE: (f64, f64) = (520.0, 260.0);
+pub(crate) const DEFAULT_MINDMAP_SIZE: (f64, f64) = (520.0, 260.0);
 
 // ---------------------------------------------------------------------------------------
 // What the text pass is handed.
@@ -474,13 +487,7 @@ impl WidgetLayer {
         let Some(table) = self.readable::<Table>(id, token, generation, "table") else {
             return false;
         };
-        // `Fit::Width` rather than the table's natural size, and the origin is the item's
-        // own top-left: an item on a board has a box the user dragged, and every rectangle
-        // that comes back is an offset inside it.
-        let mut measure = ShapedMeasure::new(engine);
-        let mut cache = MeasureCache::default();
-        let layout =
-            table.layout(&mut measure, &mut cache, Fit::Width(size.0), TablePoint::new(0.0, 0.0));
+        let layout = lay_table(&table, size, engine);
         self.tables.insert(id, CachedTable { generation, size, layout, table });
         true
     }
@@ -523,22 +530,11 @@ impl WidgetLayer {
         let Some(model) = self.readable::<MindMapModel>(id, token, generation, "mind map") else {
             return false;
         };
-        let map = measure_nodes(&model.map, engine);
-        let options = LayoutOptions { kind: model.kind, ..LayoutOptions::default() };
-        let mut layout = map.layout(&options);
-        // Without this a tree layout starts at the root's centre and half the map has
-        // negative coordinates. Translating it makes a node rectangle an offset from the
-        // item's top-left, which is the convention the table's cells already use.
-        if let Some(bounds) = layout.bounds() {
-            layout.translate(Vec2::new(-bounds.min.x, -bounds.min.y));
-        }
+        let (layout, map, natural) = lay_mindmap(&model, engine);
         let connectors = layout.connectors(&ConnectorOptions {
             shape: model.connectors,
             ..ConnectorOptions::default()
         });
-        let natural = layout
-            .bounds()
-            .map_or(DEFAULT_MINDMAP_SIZE, |b| (b.width().max(1.0), b.height().max(1.0)));
         self.mindmaps
             .insert(id, CachedMindMap { generation, layout, map, connectors, natural });
         true
@@ -562,8 +558,7 @@ impl WidgetLayer {
         let Some(board) = self.readable::<Kanban>(id, token, generation, "kanban board") else {
             return false;
         };
-        let measured = measure_cards(&board, engine, size);
-        let layout = measured.layout(FlowRect::new(0.0, 0.0, size.0, size.1));
+        let (measured, layout) = lay_kanban(&board, size, engine);
         if layout.overflows() {
             // `vellum-flow` lays overflow out past the edge on purpose and nothing here
             // scrolls, so this draws outside its own item. Logged rather than clamped:
@@ -1013,100 +1008,161 @@ fn mindmap_slots(cached: &CachedMindMap, origin: WorldPoint, size: (f64, f64)) -
     out
 }
 
-/// The board's title, then each column's header, then that column's cards.
-///
-/// A reduction of `draw.rs`'s `kanban_runs`, which is `pub(crate)` there and cannot be
-/// imported. The order is the same and matters for the same reason: a slot is an index into
-/// this flattened list, so it has to be produced the same way every frame.
+/// The board's title, then each column's header, then that column's cards — the runs of
+/// [`kanban_runs`], one slot each, in that order.
 ///
 /// The header carries the count — and the limit when there is one, which is what makes a WIP
 /// limit visible rather than merely enforced. `vellum-flow` computes the numbers; the wording
 /// is the only thing decided here, and it is decided identically on both front ends.
 fn kanban_slots(cached: &CachedKanban, origin: WorldPoint, theme: &Theme) -> Vec<WidgetText> {
-    let pad = CARD_PADDING;
     let laid = &cached.layout;
     let board = &cached.board;
     let mut out = Vec::new();
-    let mut index = 0usize;
-    let push = |out: &mut Vec<WidgetText>,
-                index: &mut usize,
-                rect: FlowRect,
-                words: String,
-                font_size: f64,
-                colour: Rgba| {
-        // ⚠ The slot is taken and the counter advanced **before** the empty test, and every
-        // caller below hands over an empty string rather than skipping. A slot is a text
-        // cache key, so it has to name the same piece of the board every frame — and this is
-        // the one of the three lists whose index is a running counter rather than an
-        // `enumerate`, so a label that quietly did not consume one would renumber every label
-        // after it the moment a card was given a word. That draws one card's text on another,
-        // which is exactly what `draw.rs`'s `kanban_runs` and its stale-slot note are about.
-        let slot = slot_of(*index);
-        *index += 1;
+    for (index, run) in kanban_runs(laid).into_iter().enumerate() {
+        // ⚠ An id the layout carries and the board has lost yields an **empty label**, and an
+        // empty label still has its slot: the slot is the run's index, so skipping a run would
+        // renumber every label after it. It cannot happen, since the layout was built from
+        // this very board; writing it so it cannot *matter* removes the need to believe that.
+        let (words, colour) = match run.part {
+            EditPart::KanbanColumn(id) => {
+                let label = board.column(id).map_or_else(String::new, |model| {
+                    let wip = laid.columns.iter().find(|column| column.id == id).map(|c| &c.wip);
+                    match wip {
+                        Some(wip) => match wip.limit {
+                            Some(limit) => format!("{}  {}/{}", model.title(), wip.count, limit),
+                            None => format!("{}  {}", model.title(), wip.count),
+                        },
+                        None => model.title().to_owned(),
+                    }
+                });
+                (label, theme.text_muted)
+            }
+            EditPart::KanbanCard(id) => {
+                (board.card(id).map_or_else(String::new, |card| card.label().to_owned()), theme.text)
+            }
+            _ => (board.title().to_owned(), theme.text),
+        };
         if words.trim().is_empty() {
-            return;
+            continue;
         }
+        let rect = run.rect;
         out.push(WidgetText {
-            slot,
+            slot: slot_of(index),
             rect: world_rect(origin, rect.left(), rect.top(), rect.width(), rect.height()),
             text: StyledText::plain(&words),
-            font_size: font_size as f32,
+            font_size: run.font_size as f32,
             color: colour,
             anchor: crate::layout::Anchor::TopLeft,
         });
-    };
+    }
+    out
+}
 
-    push(
-        &mut out,
-        &mut index,
-        laid.title.inset_by(pad),
-        board.title().to_owned(),
-        TITLE_FONT_SIZE,
-        theme.text,
-    );
+// ---------------------------------------------------------------------------------------
+// Laying out. One derivation, read by the painter above and by the caret's hit test.
+// ---------------------------------------------------------------------------------------
+//
+// ⚠ **`crate::caret::widget` lays a widget out on demand with these very functions**, to
+// resolve a click into a cell, a card or a node and to drag a card or a rule. Native's rule —
+// never read the painter's per-frame cache from a press — is why it lays out again rather than
+// reading `WidgetLayer`; *these* functions are why the two layouts cannot disagree. A copy of
+// any of them is a click that lands on the card above the one drawn under the pointer.
+
+/// A table laid out in its item's box.
+///
+/// `Fit::Width` rather than the table's natural size, and the origin is the item's own
+/// top-left: an item on a board has a box the user dragged, and every rectangle that comes
+/// back is an offset inside it.
+pub(crate) fn lay_table(table: &Table, size: (f64, f64), engine: &mut TextEngine) -> TableLayout {
+    let mut measure = ShapedMeasure::new(engine);
+    let mut cache = MeasureCache::default();
+    table.layout(&mut measure, &mut cache, Fit::Width(size.0), TablePoint::new(0.0, 0.0))
+}
+
+/// A mind map laid out at its natural size, moved so its top-left is the origin: the layout,
+/// the measured copy of the map its labels come from, and its natural extent (never zero
+/// either way — it is [`fit_scale`]'s divisor). The box does not enter: a tidy tree's extent
+/// is the tree's, and the box only decides the scale it is drawn at.
+pub(crate) fn lay_mindmap(
+    model: &MindMapModel,
+    engine: &mut TextEngine,
+) -> (MindMapLayout, MindMap, (f64, f64)) {
+    let map = measure_nodes(&model.map, engine);
+    let options = LayoutOptions { kind: model.kind, ..LayoutOptions::default() };
+    let mut layout = map.layout(&options);
+    // Without this a tree layout starts at the root's centre and half the map has negative
+    // coordinates. Translating it makes a node rectangle an offset from the item's top-left,
+    // which is the convention the table's cells already use.
+    if let Some(bounds) = layout.bounds() {
+        layout.translate(Vec2::new(-bounds.min.x, -bounds.min.y));
+    }
+    let natural =
+        layout.bounds().map_or(DEFAULT_MINDMAP_SIZE, |b| (b.width().max(1.0), b.height().max(1.0)));
+    (layout, map, natural)
+}
+
+/// A kanban board with its cards measured, and its columns laid out in its item's box.
+///
+/// Both, and they must not be allowed to disagree: the layout carries rectangles and ids, and
+/// every label lives on the measured board those rectangles came from.
+pub(crate) fn lay_kanban(
+    board: &Kanban,
+    size: (f64, f64),
+    engine: &mut TextEngine,
+) -> (Kanban, KanbanLayout) {
+    let measured = measure_cards(board, engine, size);
+    let layout = measured.layout(FlowRect::new(0.0, 0.0, size.0, size.1));
+    (measured, layout)
+}
+
+/// One run of a kanban board's words: which field it is, the box it is set in (item-local
+/// world units, unrotated), and its size.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KanbanRun {
+    pub(crate) part: EditPart,
+    pub(crate) rect: FlowRect,
+    pub(crate) font_size: f64,
+}
+
+/// Every run of words a kanban board draws, **in slot order**: the title, then each column's
+/// header followed by that column's cards. A run's index is its slot.
+///
+/// A reduction of `draw.rs`'s `kanban_runs`, and the order matters for the same reason there:
+/// a slot is the text cache's key, so it has to name the same piece of the board every frame
+/// — and the caret measures a session against the block at its slot. Every run is listed,
+/// words or none, because the slot is a running count: a run that did not take one would
+/// renumber every run after it the moment a card was given a word, which draws one card's
+/// text on another (the stale-slot note in `draw.rs`).
+///
+/// Insetting by the padding keeps a label off the card's rounded corner, and it is the
+/// padding the card's height was measured with, so the words fit the box sized for them.
+pub(crate) fn kanban_runs(laid: &KanbanLayout) -> Vec<KanbanRun> {
+    let pad = CARD_PADDING;
+    let mut runs = vec![KanbanRun {
+        part: EditPart::KanbanTitle,
+        rect: laid.title.inset_by(pad),
+        font_size: TITLE_FONT_SIZE,
+    }];
     for column in &laid.columns {
-        // ⚠ An id the layout carries and the board has lost yields an **empty label**, never
-        // a `continue`. A `continue` here would skip the slot as well as the words, and every
-        // label after it would shift by one — see the note in `push`. It cannot happen, since
-        // the layout was built from this very board a few lines ago; writing it so it cannot
-        // *matter* costs one `map_or_else` and removes the need to keep believing that.
-        let label = board.column(column.id).map_or_else(String::new, |model| {
-            match column.wip.limit {
-                Some(limit) => format!("{}  {}/{}", model.title(), column.wip.count, limit),
-                None => format!("{}  {}", model.title(), column.wip.count),
-            }
+        runs.push(KanbanRun {
+            part: EditPart::KanbanColumn(column.id),
+            rect: column.header.inset_by(pad * 0.5),
+            font_size: HEADER_FONT_SIZE,
         });
-        push(
-            &mut out,
-            &mut index,
-            column.header.inset_by(pad * 0.5),
-            label,
-            HEADER_FONT_SIZE,
-            theme.text_muted,
-        );
         for card in &column.cards {
-            let words = board
-                .card(card.id)
-                .map_or_else(String::new, |model| model.label().to_owned());
-            // Insetting rather than using the rect keeps the label off the card's rounded
-            // corner — and it is the same padding the height was measured with, so the text
-            // fits the box that was sized for it.
-            push(
-                &mut out,
-                &mut index,
-                FlowRect::new(
+            runs.push(KanbanRun {
+                part: EditPart::KanbanCard(card.id),
+                rect: FlowRect::new(
                     card.rect.left() + pad,
                     card.rect.top() + pad,
                     (card.rect.width() - pad * 2.0).max(1.0),
                     (card.rect.height() - pad * 2.0).max(1.0),
                 ),
-                words,
-                CARD_FONT_SIZE,
-                theme.text,
-            );
+                font_size: CARD_FONT_SIZE,
+            });
         }
     }
-    out
+    runs
 }
 
 /// A widget-local rectangle in absolute world coordinates.
@@ -1126,7 +1182,7 @@ fn world_rect(origin: WorldPoint, x: f64, y: f64, w: f64, h: f64) -> WorldRect {
 /// A table with more than 65,535 cells would otherwise wrap two labels onto one key and draw
 /// one of them twice. Saturating collapses the tail instead, which is a visible smudge on a
 /// widget nobody can read at that size rather than a wrong word in a readable one.
-fn slot_of(index: usize) -> u16 {
+pub(crate) fn slot_of(index: usize) -> u16 {
     u16::try_from(index).unwrap_or(u16::MAX)
 }
 
@@ -1135,12 +1191,12 @@ fn slot_of(index: usize) -> u16 {
 // ---------------------------------------------------------------------------------------
 
 /// A [`Measure`] backed by real shaping. `vellum-app`'s `table::ShapedMeasure`.
-struct ShapedMeasure<'a> {
+pub(crate) struct ShapedMeasure<'a> {
     engine: &'a mut TextEngine,
 }
 
 impl<'a> ShapedMeasure<'a> {
-    fn new(engine: &'a mut TextEngine) -> Self {
+    pub(crate) fn new(engine: &'a mut TextEngine) -> Self {
         Self { engine }
     }
 
@@ -1225,7 +1281,7 @@ impl vellum_chart::TextMetrics for ShapedMetrics<'_> {
 ///
 /// Returns a copy: a measurement is a property of the font stack this process happens to
 /// have, not something to write back to the document. `vellum-app`'s `mindmap::measured`.
-fn measure_nodes(map: &MindMap, engine: &mut TextEngine) -> MindMap {
+pub(crate) fn measure_nodes(map: &MindMap, engine: &mut TextEngine) -> MindMap {
     let mut out = map.clone();
     for id in out.visible_nodes() {
         let Some(node) = out.get(id) else { continue };
@@ -1257,7 +1313,7 @@ fn measure_nodes(map: &MindMap, engine: &mut TextEngine) -> MindMap {
 /// disagreeing about a column's width: rather than duplicating `vellum-flow`'s arithmetic,
 /// the width is **read back from a first layout pass**. Cheap — that pass is pure arithmetic
 /// over the cards' current heights, and those heights are the ones about to be replaced.
-fn measure_cards(board: &Kanban, engine: &mut TextEngine, size: (f64, f64)) -> Kanban {
+pub(crate) fn measure_cards(board: &Kanban, engine: &mut TextEngine, size: (f64, f64)) -> Kanban {
     let probe = board.layout(FlowRect::new(0.0, 0.0, size.0, size.1));
     let width = probe
         .columns
@@ -1292,25 +1348,6 @@ fn measure_cards(board: &Kanban, engine: &mut TextEngine, size: (f64, f64)) -> K
 // Pure helpers. Everything below is arithmetic over values, with no engine and no list.
 // ---------------------------------------------------------------------------------------
 
-/// A mind map as the document stores it: the tree, plus the two choices that decide what
-/// shape it is drawn in.
-///
-/// ⚠ **A hand-copy of `vellum-app`'s `mindmap::MindMapModel`,** which is the one token type
-/// in this file that is not a layout crate's own — the other three decode straight into
-/// [`Table`], [`ChartSpec`] and [`Kanban`]. The field names and the two `#[serde(default)]`
-/// attributes are load-bearing and must match: `default` is what lets a map written before a
-/// field existed still open, and a rename on either side silently degrades every map on every
-/// board to the default layout. The durable fix is moving that type down into
-/// `vellum-project`, which both front ends already depend on.
-#[derive(Deserialize)]
-struct MindMapModel {
-    map: MindMap,
-    #[serde(default)]
-    kind: LayoutKind,
-    #[serde(default)]
-    connectors: ConnectorShape,
-}
-
 /// How much a map of this natural extent has to shrink to sit inside `size`.
 ///
 /// Uniform, and the smaller of the two ratios: a map stretched to a dragged box would put its
@@ -1318,7 +1355,7 @@ struct MindMapModel {
 /// a tidy tree's extent is determined by the tree, not chosen. `vellum-app`'s
 /// `mindmap::fit_scale`, and the drawing and the text slots both ask it rather than each
 /// working it out, which is what keeps a node's words on the node.
-fn fit_scale(natural: (f64, f64), size: (f64, f64)) -> f64 {
+pub(crate) fn fit_scale(natural: (f64, f64), size: (f64, f64)) -> f64 {
     let fit = (size.0 / natural.0).min(size.1 / natural.1);
     if fit.is_finite() && fit > 0.0 { fit } else { 1.0 }
 }
@@ -1337,7 +1374,7 @@ fn table_colour(c: vellum_table::Rgba) -> Rgba {
 /// cell's own flags are folded into every span that does not already set them — which is what
 /// `TextStyle`'s own documentation says they mean. Colour is dropped: it changes no metric,
 /// and measuring is all this conversion is for.
-fn table_measure_text(text: &TableText, style: &TableTextStyle) -> StyledText {
+pub(crate) fn table_measure_text(text: &TableText, style: &TableTextStyle) -> StyledText {
     StyledText::from_spans(
         text.spans()
             .iter()
@@ -1388,7 +1425,7 @@ fn table_text(text: &TableText, style: &TableTextStyle) -> StyledText {
 /// Bold rides on the node's style in one model and on the span in the other, exactly as it
 /// does for a table cell — so the flag is folded in here rather than at each of the two call
 /// sites (measuring, and the text slot) that would otherwise have to remember.
-fn node_label(text: &str, style: &NodeStyle) -> StyledText {
+pub(crate) fn node_label(text: &str, style: &NodeStyle) -> StyledText {
     StyledText::from_spans(vec![vellum_text::TextSpan {
         text: text.to_owned(),
         style: vellum_text::SpanStyle { bold: style.bold, ..vellum_text::SpanStyle::default() },

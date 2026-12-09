@@ -84,17 +84,27 @@
 //! # ⚠ One undo group, and whose chokepoint
 //!
 //! A paste is one `⌘Z` — the creates, the reparents and the connector rebinds together. It
-//! goes through [`crate::style::grouped`] rather than a copy of it, because trap 11 has been
-//! re-found three times and a second derivation of the begin/end pairing is exactly how it
-//! comes back. That function ends the group and reprojects on **every** path, including the
-//! failing one, so a `?` inside the closure cannot leak a group.
+//! goes through [`crate::edit::grouped`], the crate's one begin/end pairing
+//! (`tools/undo.rs`), rather than a copy of it, because trap 11 has been re-found three times
+//! and a second derivation of the pairing is exactly how it comes back. Its closure is
+//! infallible, so nothing can `?` out between the begin and the end, and the projection is
+//! rebuilt straight after it.
 //!
-//! ⚠ One difference between this crate's two chokepoints is worth knowing before debugging a
-//! *"paste does nothing"* report: `style::grouped` returns an error **without closing** a group
-//! it found already open — deliberately, since closing somebody else's group commits their
-//! unfinished gesture — while `edit::grouped` closes it. Nothing in the browser holds a group
-//! open across calls today (there are no text sessions here), so no path can reach that state.
-//! If one is ever added, paste would fail persistently where delete self-heals.
+//! ⚠ **Every verb here that writes settles first: the caret, then an eraser sweep.** Those
+//! two are the only things in the browser that hold a group open across calls, and settling
+//! them is the desktop's rule for every board command (`ActiveState::settle`). The shared
+//! helper would close either one anyway, since it closes any group it finds open and still
+//! runs. But it does that without telling its owner: a caret would go on believing its word
+//! is one step, and a sweep's later dabs would each become a step of their own. So a group
+//! that `grouped` finds open is a real leak, never a gesture.
+//!
+//! # Pasting words
+//!
+//! [`velm_paste_text`] is native `place_pasted_text`: a lone address becomes a link card, a
+//! short paste a sticky, a long one a text item. It is fed by the page's `paste` event, which
+//! is the one door a browser opens to the *system* clipboard's text without a prompt — the
+//! module's own rule above is about this tab's item clipboard, which it still never writes
+//! out.
 //!
 //! # Nothing here can be tested
 //!
@@ -186,7 +196,7 @@ thread_local! {
 /// and heights sounds more correct and is worse: one 38,000-unit frame in the selection drags
 /// the computed centre far away from where the items actually are, and the paste lands off
 /// screen — the exact symptom this function exists to prevent.
-fn shift_onto(items: &[Item], at: WorldPoint) -> (f64, f64) {
+pub(crate) fn shift_onto(items: &[Item], at: WorldPoint) -> (f64, f64) {
     let Some(first) = items.first() else { return (0.0, 0.0) };
     let (mut min_x, mut min_y) = (first.placement.x, first.placement.y);
     let (mut max_x, mut max_y) = (min_x, min_y);
@@ -206,7 +216,7 @@ fn shift_onto(items: &[Item], at: WorldPoint) -> (f64, f64) {
 ///
 /// Matched with `..` rather than by listing the variant's fields, so a connector growing
 /// another one does not silently drop it here.
-fn cut_loose(mut kind: ItemKind) -> ItemKind {
+pub(crate) fn cut_loose(mut kind: ItemKind) -> ItemKind {
     if let ItemKind::Connector { start, end, .. } = &mut kind {
         start.target = None;
         end.target = None;
@@ -226,7 +236,7 @@ fn cut_loose(mut kind: ItemKind) -> ItemKind {
 /// actually accepted, so a failed add is absent from `remap` and its dependants degrade to
 /// exactly the "was not part of the copy" case. That is the reason a failed add does not have
 /// to abort the paste.
-fn rebound(mut kind: ItemKind, remap: &HashMap<DocId, DocId>) -> ItemKind {
+pub(crate) fn rebound(mut kind: ItemKind, remap: &HashMap<DocId, DocId>) -> ItemKind {
     if let ItemKind::Connector { start, end, .. } = &mut kind {
         for endpoint in [start, end] {
             endpoint.target = endpoint.target.and_then(|old| remap.get(&old).copied());
@@ -313,13 +323,15 @@ fn gather(board: &Board, projection: &Projection, selection: &[SceneId]) -> Vec<
 ///
 /// The caller supplies the undo group; this function opens none, which is what keeps trap 11's
 /// begin/end pairing in exactly one place.
-fn place(board: &mut Board, items: &[Item], dx: f64, dy: f64) -> Vec<(usize, DocId)> {
+pub(crate) fn place(board: &mut Board, items: &[Item], dx: f64, dy: f64) -> Vec<(usize, DocId)> {
     let mut created: Vec<(usize, DocId)> = Vec::with_capacity(items.len());
     let mut remap: HashMap<DocId, DocId> = HashMap::with_capacity(items.len());
 
     for (index, item) in items.iter().enumerate() {
-        let placement = Placement { x: item.placement.x + dx, y: item.placement.y + dy, ..item.placement };
-        let fresh = NewItem::new(cut_loose(item.kind.clone()), placement).with_style(item.style.clone());
+        let placement =
+            Placement { x: item.placement.x + dx, y: item.placement.y + dy, ..item.placement };
+        let fresh =
+            NewItem::new(cut_loose(item.kind.clone()), placement).with_style(item.style.clone());
         match board.add(fresh) {
             Ok(id) => {
                 remap.insert(item.id, id);
@@ -334,15 +346,15 @@ fn place(board: &mut Board, items: &[Item], dx: f64, dy: f64) -> Vec<(usize, Doc
         // A parent that was not itself copied stays dropped: on another board it would not
         // exist, and on this one re-parenting into the original's frame puts the copy
         // somewhere the user cannot see it moved to.
-        if let Some(parent) = item.parent.and_then(|old| remap.get(&old)) {
-            if let Err(error) = board.reparent(*new_id, Some(*parent)) {
-                log::debug!("velm clip: refiling {new_id}: {error}");
-            }
+        if let Some(parent) = item.parent.and_then(|old| remap.get(&old))
+            && let Err(error) = board.reparent(*new_id, Some(*parent))
+        {
+            log::debug!("velm clip: refiling {new_id}: {error}");
         }
-        if matches!(item.kind, ItemKind::Connector { .. }) {
-            if let Err(error) = board.set_kind(*new_id, rebound(item.kind.clone(), &remap)) {
-                log::debug!("velm clip: rebinding {new_id}: {error}");
-            }
+        if matches!(item.kind, ItemKind::Connector { .. })
+            && let Err(error) = board.set_kind(*new_id, rebound(item.kind.clone(), &remap))
+        {
+            log::debug!("velm clip: rebinding {new_id}: {error}");
         }
     }
 
@@ -471,9 +483,15 @@ pub fn cut_selection() -> u32 {
     }
     crate::with_viewer(0, |viewer| {
         if !viewer.edit.enabled() {
-            log::info!("velm clip: this board is not editable, so the copy stands and nothing was cut");
+            log::info!(
+                "velm clip: this board is not editable, so the copy stands and nothing was cut"
+            );
             return 0;
         }
+        // A cut is a command, and a caret mid-word or an eraser sweep holds the board's one
+        // undo group: both are settled first, as the desktop settles before every command.
+        crate::caret::settle(viewer);
+        crate::tools::settle_sweep(viewer);
         let crate::Viewer { edit, board, projection, .. } = &mut *viewer;
         // A gesture still in flight has a preview in the projection. Cancelling puts it back
         // before the document is rewritten under it — `velm_delete_selection`'s rule, and
@@ -581,12 +599,20 @@ pub fn paste() -> u32 {
 /// the reprojection, selecting the result and pushing — are identical and must not drift
 /// apart. Feedback 35's rule applied before the fact.
 fn write_copies(viewer: &mut crate::Viewer, items: &[Item], dx: f64, dy: f64) -> u32 {
+    // ⚠ **The caret and the eraser first.** Each holds the board's undo group open across
+    // calls, and the paste must end them as their owners would, not behind their backs (see
+    // the header). Settling is what the desktop does before every board command, and it is
+    // free with nothing open.
+    crate::caret::settle(viewer);
+    crate::tools::settle_sweep(viewer);
     let created = {
         let crate::Viewer { board, projection, .. } = &mut *viewer;
-        // ⚠ `crate::style::grouped`, not a fourth copy of the begin/end pairing. It closes the
-        // group and reprojects on every path including the failing one, so the `?`-shaped leak
-        // of trap 11 is unrepresentable here rather than recovered from.
-        match crate::style::grouped(board, projection, |board| Ok(place(board, items, dx, dy))) {
+        // ⚠ `crate::edit::grouped`, not another copy of the begin/end pairing. `place` cannot
+        // fail as a whole, so the `?`-shaped leak of trap 11 is unrepresentable here rather
+        // than recovered from.
+        let placed = crate::edit::grouped(board, |board| place(board, items, dx, dy));
+        crate::edit::resettle(board, projection);
+        match placed {
             Ok(created) => created,
             Err(why) => {
                 log::error!("velm clip: {why}");
@@ -598,7 +624,7 @@ fn write_copies(viewer: &mut crate::Viewer, items: &[Item], dx: f64, dy: f64) ->
         return 0;
     }
 
-    // ⚠ Doc ids to scene ids, and only **after** the reprojection inside `grouped` — an item
+    // ⚠ Doc ids to scene ids, and only **after** the reprojection above — an item
     // created a moment ago has no scene id until the projection has interned one, so asking
     // any earlier answers `None` for every single copy and the paste appears to select nothing.
     let count = created.len();
@@ -613,6 +639,133 @@ fn write_copies(viewer: &mut crate::Viewer, items: &[Item], dx: f64, dy: f64) ->
 
     crate::after_edit(viewer);
     u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+// ---------------------------------------------------------------------------------------
+// Pasting words: native `place_pasted_text`.
+// ---------------------------------------------------------------------------------------
+
+/// Past this many characters, pasted words become a text item rather than a sticky.
+///
+/// `vellum_app::actions::STICKY_TEXT_LIMIT`: a sticky auto-fits its words to a fixed box, so
+/// a long paste would shrink until it could not be read; a text item grows instead.
+const STICKY_TEXT_LIMIT: usize = 280;
+
+/// The box a pasted link card gets. `vellum_app::actions::LINK_CARD_SIZE`, which is Miro's
+/// own 250 × 190 — the reference board's `preview` widgets are exactly that.
+const LINK_CARD_SIZE: (f64, f64) = (250.0, 190.0);
+
+/// The boxes `place_pasted_text` gives a text item and a sticky, verbatim.
+const PASTED_TEXT_SIZE: (f64, f64) = (480.0, 240.0);
+const PASTED_STICKY_SIZE: (f64, f64) = (199.0, 228.0);
+
+/// The address in `text`, when the whole of `text` **is** one address. Native `lone_url`.
+///
+/// Deliberately strict: one whitespace-free token whose host `vellum-link` recognises — which
+/// also refuses `mailto:`, `javascript:` and `file:`, so nothing that is not a web page can
+/// become a card. Prose with a link in it stays prose: a paragraph is worth more than the
+/// link inside it, and a card would keep only the link.
+pub(crate) fn lone_url(text: &str) -> Option<&str> {
+    let candidate = text.trim();
+    if candidate.split_whitespace().count() != 1 {
+        return None;
+    }
+    vellum_link::host_of(candidate).is_some().then_some(candidate)
+}
+
+/// What a paste of words becomes, and how big: native `place_pasted_text`'s three-way choice.
+///
+/// - **A lone address → a link card**, named by its site from the host alone
+///   (`vellum_link::provider_for`), so it reads as a link on the very next frame with no
+///   network at all. Native then fetches the page's title and picture; a tab cannot (a
+///   browser may not read another site's page), so a web card stays named by its site
+///   until the desktop or a server-side fetch fills it in — see `docs/embed/vf2.md`.
+/// - **More than [`STICKY_TEXT_LIMIT`] characters → a text item.**
+/// - **Anything else → a sticky.**
+///
+/// `None` for words that are only whitespace: an empty paste is not a request for an empty
+/// sticky.
+pub(crate) fn pasted_kind(text: &str) -> Option<(ItemKind, (f64, f64))> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let styled = vellum_doc::StyledText::plain(text);
+    Some(if let Some(url) = lone_url(text) {
+        (
+            ItemKind::LinkPreview {
+                title: None,
+                url: Some(url.to_owned()),
+                description: None,
+                thumbnail: None,
+                provider: vellum_link::provider_for(url),
+                favicon: None,
+                mode: vellum_doc::CardMode::default(),
+            },
+            LINK_CARD_SIZE,
+        )
+    } else if text.chars().count() > STICKY_TEXT_LIMIT {
+        (ItemKind::Text { text: styled }, PASTED_TEXT_SIZE)
+    } else {
+        (ItemKind::Sticky { text: styled, background: None }, PASTED_STICKY_SIZE)
+    })
+}
+
+/// Pastes words from the system clipboard: a link card, a sticky or a text item, centred on
+/// the noted paste aim (or the middle of the view), selected, and **one undo step**.
+///
+/// `web/pictures.js` calls it from the page's `paste` event — the one place a browser hands
+/// over the system clipboard's text synchronously and without a permission prompt — for a
+/// paste with no picture in it, and from a drop of a dragged link. It is not reached while a
+/// caret is up: the caret's own field takes that paste, so the words go into the sticky.
+///
+/// Answers how many items were made: 1, or 0 with the reason in the log.
+///
+/// ⚠ **This tab's own clipboard is not consulted**, and that is native's rule, not a shortcut:
+/// `take_clipboard_payload` prefers the system's text over the app's items unless the text is
+/// the app's *own* — and this tab never writes the system clipboard (see the module header),
+/// so text on it is always somebody else's. The tab's items are pasted from the menu's Paste.
+#[wasm_bindgen]
+pub fn velm_paste_text(text: &str) -> u32 {
+    let Some((kind, (width, height))) = pasted_kind(text) else {
+        log::info!("velm clip: nothing to paste — the clipboard's words are blank");
+        return 0;
+    };
+    crate::with_viewer(0, |viewer| {
+        if !viewer.edit.enabled() {
+            log::info!("velm clip: this board is not editable, so nothing was pasted");
+            return 0;
+        }
+        crate::caret::settle(viewer);
+        crate::tools::settle_sweep(viewer);
+        {
+            let crate::Viewer { edit, projection, .. } = &mut *viewer;
+            edit.cancel(projection);
+        }
+        let at = aim_world(&viewer.camera);
+        let placement = Placement::new(at.x, at.y, width, height);
+        let created = {
+            let crate::Viewer { board, projection, .. } = &mut *viewer;
+            let item = NewItem::new(kind, placement);
+            let added = crate::edit::grouped(board, |board| board.add(item));
+            crate::edit::resettle(board, projection);
+            added.and_then(|added| added.map_err(|error| format!("the edit failed: {error}")))
+        };
+        let doc = match created {
+            Ok(doc) => doc,
+            Err(why) => {
+                log::error!("velm clip: pasting words: {why}");
+                return 0;
+            }
+        };
+        {
+            let crate::Viewer { edit, projection, .. } = &mut *viewer;
+            let picked: Vec<SceneId> = projection.scene_id(doc).into_iter().collect();
+            edit.select(picked, projection);
+        }
+        crate::after_edit(viewer);
+        1
+    })
 }
 
 /// Tells this module where the next paste should land, in **client CSS pixels**.

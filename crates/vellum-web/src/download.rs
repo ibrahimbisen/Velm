@@ -1,45 +1,45 @@
-//! Taking a board out of the tab — SVG, and a spreadsheet.
+//! Taking a board out of the tab, bringing one in, and going back in time.
 //!
-//! The adapter is [`vellum_project::export`], shared with the desktop, so a board exports the
-//! same way from both: connectors routed from live bounds, text shaped for the lines it is
-//! actually drawn as, an auto-fitted sticky at the size it resolved to. What differs is the
-//! one seam the document cannot answer — where an image's bytes come from — and here the
-//! answer is *nowhere*, which is stated rather than worked around.
+//! Every format the desktop writes, and the two ways a board arrives, with the desktop's code as
+//! the specification. The decisions both front ends must make identically — the spreadsheet's
+//! rows, a restore, the remapping a paste needs, how a large picture is cut up, what kind of
+//! picture a blob is — live in `vellum-io`, where they are tested natively; this crate compiles
+//! only for wasm32 and runs no test at all, so what is left here is the wiring.
 //!
-//! # What comes out, and what is missing from it
+//! | Module | What the page gets | Desktop counterpart |
+//! |---|---|---|
+//! | [`vector`] | SVG, PDF, CSV and the `.velm` backup, with a scope and pictures | `export_vector`, `export_csv`, `export_backup` |
+//! | [`raster`] | PNG, drawn by the board's own renderer in tiles | `export_png` → `render_board` |
+//! | [`points`] | restore points: open, preview, restore | `BoardDb::restore` (the desktop has no browser for them) |
+//! | [`miro`] | ⌘V of a Miro board into the open board | `paste_aimed(PasteAim::Pointer)` |
+//! | [`reveal`] | a search result from another board, and selecting a match | `show_match` |
 //!
-//! - **SVG** — every item's geometry, style and words. A picture is a placeholder rectangle.
-//! - **CSV** — whole. It carries no pictures on any platform, so nothing is lost.
+//! [`paint`] is the one module with no export of its own: the screen painter's item loop,
+//! pointed at an export camera and stripped of everything that is not the board.
 //!
-//! **PDF and PNG are deliberately absent**, and they are absent for different reasons worth
-//! keeping apart. A PDF is one page per frame and refuses a frameless board outright, which
-//! is a refusal a person meets after choosing a menu row — it belongs behind a control that
-//! can explain itself, not behind a download that silently produces nothing. A PNG needs the
-//! rasteriser to run, and `raster_request` caps by area precisely because the desktop once
-//! asked for 1.34 GB in one allocation; a tab's linear memory never returns to the operating
-//! system, so the peak of one export would be the tab's footprint for the rest of its life.
+//! # The two exports below are the old door, kept
 //!
-//! # ⚠ Images are missing, and the honest thing is to say so in the file
-//!
-//! `ImageLayer` holds GPU textures, not bytes: the decode happens in the browser and the
-//! pixels go straight to the driver, so there is nothing here to hand an exporter. Fetching
-//! every picture again to export one file is a real design and it is not this one.
-//!
-//! So a picture exports as a placeholder — and the *count* comes back with the bytes, so the
-//! page can say `12 pictures are placeholders` beside the download rather than letting
-//! somebody discover it when they open the file. Never describing a gesture the user cannot
-//! perform is this application's rule; quietly handing them a lesser file than they asked for
-//! is the same failure with the disappointment postponed.
+//! `tools.js` and `selftest.js` call [`export_board`] and [`export_placeholders`] by name, so both
+//! stay with their signatures. `export_board("csv")` now writes the desktop's columns — it used to
+//! write `vellum-export`'s Miro-shaped CSV under a comment saying the desktop did the same, which
+//! it never has (`actions.rs`, `export_csv`). The export dialog (`web/export.js`) uses
+//! [`vector`], which carries the pictures this door cannot.
 
 use wasm_bindgen::prelude::*;
 
 use vellum_project::export::BoardExport;
 
+mod miro;
+mod paint;
+mod points;
+mod raster;
+mod reveal;
+mod vector;
+
 /// One board, in one format, or an empty string.
 ///
-/// `format` is `"svg"` or `"csv"`. The answer is the file's own text — both are text formats,
-/// which is why this can hand bytes back across the wasm boundary as a `String` and let the
-/// page make its own `Blob`. A binary format would need a `Vec<u8>` and a different door.
+/// `format` is `"svg"` or `"csv"`. The answer is the file's own text. An SVG from here has a
+/// placeholder where each picture is — `velm_export_file` is the door with pictures.
 ///
 /// ⚠ **Empty means "nothing came out", and the page must not offer a download for it.** Every
 /// failure lands here: no viewer yet, a board with nothing on it, an emitter that refused. The
@@ -47,16 +47,33 @@ use vellum_project::export::BoardExport;
 /// everywhere else, because it looks exactly like success until it is opened.
 #[wasm_bindgen]
 pub fn export_board(format: &str) -> String {
-    let Some(held) = crate::edit::viewer() else { return String::new() };
-    let Ok(mut viewer) = held.try_borrow_mut() else { return String::new() };
-    let crate::Viewer { projection, text, .. } = &mut *viewer;
+    let Some(held) = crate::edit::viewer() else {
+        return String::new();
+    };
+    let Ok(mut viewer) = held.try_borrow_mut() else {
+        return String::new();
+    };
+    let crate::Viewer {
+        projection, text, ..
+    } = &mut *viewer;
+
+    if format == "csv" {
+        // The desktop's own rows. Empty for an empty board, which is what the SVG arm answers
+        // for one too — a header with nothing under it is not a file anybody asked for.
+        if projection.is_empty() {
+            return String::new();
+        }
+        return vellum_io::sheet::spreadsheet(projection);
+    }
+    if format != "svg" {
+        log::error!("velm export: no such format {format}");
+        return String::new();
+    }
 
     let mut source = BoardExport::plain(projection, None);
     // ⚠ `shape_text_with` and never `shape_text`. The desktop resolves the family a board
     // asked for against the machine's fonts; a tab's font database **is** the bundle, so it
-    // must force the bundled family — `runs::params_for`'s whole reason for existing. Shaping
-    // through the desktop's policy here would ask fontdb for Arial, get nothing, and fall out
-    // of the family entirely, which is trap 10 exported to a file.
+    // must force the bundled family — `runs::params_for`'s whole reason for existing.
     source.shape_text_with(text.engine_mut(), vellum_project::runs::params_for);
 
     let scene = match vellum_export::Scene::collect(&source, &vellum_export::Scope::Board) {
@@ -68,19 +85,9 @@ pub fn export_board(format: &str) -> String {
             return String::new();
         }
     };
-
-    let written = match format {
-        "svg" => vellum_export::svg::write(&scene, &vellum_export::svg::SvgOptions::default()),
-        // Miro's own column set, which is what somebody exporting a spreadsheet from a board
-        // is expecting to open — and the desktop's row uses it too.
-        "csv" => vellum_export::csv::write(&scene, &vellum_export::csv::CsvOptions::miro()),
-        other => {
-            log::error!("velm export: no such format {other}");
-            return String::new();
-        }
-    };
-    match written {
-        Ok(text) => text,
+    match vellum_export::svg::write(&scene, &vellum_export::svg::SvgOptions::default()) {
+        // With a generic fallback after the face, as every SVG this crate writes.
+        Ok(text) => vellum_io::fonts::with_font_fallback(&text),
         Err(error) => {
             log::error!("velm export: {error}");
             String::new()
@@ -88,15 +95,18 @@ pub fn export_board(format: &str) -> String {
     }
 }
 
-/// How many pictures this board would export as placeholders.
+/// How many pictures this board would export as placeholders through [`export_board`].
 ///
 /// Its own verb rather than a field on the answer above, so the page can say it **before** the
-/// download rather than after — the export itself is the expensive half, and a warning that
-/// arrives with the file is a warning about a decision already made.
+/// download rather than after.
 #[wasm_bindgen]
 pub fn export_placeholders() -> u32 {
-    let Some(held) = crate::edit::viewer() else { return 0 };
-    let Ok(viewer) = held.try_borrow() else { return 0 };
+    let Some(held) = crate::edit::viewer() else {
+        return 0;
+    };
+    let Ok(viewer) = held.try_borrow() else {
+        return 0;
+    };
     let images = viewer
         .projection
         .iter()
@@ -104,3 +114,16 @@ pub fn export_placeholders() -> u32 {
         .count();
     u32::try_from(images).unwrap_or(u32::MAX)
 }
+
+/// The answer every JSON export in this module gives when it could not do what was asked.
+///
+/// `{"ok":false,"error":"…"}` with a sentence a person can read, never a Rust `Debug`.
+fn refusal(error: &str) -> String {
+    serde_json::json!({ "ok": false, "error": error }).to_string()
+}
+
+/// The one error word the page retries on rather than shows: a frame was holding the board.
+///
+/// The frame loop holds the viewer for most of every 16 ms, so a call that lands inside one is
+/// not a failure — `can_edit`'s `"wait"` is the same answer for the same reason.
+const BUSY: &str = "busy";

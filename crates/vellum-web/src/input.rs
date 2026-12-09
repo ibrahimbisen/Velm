@@ -1,14 +1,19 @@
-//! Pointer, touch and wheel input, translated to camera moves.
+//! Pointer, touch and wheel input: the board's one set of canvas listeners.
 //!
-//! Deliberately small, and deliberately not a port of `vellum_app::input`. That module owns a
-//! gesture machine, a velocity estimator, a double-click window and the `resolve_press` slot
-//! that trap 5 in `CLAUDE.md` is about — none of which a read-only viewer has any use for,
-//! because there is nothing here to select, drag or place.
+//! Deliberately not a port of `vellum_app::input`. That module owns a gesture machine, a
+//! velocity estimator, a double-click window and the `resolve_press` slot that trap 5 in
+//! `RULES.md` is about. Here the same decision is a **ladder of layers**, each answering
+//! whether it took the press, in this order: an armed create tool ([`crate::tools`]), the
+//! grips, ports and connector ends ([`crate::handles`]), the text caret, a kanban card or a
+//! table rule of the lone-selected widget (`crate::caret::gesture_down`), and finally
+//! selection, move and marquee ([`crate::edit`]). A move and a release go to whichever layer
+//! holds the gesture; what nobody holds is the camera's.
 //!
-//! What it does keep is the two bindings the hands already know, from
+//! The camera keeps the two bindings the hands already know, from
 //! `docs/06-mouse-controls.md`: **the wheel zooms about the pointer**, and **dragging pans**.
 //! On a touchscreen those become one finger pans and two fingers pinch — the bindings every
-//! map on every phone has, which is the only convention worth matching on a tablet.
+//! map on every phone has, which is the only convention worth matching on a tablet. A second
+//! finger landing puts back whatever the first had picked up.
 //!
 //! # ⚠ Pointer events only. Never `TouchEvent`.
 //!
@@ -19,13 +24,14 @@
 //! which is everything a multi-touch gesture needs, so there is nothing to gain by adding the
 //! second family and a real defect to gain by trying.
 //!
-//! # What a finger cannot do here, stated rather than implied
+//! # What is not here
 //!
-//! **There is no long-press.** A long press means "open the context menu" everywhere else in
-//! Velm, and this viewer has no context menu because it has no verbs — nothing to copy, lock,
-//! delete or restyle. Wiring the gesture to nothing would be the failure this repository
-//! names as worse than a missing feature: a gesture the interface invites and does not
-//! answer. When editing arrives, this is where it goes.
+//! **The long press and the right button.** Both open the board's menu, which is page chrome,
+//! so `web/tools.js` listens for them: it stops a right press reaching these listeners (or the
+//! drag would pan under the menu it opened), and it ends a long press with a synthetic
+//! `pointercancel`, which drops the finger here without counting as a tap. **Hover and
+//! modifiers** also come from the page (`velm_pointer_state`), because these listeners see
+//! only a press, its drag and its release.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -259,7 +265,14 @@ pub fn attach(canvas: &web_sys::HtmlCanvasElement, viewer: Rc<RefCell<Viewer>>) 
                             // that would have done it. Missing this leaves an undo group open
                             // for the life of the tab.
                             crate::caret::settle(&mut viewer);
-                        } else if !crate::caret::press(&mut viewer, at) {
+                        } else if !crate::caret::press(&mut viewer, at)
+                            // A card of the lone-selected kanban, or an interior rule of the
+                            // lone-selected table: the press is that widget's drag, not a move
+                            // of the whole item (native `card_under` before `begin_drag`). After
+                            // the caret, so a press inside a field being typed in moves the
+                            // caret; inert on anything else, where it answers `false`.
+                            && !crate::caret::gesture_down(&mut viewer, at)
+                        {
                             // ⇧ adds to the selection rather than replacing it.
                             crate::edit::pointer_down(&mut viewer, at, event.shift_key());
                         }
@@ -311,6 +324,7 @@ pub fn attach(canvas: &web_sys::HtmlCanvasElement, viewer: Rc<RefCell<Viewer>>) 
                         crate::handles::pointer_cancel(&mut viewer);
                         crate::tools::pointer_cancel(&mut viewer);
                         crate::edit::pointer_cancel(&mut viewer);
+                        crate::caret::gesture_cancel(&mut viewer);
                         // ⚠ **The factor is a ratio of separations, not an exponential of a
                         // pixel delta.** `zoom_by` multiplies, so a ratio is already the
                         // right shape and it is scale-invariant — the CSS-to-physical
@@ -359,6 +373,7 @@ pub fn attach(canvas: &web_sys::HtmlCanvasElement, viewer: Rc<RefCell<Viewer>>) 
                             if crate::handles::pointer_move(&mut viewer, at, event.shift_key())
                                 || crate::tools::pointer_move(&mut viewer, at)
                                 || crate::edit::pointer_move(&mut viewer, at)
+                                || crate::caret::gesture_move(&mut viewer, at)
                             {
                                 return;
                             }
@@ -419,6 +434,7 @@ pub fn attach(canvas: &web_sys::HtmlCanvasElement, viewer: Rc<RefCell<Viewer>>) 
                     if crate::handles::pointer_up(&mut viewer)
                         || crate::tools::pointer_up(&mut viewer)
                         || crate::edit::pointer_up(&mut viewer)
+                        || crate::caret::gesture_up(&mut viewer)
                     {
                         return;
                     }
@@ -497,8 +513,9 @@ pub fn attach(canvas: &web_sys::HtmlCanvasElement, viewer: Rc<RefCell<Viewer>>) 
                 // changed — and `pointercancel` is routine on a touchscreen.
                 if let Ok(mut viewer) = viewer.try_borrow_mut() {
                     crate::handles::pointer_cancel(&mut viewer);
-                        crate::tools::pointer_cancel(&mut viewer);
-                        crate::edit::pointer_cancel(&mut viewer);
+                    crate::tools::pointer_cancel(&mut viewer);
+                    crate::edit::pointer_cancel(&mut viewer);
+                    crate::caret::gesture_cancel(&mut viewer);
                 }
             },
         );

@@ -15,11 +15,34 @@
 //! once. This file is the state a gesture carries, the two hops into the document, and the
 //! draw call — nothing that could be tested without a browser.
 //!
-//! ⚠ **[`vellum_project::handle`] does not exist until the move happens.** `handle.rs` is
-//! still in `vellum-app` at the time of writing and this file does not compile until it is
-//! moved. The move is byte-for-byte free — see the report accompanying this file, and
-//! `vellum-app/src/lib.rs`'s existing `pub use vellum_project::{connector, project, theme};`
-//! for the shape it takes.
+//! # Connector ports and connector ends
+//!
+//! Two more round grips live here, because they are pressed in the same ladder and drawn in
+//! the same pass — `vellum_app::actions`' port and endpoint arms:
+//!
+//! - **Ports** — Miro's four blue dots, just outside the item under the pointer (or the lone
+//!   selected item, which is how a finger gets them: a touch has no hover). A drag from one
+//!   draws a connector that starts on *that* edge exactly ([`tools::add_connector`] with the
+//!   anchor pinned) and binds its far end to whatever it is released over.
+//! - **Ends** — a selected connector wears two round grips at its ends instead of resize
+//!   handles. A drag re-attaches the end to the item it is released over, or frees it over
+//!   bare board (`tools::wire::rebound`, tested).
+//!
+//! Both preview as the desktop's pending connector — a straight accent line with a blob at
+//! each end — and both commit one undo step at the release. The press order is the
+//! desktop's: the selected connector's ends, then a port, then the resize grips — so with a
+//! mouse a port wins where its target meets the rotate grip's (the top port is 16 pixels
+//! above it). A finger's targets are much wider, and there the port would swallow the
+//! rotate grip and the edge grips whole, so for a coarse pointer the **nearer** of a port
+//! and a grip wins instead.
+//!
+//! # Snapping
+//!
+//! A resize snaps like a move: the dragged edges align to the edges and centres of what is on
+//! screen, and land on the grid when *Snap to grid* is on — `tools::snapping::drag`, the
+//! desktop's `drag_to` order, applied to the **offset** before anything is previewed, so the
+//! preview and the commit read one corrected value. A rotation is never snapped (⇧ already
+//! steps it). ⌘ — Ctrl off a Mac — suspends both while held.
 //!
 //! # Nothing here can be tested, and what is done about it
 //!
@@ -94,9 +117,12 @@ use vellum_project::handle::{self, Group, Handle};
 use vellum_project::project::Projection;
 use vellum_project::theme::Theme;
 use vellum_render::{DrawList, QuadInstance, Rgba};
-use vellum_scene::{Camera, ItemId as SceneId, WorldPoint};
+use vellum_scene::{Camera, ItemId as SceneId, ScreenPoint, WorldPoint};
 
 use crate::edit::EditState;
+use crate::tools::snap::Guide;
+use crate::tools::snapping::{self, Context};
+use crate::tools::{self, Tool, wire};
 
 /// How thick a grip's outline is drawn, in **device** pixels.
 ///
@@ -161,6 +187,22 @@ impl Aim {
         };
         let capped = wanted.min((extent_device * REACH_FRACTION).max(precise));
         capped / zoom.max(f64::EPSILON)
+    }
+
+    /// The reach of a **round** grip — a port or a connector's end — in world units.
+    ///
+    /// `PORT_RADIUS + PORT_SLOP` device pixels for a mouse, the radius `handle::port_hit`
+    /// and `connector_grip_under` use; widened to the finger's target on a touchscreen, for
+    /// [`TOUCH_REACH_CSS`]'s reason. No fraction cap: a port sits outside its item and an end
+    /// sits on a line, so neither can swallow an item's movable core.
+    fn dot_reach(self, zoom: f64) -> f64 {
+        let precise = f64::from(handle::PORT_RADIUS + handle::PORT_SLOP);
+        let wanted = if self.coarse {
+            (TOUCH_REACH_CSS * self.device_ratio.max(1.0)).max(precise)
+        } else {
+            precise
+        };
+        wanted / zoom.max(f64::EPSILON)
     }
 }
 
@@ -242,11 +284,10 @@ impl Offer {
 ///   selection changes on every pointer move, so the grips would flicker across the board.
 /// - **A locked item gets no grips.** A resize is the one gesture that would otherwise still
 ///   reach one, because grips are hit-tested before the scene is asked anything at all.
-/// - **A connector gets no grips.** Its box is derived from its bindings rather than chosen,
-///   so eight resize grips on it are eight grips that move nothing a user can see, and a
-///   rotate grip turns the line without turning what it joins. The desktop offers two round
-///   end grips instead; this client draws none, so it must also *answer* none — a press path
-///   that resized an invisible rectangle is worse than a missing feature.
+/// - **A connector gets no resize grips.** Its box is derived from its bindings rather than
+///   chosen, so eight resize grips on it are eight grips that move nothing a user can see,
+///   and a rotate grip turns the line without turning what it joins. It gets the desktop's
+///   two round **end** grips instead ([`connector_grips`]), which re-attach it.
 /// - **Fewer than two unlocked members** in a multi-selection: there is no group box to
 ///   transform against. The desktop applies the same floor.
 #[must_use]
@@ -291,13 +332,111 @@ pub fn offer(edit: &EditState, projection: &Projection) -> Offer {
 ///
 /// `total_cmp` rather than `partial_cmp().unwrap()`: a `NaN` extent out of a corrupt document
 /// is a dead tab under `panic = "abort"`, and this orders rather than refuses.
-fn nearest(places: &[(Handle, WorldPoint)], at: WorldPoint, reach: f64) -> Option<Handle> {
+fn nearest(places: &[(Handle, WorldPoint)], at: WorldPoint, reach: f64) -> Option<(Handle, f64)> {
     places
         .iter()
         .map(|(grip, place)| (*grip, (place.x - at.x).hypot(place.y - at.y)))
         .filter(|(_, distance)| *distance <= reach)
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(grip, _)| grip)
+}
+
+/// The item wearing the four ports this instant, if any. `ActiveState::ported_item`.
+///
+/// **The hovered item first, then a lone selection** — Miro's rule: the dots are an
+/// invitation, so they belong on what you are pointing at, and they stay on a selected item
+/// because it is the one you have most likely just placed. A finger has no hover, so on a
+/// touchscreen the selection is the only way in, which is what makes the gesture reachable
+/// there at all.
+///
+/// Refused — the desktop's four, plus editing being off: on a multi-selection (a connector
+/// binds to *one* item), on a connector, on a locked item, while any gesture is in flight,
+/// and while a create tool is armed (a press is about to place something, not join two).
+fn ported_item(
+    hovered: Option<SceneId>,
+    edit: &EditState,
+    projection: &Projection,
+    busy: bool,
+) -> Option<SceneId> {
+    if busy || !edit.enabled() || edit.is_dragging() {
+        return None;
+    }
+    if !matches!(tools::armed(), Tool::Select | Tool::Hand) {
+        return None;
+    }
+    let scene = hovered.or_else(|| match edit.selection() {
+        [only] => Some(*only),
+        _ => None,
+    })?;
+    let projected = projection.get(scene)?;
+    if projected.item.style.locked || matches!(projected.item.kind, ItemKind::Connector { .. }) {
+        return None;
+    }
+    Some(scene)
+}
+
+/// Which item the pointer is over, for the purpose of drawing ports.
+/// `ActiveState::ports_under_pointer`.
+///
+/// Recomputed every frame from the page's last pointer position, because the board pans and
+/// zooms under a still pointer — **while the pointer is over the board**. Over the chrome (or
+/// with no hovering pointer at all) the last answer is kept, as `run_chrome` keeps it on the
+/// desktop: reaching a selected item's dots from the selection bar floating above it crosses
+/// the bar, and dots that blinked out on the way would be dots nobody can use.
+///
+/// **Widened by the port ring**: a port sits `PORT_OFFSET` outside its item, so the item
+/// whose ports the pointer is on is an item the hit test has already stopped answering for —
+/// without this the dots vanish as you reach for them. Only for the item already wearing
+/// them, so open board does not light up a neighbour.
+///
+/// An item a frame has clipped out of sight is transparent here, as it is to every press.
+fn ports_under_pointer(
+    previous: Option<SceneId>,
+    camera: &Camera,
+    edit: &EditState,
+    projection: &Projection,
+) -> Option<SceneId> {
+    let Some((x, y)) = tools::pointer().over else { return previous };
+    let ratio = crate::input::ratio();
+    let world = camera.screen_to_world(ScreenPoint::new(x * ratio, y * ratio));
+    let hit = projection.scene().hit_test_where(world, |id| {
+        projection.get(id).is_some_and(|projected| {
+            !vellum_project::frame::clipped_by_frame(projected, projection)
+        })
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let scene = previous.or_else(|| match edit.selection() {
+        [only] => Some(*only),
+        _ => None,
+    })?;
+    let placement = projection.get(scene)?.item.placement;
+    handle::port_hit(&placement, world, camera.zoom()).map(|_| scene)
+}
+
+/// A selected connector's document id and where its start and end are drawn.
+type ConnectorGrips = (DocId, (f64, f64), (f64, f64));
+
+/// The selected connector's two ends, if exactly one unlocked connector is selected and
+/// editing is on. `ActiveState::connector_grips`.
+///
+/// From `vellum_project::connector::endpoints` — the resolution the router draws with, so a
+/// grip cannot sit where the line does not begin.
+fn connector_grips(edit: &EditState, projection: &Projection) -> Option<ConnectorGrips> {
+    if !edit.enabled() {
+        return None;
+    }
+    let [scene] = edit.selection() else { return None };
+    let projected = projection.get(*scene)?;
+    if projected.item.style.locked {
+        return None;
+    }
+    let (from, to) = vellum_project::connector::endpoints(
+        &projected.item.kind,
+        &projected.item.placement,
+        |id| projection.placement_of(id),
+    )?;
+    Some((projected.doc_id, from, to))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -339,12 +478,36 @@ struct Drag {
     /// ⇧ — snaps a rotation to `handle::SNAP_DEGREES`. Read live from the move event rather
     /// than latched at the press, so it can be pressed and released mid-gesture.
     snap: bool,
+    /// What *Align objects* and *Snap to grid* added to the travel at the last move, in world
+    /// units. Part of [`Drag::offset`], so the preview and the commit both include it.
+    correction: (f64, f64),
+    /// The guides that explain the correction, for the painter.
+    guides: Vec<Guide>,
 }
 
 impl Drag {
-    /// The whole travel since the press, in world units. Never an accumulated step.
+    /// The whole travel since the press, in world units — snapped. Never an accumulated step.
     fn offset(&self) -> (f64, f64) {
-        (self.at.x - self.press.x, self.at.y - self.press.y)
+        (self.at.x - self.press.x + self.correction.0, self.at.y - self.press.y + self.correction.1)
+    }
+
+    /// What the snap is told this drag is: which edges a resize moves; a rotation is never
+    /// snapped.
+    fn snap_kind(&self) -> snapping::Kind {
+        match self.mode {
+            Mode::Resize(grip) => snapping::Kind::Resize(grip.moving_edges()),
+            Mode::Rotate => snapping::Kind::Rotate,
+        }
+    }
+
+    /// Every member at a given travel, as one box — `drag_bounds`, the box both snaps judge.
+    fn bounds_at(&self, offset: (f64, f64)) -> Option<vellum_scene::WorldRect> {
+        let placements: Vec<Placement> = self
+            .items
+            .iter()
+            .map(|(_, _, original)| self.placement_with(original, offset, self.at))
+            .collect();
+        snapping::union(&placements)
     }
 
     /// Where one member ends up, given how far the gesture has travelled.
@@ -355,16 +518,27 @@ impl Drag {
     /// that a resize would have made them disagree the moment either was edited; every arm
     /// below is that function's arm, unchanged, and each is one call into the shared geometry.
     fn placement_of(&self, original: &Placement, pointer: WorldPoint) -> Placement {
+        self.placement_with(original, self.offset(), pointer)
+    }
+
+    /// [`Drag::placement_of`] at a given travel — the one body both it and the snap's
+    /// [`Drag::bounds_at`] run, so the box the snap judges is the box that is drawn.
+    fn placement_with(
+        &self,
+        original: &Placement,
+        offset: (f64, f64),
+        pointer: WorldPoint,
+    ) -> Placement {
         match self.mode {
             Mode::Resize(grip) => match self.group {
                 // A group scales uniformly about the corner opposite the one held; a single
                 // item resizes along its own axes. Different operations, so the group case is
                 // not a special case of the other.
                 Some((group, _)) => {
-                    let (factor, fixed) = handle::group_scale(&group, grip, self.offset());
+                    let (factor, fixed) = handle::group_scale(&group, grip, offset);
                     handle::scale_member(original, factor, fixed)
                 }
-                None => handle::resize(original, grip, self.offset(), self.lock_aspect),
+                None => handle::resize(original, grip, offset, self.lock_aspect),
             },
             Mode::Rotate => match self.group {
                 Some((group, from)) => {
@@ -427,10 +601,43 @@ impl Drag {
     }
 }
 
+/// A connector gesture begun on one of this layer's round grips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wire {
+    /// A drag from a port — `port_arm`: the item, and the anchor it will be bound at.
+    Port { doc: DocId, anchor: (f64, f64) },
+    /// One end of the selected connector being re-attached — `endpoint_arm`. `is_end` is
+    /// `true` for the end, `false` for the start.
+    End { doc: DocId, is_end: bool },
+}
+
+/// A [`Wire`] in flight: where it was pressed, where the pointer is, and the travel below
+/// which the release is a click.
+#[derive(Debug, Clone, Copy)]
+struct Wiring {
+    wire: Wire,
+    press: WorldPoint,
+    at: WorldPoint,
+    /// `tools::CONNECTOR_FLOOR_PIXELS` in world units, captured at the press for the click
+    /// floor's reason: a zoom mid-gesture must not change whether it was a click.
+    floor: f64,
+}
+
+impl Wiring {
+    fn travelled(&self) -> bool {
+        (self.at.x - self.press.x).hypot(self.at.y - self.press.y) >= self.floor
+    }
+}
+
 /// The grip gesture, if there is one. A field on `crate::Viewer`, beside `edit`.
 #[derive(Debug, Default)]
 pub struct Handles {
     drag: Option<Drag>,
+    /// A port drag or an end being re-attached.
+    wire: Option<Wiring>,
+    /// The item the pointer was over at the last painted frame, for the ports — the
+    /// desktop's `hovered_ports`. Written by [`push`] only.
+    hovered_ports: Option<SceneId>,
 }
 
 impl Handles {
@@ -476,6 +683,15 @@ impl Handles {
     /// arriving while one is still in flight means a release was lost — routine on a
     /// touchscreen — and starting a second on top of the first would leave the members
     /// previewed at a shape nothing puts back.
+    ///
+    /// # The order, which is the desktop's press order
+    ///
+    /// 1. **The selected connector's own two ends.** A bound end sits exactly where another
+    ///    item's port ring is, and "drag the end of the line I selected" is what the hand
+    ///    meant there.
+    /// 2. **A port, then a resize grip** — with a mouse. A finger's targets are wide enough
+    ///    for the top port to cover the rotate grip, so for a coarse pointer the nearer of
+    ///    the two wins instead (see the module header).
     pub fn press(
         &mut self,
         at: WorldPoint,
@@ -488,12 +704,39 @@ impl Handles {
         if !edit.enabled() {
             return false;
         }
-        let offered = offer(edit, projection);
-        if offered.is_none() {
-            return false;
+        let floor = tools::CONNECTOR_FLOOR_PIXELS / zoom.max(f64::EPSILON);
+        let dot = aim.dot_reach(zoom);
+        if let Some((doc, from, to)) = connector_grips(edit, projection)
+            && let Some(is_end) = wire::grip_under(from, to, at, dot)
+        {
+            self.wire = Some(Wiring { wire: Wire::End { doc, is_end }, press: at, at, floor });
+            return true;
         }
-        let reach = aim.reach(zoom, offered.extent() * zoom);
-        let Some(grip) = nearest(&offered.positions(zoom), at, reach) else { return false };
+
+        let port = ported_item(self.hovered_ports, edit, projection, false)
+            .and_then(|scene| projection.get(scene))
+            .and_then(|projected| {
+                handle::ports(&projected.item.placement, zoom)
+                    .into_iter()
+                    .map(|(anchor, place)| (anchor, (place.x - at.x).hypot(place.y - at.y)))
+                    .filter(|(_, distance)| *distance <= dot)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(anchor, distance)| (projected.doc_id, anchor, distance))
+            });
+        let offered = offer(edit, projection);
+        let grip = if offered.is_none() {
+            None
+        } else {
+            let reach = aim.reach(zoom, offered.extent() * zoom);
+            nearest(&offered.positions(zoom), at, reach)
+        };
+        if let Some((doc, anchor, to_port)) = port
+            && (!aim.coarse || grip.is_none_or(|(_, to_grip)| to_port <= to_grip))
+        {
+            self.wire = Some(Wiring { wire: Wire::Port { doc, anchor }, press: at, at, floor });
+            return true;
+        }
+        let Some((grip, _)) = grip else { return false };
 
         let items: Vec<(SceneId, DocId, Placement)> = edit
             .selection()
@@ -540,7 +783,17 @@ impl Handles {
         // either — a frame is a viewport over the board, so growing one reveals more rather
         // than magnifying what is on it.
         let mode = if grip.is_rotate() { Mode::Rotate } else { Mode::Resize(grip) };
-        self.drag = Some(Drag { mode, items, group, lock_aspect, press: at, at, snap: false });
+        self.drag = Some(Drag {
+            mode,
+            items,
+            group,
+            lock_aspect,
+            press: at,
+            at,
+            snap: false,
+            correction: (0.0, 0.0),
+            guides: Vec::new(),
+        });
         true
     }
 
@@ -551,12 +804,43 @@ impl Handles {
     /// released part way through a rotation, which is how every application that has it
     /// behaves. There is no equivalent on a touchscreen; that is a stated gap rather than a
     /// silent one.
-    pub fn drag_to(&mut self, at: WorldPoint, snap: bool, projection: &mut Projection) -> bool {
+    ///
+    /// `context` is what a resize snaps against (`tools::snap_context`, the members left
+    /// out); a rotation ignores it. The correction is worked out on the raw travel and
+    /// stored on the gesture, so [`Drag::offset`] — which the preview and the commit both
+    /// read — carries it.
+    pub fn drag_to(
+        &mut self,
+        at: WorldPoint,
+        snap: bool,
+        projection: &mut Projection,
+        context: &Context,
+    ) -> bool {
+        if let Some(wiring) = self.wire.as_mut() {
+            wiring.at = at;
+            return true;
+        }
         let Some(drag) = self.drag.as_mut() else { return false };
         drag.at = at;
         drag.snap = snap;
+        drag.correction = (0.0, 0.0);
+        let raw = drag.offset();
+        let (snapped, guides) = {
+            let held: &Drag = drag;
+            snapping::drag(held.snap_kind(), raw, |offset| held.bounds_at(offset), context)
+        };
+        drag.correction = (snapped.0 - raw.0, snapped.1 - raw.1);
+        drag.guides = guides;
         drag.preview(projection);
         true
+    }
+
+    /// The members a resize carries, for the snap to leave out — `None` unless a resize is
+    /// in flight (a rotation snaps to nothing, so it gathers nothing).
+    fn resizing(&self) -> Option<Vec<SceneId>> {
+        let drag = self.drag.as_ref()?;
+        matches!(drag.mode, Mode::Resize(_))
+            .then(|| drag.items.iter().map(|(scene, _, _)| *scene).collect())
     }
 
     /// The button came up. Answers the placements to write, or `None` when nothing was in
@@ -591,6 +875,9 @@ impl Handles {
     /// **give every way a gesture can end without a release a call to the function that
     /// closes it.** Idempotent, so calling it defensively costs nothing.
     pub fn cancel(&mut self, projection: &mut Projection) {
+        // A connector gesture previews nothing in the projection, so forgetting it is all
+        // there is to do — the desktop's `disarm_port`.
+        self.wire = None;
         let Some(drag) = self.drag.take() else { return };
         drag.restore(projection);
     }
@@ -605,9 +892,19 @@ impl Handles {
     /// this place for exactly this reason: a stale gesture cannot survive a single frame,
     /// whatever created it. Public so a caller that wants it sooner has it.
     pub fn settle(&mut self, edit: &EditState, projection: &mut Projection) {
-        if self.drag.is_some() && !edit.enabled() {
+        if (self.drag.is_some() || self.wire.is_some()) && !edit.enabled() {
             self.cancel(projection);
             return;
+        }
+        // A port drag from an item that has since gone is drawn from nowhere; an end drag on
+        // a connector that has gone re-attaches nothing. Either is dropped here.
+        if let Some(wiring) = self.wire {
+            let doc = match wiring.wire {
+                Wire::Port { doc, .. } | Wire::End { doc, .. } => doc,
+            };
+            if projection.scene_id(doc).is_none() {
+                self.wire = None;
+            }
         }
         // Written as a value out of the match rather than as an assignment inside it: the
         // borrow of `self.drag` has to have ended before the slot can be cleared, and saying
@@ -623,6 +920,40 @@ impl Handles {
             // Nothing to restore: every member it held has left the projection.
             self.drag = None;
         }
+    }
+
+    /// `0` idle, `1` a port drag, `2` an end being re-attached — for [`velm_handle_report`].
+    fn wire_code(&self) -> u8 {
+        match self.wire.map(|wiring| wiring.wire) {
+            None => 0,
+            Some(Wire::Port { .. }) => 1,
+            Some(Wire::End { .. }) => 2,
+        }
+    }
+
+    /// The connector being drawn or re-attached, as two world points: from the port (or the
+    /// end that is staying put) to the pointer. `ActiveState::pending_connector`.
+    ///
+    /// The port's anchor point is read from the projection every frame rather than captured,
+    /// so a board that moves under the drag (a sync) still draws the line from the dot.
+    fn pending(&self, projection: &Projection) -> Option<(WorldPoint, WorldPoint)> {
+        let wiring = self.wire?;
+        let from = match wiring.wire {
+            Wire::Port { doc, anchor } => projection
+                .placement_of(doc)
+                .map(|placement| vellum_project::connector::anchor_point(&placement, anchor)),
+            Wire::End { doc, is_end } => {
+                let projected = projection.get(projection.scene_id(doc)?)?;
+                vellum_project::connector::endpoints(
+                    &projected.item.kind,
+                    &projected.item.placement,
+                    |id| projection.placement_of(id),
+                )
+                .map(|(start, end)| if is_end { start } else { end })
+            }
+        };
+        let from = from.map_or(wiring.press, |(x, y)| WorldPoint::new(x, y));
+        Some((from, wiring.at))
     }
 
     /// `0` idle, `1` resizing, `2` rotating — for [`velm_handle_report`].
@@ -731,8 +1062,13 @@ pub fn pointer_down(viewer: &mut crate::Viewer, at: WorldPoint, aim: Aim) -> boo
 /// ⚠ Ask this **before** `crate::edit::pointer_move`, for the same reason and in the same
 /// order as the press.
 pub fn pointer_move(viewer: &mut crate::Viewer, at: WorldPoint, snap: bool) -> bool {
+    // Gathered only for a resize: a rotation and a connector gesture snap to nothing.
+    let context = match viewer.handles.resizing() {
+        Some(members) => tools::snap_context(viewer, &members),
+        None => Context::off(),
+    };
     let crate::Viewer { handles, projection, .. } = viewer;
-    handles.drag_to(at, snap, projection)
+    handles.drag_to(at, snap, projection, &context)
 }
 
 /// The pointer came up. Commits the transform, tells the push half, and answers whether a
@@ -751,6 +1087,10 @@ pub fn pointer_move(viewer: &mut crate::Viewer, at: WorldPoint, snap: bool) -> b
 /// `crate::edit::pointer_up` exactly as it does today. A failed commit still answers `true`:
 /// the gesture existed and was this module's to end.
 pub fn pointer_up(viewer: &mut crate::Viewer) -> bool {
+    if let Some(wiring) = viewer.handles.wire.take() {
+        finish_wire(viewer, wiring);
+        return true;
+    }
     let crate::Viewer { handles, board, projection, push, .. } = viewer;
     let Some(writes) = handles.release() else { return false };
     match commit(board, projection, &writes) {
@@ -776,6 +1116,105 @@ pub fn pointer_cancel(viewer: &mut crate::Viewer) {
     handles.cancel(projection);
 }
 
+/// Escape's first rung, for this layer: puts a resize or a rotation back and drops a
+/// connector gesture. Answers whether there was anything to stop.
+pub(crate) fn escape(viewer: &mut crate::Viewer) -> bool {
+    let crate::Viewer { handles, projection, .. } = viewer;
+    let busy = handles.drag.is_some() || handles.wire.is_some();
+    handles.cancel(projection);
+    busy
+}
+
+/// Writes a connector gesture at its release, and tells the page what happened.
+///
+/// - **A port drag** draws a connector from the port's anchor on its item — the point the
+///   preview drew from — to the release, the far end binding to whatever it lands on
+///   (`tools::add_connector`, the connector tool's own writer). The new connector is
+///   selected, as on the desktop.
+/// - **An end** is re-attached to the item it was released over, or freed over bare board,
+///   and the connector's box is rewritten round its new ends (`wire::rebound`) in one undo
+///   step. It stays selected.
+///
+/// ⚠ **A release that never left the click floor changes nothing** — two web-only guards,
+/// both recorded in `docs/embed/vf1.md`. The desktop treats a click on a port as a drag to
+/// the port itself, which draws a 40-pixel stub with a free end, and a click on an end grip
+/// as a drag to the click point, which re-anchors the end (or frees it, when the click lands
+/// on the outer half of the grip). A press that was never dragged asked for neither.
+fn finish_wire(viewer: &mut crate::Viewer, wiring: Wiring) {
+    if !viewer.edit.enabled() {
+        return;
+    }
+    match wiring.wire {
+        Wire::Port { doc, anchor } => {
+            if !wiring.travelled() {
+                tools::notify(wire::TOO_SHORT);
+                return;
+            }
+            let from = viewer.projection.placement_of(doc).map_or(wiring.press, |placement| {
+                let (x, y) = vellum_project::connector::anchor_point(&placement, anchor);
+                WorldPoint::new(x, y)
+            });
+            // The desktop's own floor, measured from the anchor: a drag that curled back
+            // onto the edge it left is not a connector either.
+            if (wiring.at.x - from.x).hypot(wiring.at.y - from.y) < wiring.floor {
+                tools::notify(wire::TOO_SHORT);
+                return;
+            }
+            let crate::Viewer { board, projection, edit, push, .. } = viewer;
+            match tools::add_connector(board, projection, from, wiring.at, Some((doc, anchor))) {
+                Ok((connector, bound)) => {
+                    if let Some(scene) = projection.scene_id(connector) {
+                        edit.select_only(scene);
+                    }
+                    edit.sync(projection);
+                    crate::edit::announce(push, board);
+                    tools::notify(wire::drawn_notice(bound));
+                }
+                Err(error) => log::error!("velm handles: drawing a connector: {error}"),
+            }
+        }
+        Wire::End { doc, is_end } => {
+            if !wiring.travelled() {
+                return;
+            }
+            let crate::Viewer { board, projection, edit, push, .. } = viewer;
+            // Everything read before the write, so a failed lookup cannot leave a
+            // half-re-attached connector — `rebind_connector`'s rule.
+            let Ok(item) = board.item(doc) else { return };
+            let ItemKind::Connector { start, end, .. } = &item.kind else { return };
+            let (start, end) = (*start, *end);
+            let view: &Projection = projection;
+            let Some(endpoints) =
+                vellum_project::connector::endpoints(&item.kind, &item.placement, |id| {
+                    view.placement_of(id)
+                })
+            else {
+                return;
+            };
+            let target = tools::connectable_under(view, wiring.at);
+            let (start, end, own) = wire::rebound(start, end, endpoints, is_end, wiring.at, target);
+            let mut kind = item.kind;
+            if let ItemKind::Connector { start: s, end: e, .. } = &mut kind {
+                *s = start;
+                *e = end;
+            }
+            let written = crate::edit::grouped(&mut *board, |board| {
+                board.set_kind(doc, kind).and_then(|()| board.set_placement(doc, own))
+            });
+            crate::edit::resettle(board, projection);
+            edit.sync(projection);
+            match written {
+                Ok(Ok(())) => {
+                    crate::edit::announce(push, board);
+                    tools::notify(wire::rebound_notice(target.is_some()));
+                }
+                Ok(Err(error)) => log::error!("velm handles: moving the connector's end: {error}"),
+                Err(error) => log::error!("velm handles: {error}"),
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // What the painter draws.
 // ---------------------------------------------------------------------------------------
@@ -791,7 +1230,13 @@ pub fn pointer_cancel(viewer: &mut crate::Viewer) {
 ///
 /// `&mut Handles` and `&mut Projection` because this is where a stale gesture is settled —
 /// see [`Handles::settle`] for why that belongs on the way to the painter rather than at four
-/// call sites that would each have to remember.
+/// call sites that would each have to remember — and where the hovered item is worked out
+/// for the ports, once per frame, because the board can move under a still pointer.
+///
+/// Also drawn here, before the grips: the **alignment guides** of a move (`edit.rs`) or a
+/// resize, the **ports**, a selected connector's **end grips**, and the **pending
+/// connector** of a port or end drag. The placing tools draw their own guides
+/// (`tools::push_preview`).
 pub fn push(
     list: &mut DrawList,
     board_view: u32,
@@ -802,17 +1247,41 @@ pub fn push(
     projection: &mut Projection,
 ) {
     handles.settle(edit, projection);
-    let offered = handles.offer_now(edit, projection);
-    if offered.is_none() {
-        return;
-    }
     let zoom = camera.zoom();
     if !zoom.is_finite() || zoom <= 0.0 {
         return;
     }
+    list.use_view(board_view);
+
+    tools::push_guides(list, camera, theme, edit.guides());
+    if let Some(drag) = handles.drag.as_ref() {
+        tools::push_guides(list, camera, theme, &drag.guides);
+    }
+
+    handles.hovered_ports = ports_under_pointer(handles.hovered_ports, camera, edit, projection);
+    let busy = handles.drag.is_some() || handles.wire.is_some();
+    if let Some(projected) = ported_item(handles.hovered_ports, edit, projection, busy)
+        .and_then(|scene| projection.get(scene))
+    {
+        for (_, at) in handle::ports(&projected.item.placement, zoom) {
+            tools::push_dot(list, camera, theme, at);
+        }
+    }
+    if let Some((_, from, to)) = connector_grips(edit, projection) {
+        for (x, y) in [from, to] {
+            tools::push_dot(list, camera, theme, WorldPoint::new(x, y));
+        }
+    }
+    if let Some((from, to)) = handles.pending(projection) {
+        tools::push_wire(list, camera, theme, from, to);
+    }
+
+    let offered = handles.offer_now(edit, projection);
+    if offered.is_none() {
+        return;
+    }
     let side = f64::from(handle::HANDLE_SIZE) / zoom;
     let border = (HANDLE_BORDER / zoom) as f32;
-    list.use_view(board_view);
 
     // The group's own outline first, so it sits behind its grips. Each member already draws
     // its own ring; this is the box the grips act on, which is not the same thing and is
@@ -902,28 +1371,73 @@ fn viewer() -> Option<Rc<RefCell<crate::Viewer>>> {
 /// downstream of everything that can go wrong between the browser and the handler, and stays
 /// green on a build where the listener was never attached.
 ///
-/// `offered mode carried group`, space separated so a fixture that splits on whitespace
-/// cannot be broken by a change of punctuation:
+/// `offered mode carried group ports wire`, space separated so a fixture that splits on
+/// whitespace cannot be broken by a change of punctuation:
 ///
-/// - `offered` — how many grips are on screen. **9** for a lone item, **5** for a
-///   multi-selection, **0** for neither. A fixture asserting `5` is asserting the
-///   no-edge-handles rule, which is the restriction most likely to be lost by a later edit.
+/// - `offered` — how many resize and rotate grips are on screen. **9** for a lone item,
+///   **5** for a multi-selection, **0** for neither (and for a connector, which has end
+///   grips instead). A fixture asserting `5` is asserting the no-edge-handles rule, which is
+///   the restriction most likely to be lost by a later edit.
 /// - `mode` — `0` idle, `1` resizing, `2` rotating.
 /// - `carried` — how many members a live gesture will write.
 /// - `group` — `1` when the grips belong to a shared box.
+/// - `ports` — `4` when an item is wearing its connector ports, `0` otherwise.
+/// - `wire` — `0` idle, `1` a connector being drawn from a port, `2` an end being moved.
 #[wasm_bindgen]
 pub fn velm_handle_report() -> String {
-    let idle = "0 0 0 0".to_owned();
+    let idle = "0 0 0 0 0 0".to_owned();
     let Some(held) = viewer() else { return idle };
     let Ok(viewer) = held.try_borrow() else { return idle };
     let offered = viewer.handles.offer_now(&viewer.edit, &viewer.projection);
+    let busy = viewer.handles.drag.is_some() || viewer.handles.wire.is_some();
+    let ports = ported_item(viewer.handles.hovered_ports, &viewer.edit, &viewer.projection, busy)
+        .map_or(0, |_| 4);
     format!(
-        "{} {} {} {}",
+        "{} {} {} {} {} {}",
         offered.positions(viewer.camera.zoom()).len(),
         viewer.handles.mode_code(),
         viewer.handles.carried(),
         u8::from(offered.is_group()),
+        ports,
+        viewer.handles.wire_code(),
     )
+}
+
+/// Where the round grips are, in **physical** screen pixels — the ports of the item wearing
+/// them (`top right bottom left`) and a selected connector's two ends (`start end`):
+/// `top:x:y right:x:y … start:x:y end:x:y`, or the empty string when none is drawn.
+///
+/// [`velm_handle_points`]' reason, for the other grips: a fixture aims at a port by asking
+/// where it is, never by re-deriving `PORT_OFFSET` in JavaScript.
+#[wasm_bindgen]
+pub fn velm_port_points() -> String {
+    let Some(held) = viewer() else { return String::new() };
+    let Ok(viewer) = held.try_borrow() else { return String::new() };
+    let zoom = viewer.camera.zoom();
+    let busy = viewer.handles.drag.is_some() || viewer.handles.wire.is_some();
+    let mut points: Vec<String> = Vec::new();
+    if let Some(projected) =
+        ported_item(viewer.handles.hovered_ports, &viewer.edit, &viewer.projection, busy)
+            .and_then(|scene| viewer.projection.get(scene))
+    {
+        for (anchor, at) in handle::ports(&projected.item.placement, zoom) {
+            let name = match anchor {
+                a if a == vellum_doc::ConnectorEnd::TOP => "top",
+                a if a == vellum_doc::ConnectorEnd::RIGHT => "right",
+                a if a == vellum_doc::ConnectorEnd::BOTTOM => "bottom",
+                _ => "left",
+            };
+            let screen = viewer.camera.world_to_screen(at);
+            points.push(format!("{name}:{:.1}:{:.1}", screen.x, screen.y));
+        }
+    }
+    if let Some((_, from, to)) = connector_grips(&viewer.edit, &viewer.projection) {
+        for (name, (x, y)) in [("start", from), ("end", to)] {
+            let screen = viewer.camera.world_to_screen(WorldPoint::new(x, y));
+            points.push(format!("{name}:{:.1}:{:.1}", screen.x, screen.y));
+        }
+    }
+    points.join(" ")
 }
 
 /// Where every offered grip is, in **physical** screen pixels: `Name:x:y Name:x:y …`, or the

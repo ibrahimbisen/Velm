@@ -627,8 +627,10 @@ pub(crate) fn merge(viewer: &mut Viewer, updates: &[Vec<u8>]) -> Result<usize, S
     // merge that stopped at `rebuild` would leave a board whose background had been changed
     // elsewhere drawing the old colour until the tab was reloaded.
     let background = viewer.board.background();
-    viewer.clear =
-        crate::board::clear_colour(&background, vellum_project::theme::Theme::LIGHT.canvas);
+    // `crate::clear_for`, the one rule for what a board clears to in the current theme — the
+    // same function `boot` and every frame use, so a merged background and a theme switch
+    // cannot disagree about the colour.
+    viewer.clear = crate::clear_for(&background);
     viewer.background = background;
 
     // ⚠ **The camera is deliberately not touched.** `boot` fits the board on open; refitting
