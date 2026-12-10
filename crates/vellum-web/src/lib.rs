@@ -88,6 +88,9 @@ mod clip;
 mod download;
 mod edit;
 mod find;
+// QA-12: an export's words, before it is written (faces asked for and waited on, a PDF's
+// pictured lines). Pure, so `tests/export_glyphs.rs` builds it natively.
+mod glyphs;
 mod live;
 mod push;
 mod style;

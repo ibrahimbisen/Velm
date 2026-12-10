@@ -44,12 +44,15 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
+use vellum_doc::ItemKind;
 use vellum_io::tiles::{self, Limit, Plan};
-use vellum_render::{ImageSource, Rgba, TextureId};
+use vellum_render::{DrawList, ImageSource, Rgba, TextureId, View};
 use vellum_scene::{ItemId as SceneId, WorldRect};
+use vellum_text::StyledText;
 
 use super::paint::{self, Sheet};
 use super::{BUSY, refusal};
+use crate::glyphs::Needs;
 use crate::theme_mode;
 
 /// A tile's side, in pixels.
@@ -373,6 +376,168 @@ pub fn velm_raster_end() {
     for (_, (id, _)) in job.uploaded.drain() {
         viewer.renderer.textures_mut().remove(id);
     }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GlyphOptions {
+    /// `"board"` or `"selection"`, as the export's own.
+    scope: String,
+    /// `"png"`, `"svg"` or `"pdf"`: which words the export sets, and how.
+    format: String,
+    /// Ask for the faces the words need (`true`), or look at what is here (`false`).
+    ask: bool,
+}
+
+/// What an export's words need from the machine's fonts, before it is written (QA-12).
+///
+/// `options` is `{"scope","format","ask"}`. The walk is the export's own, over its **whole**
+/// scope, not over what is on screen: for a PNG, `paint`'s — every widget laid out afresh
+/// through `text.shaper()` (a table's cells, a mind map's nodes, a kanban's cards, a chart's
+/// categories and series, which it measures and nothing draws), each widget label, card block
+/// and item's words; for an SVG or a PDF, `BoardExport::shape_text_with`'s — every item's words
+/// but a frame's title, as runs and, for a PDF's pictured lines (`crate::glyphs`), plain.
+///
+/// - With `ask`, every face those words need and no face here has is asked for, as the canvas
+///   asks (`web/fonts.js` takes the requests). `web/export.js` then waits for the font loop to
+///   settle before it draws.
+/// - Without, nothing is asked: the answer's `boxes` are the characters that would still come
+///   out as NO GLYPH boxes — no face here maps them — read in their own words.
+///
+/// Answers `{"ok":true,"texts","wanted","asked","boxes"}`: `wanted` the characters some block
+/// lacks the desktop's face for (`""` for a board of Latin words: nothing to wait for), `asked`
+/// whether a request went out that had not before. Or `{"ok":false,"error"}`, `"busy"` while a
+/// frame holds the board.
+#[wasm_bindgen]
+pub fn velm_export_glyphs(options: &str) -> String {
+    let options: GlyphOptions = match serde_json::from_str(options) {
+        Ok(options) => options,
+        Err(error) => return refusal(&format!("The export options could not be read: {error}")),
+    };
+    let vector = match options.format.as_str() {
+        "" | "png" => false,
+        "svg" | "pdf" => true,
+        other => return refusal(&format!("“{other}” is not a format this export knows.")),
+    };
+    let Some(held) = crate::edit::viewer() else {
+        return refusal("The board is not open yet.");
+    };
+    let Ok(mut viewer) = held.try_borrow_mut() else {
+        return refusal(BUSY);
+    };
+    let members = match super::vector::members(&viewer, &options.scope) {
+        Ok(members) => members,
+        Err(error) => return refusal(&error),
+    };
+    let needs = if vector {
+        vector_needs(&mut viewer, members.as_ref(), options.format == "pdf", options.ask)
+    } else {
+        picture_needs(&mut viewer, members.as_ref(), options.ask)
+    };
+    serde_json::json!({
+        "ok": true,
+        "texts": needs.texts,
+        "wanted": needs.wanted_chars(),
+        "asked": needs.asked,
+        "boxes": needs.box_chars(),
+    })
+    .to_string()
+}
+
+/// The words a PNG of `members` draws or measures: [`paint`]'s two loops, over every member
+/// rather than one tile's. ⚠ The same arms as `paint`'s, which mirrors `Viewer::frame`: a new
+/// source of words there is a new line here.
+fn picture_needs(
+    viewer: &mut crate::Viewer,
+    members: Option<&HashSet<SceneId>>,
+    ask: bool,
+) -> Needs {
+    let palette = theme_mode::theme();
+    let crate::Viewer { projection, text, widgets, camera, .. } = viewer;
+    // Layout does not depend on it (`WidgetLayer::push` draws with it, and that is discarded).
+    let camera = &*camera;
+    let mut ids: Vec<SceneId> = projection
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| members.is_none_or(|members| members.contains(id)))
+        .collect();
+    ids.sort_unstable();
+    if ask {
+        // Every widget measured afresh, so each label asks — a cached layout measured while a
+        // request for its face failed would never ask again. The screen lays its own out again
+        // on the next frame, as it does when a face arrives.
+        widgets.retain_visible(&[]);
+    }
+    // `push` draws as it lays out; what it draws here is thrown away.
+    let mut scratch = DrawList::new();
+    let board = scratch.view(View::board(camera));
+    scratch.use_view(board);
+    let check = !ask;
+    let mut needs = Needs::default();
+    for id in ids {
+        let Some(projected) = projection.get(id) else { continue };
+        if vellum_project::frame::clipped_by_frame(projected, projection) {
+            continue;
+        }
+        let kind = &projected.item.kind;
+        if matches!(
+            kind,
+            ItemKind::Table { .. } | ItemKind::Chart { .. } | ItemKind::MindMap { .. } | ItemKind::Kanban { .. }
+        ) {
+            // Measures every label with `text.shaper()`, which asks for its faces.
+            widgets.push(&mut scratch, camera, id, projection, &palette, text.shaper());
+            for label in widgets.text_slots(id, projection, &palette) {
+                text.export_needs(&mut needs, &label.text, ask, check);
+            }
+            if matches!(kind, ItemKind::Chart { .. }) {
+                // Measured and never drawn (`WidgetLayer::text_slots`): a chart's marks are
+                // placed around its words' widths, so their faces are asked for and waited on,
+                // but no box of theirs is in any picture, so none is counted.
+                for word in vellum_project::words::of(kind) {
+                    text.export_needs(&mut needs, &StyledText::plain(word), ask, false);
+                }
+            }
+        }
+        for block in crate::card::blocks(projected, palette.text, palette.text_muted) {
+            text.export_needs(&mut needs, &block.text, ask, check);
+        }
+        if let Some(styled) = kind.text()
+            && crate::layout::text_slot(projected, palette.text, palette.text_muted).is_some()
+        {
+            text.export_needs(&mut needs, &vellum_project::runs::convert(styled), ask, check);
+        }
+    }
+    needs
+}
+
+/// The words an SVG or a PDF of `members` sets: `BoardExport::shape_text_with`'s, every item's
+/// but a frame's title (the SVG names its family and the viewer sets it), as runs; and for a
+/// `pdf`, plain too, as its pictured lines are drawn (`crate::glyphs::lay_line`: one regular
+/// span a line, `vellum-project`'s `shaped_block`).
+fn vector_needs(
+    viewer: &mut crate::Viewer,
+    members: Option<&HashSet<SceneId>>,
+    pdf: bool,
+    ask: bool,
+) -> Needs {
+    let crate::Viewer { projection, text, .. } = viewer;
+    let mut items: Vec<(SceneId, &vellum_doc::StyledText)> = projection
+        .iter()
+        .filter(|(id, _)| members.is_none_or(|members| members.contains(*id)))
+        .filter(|(_, projected)| !matches!(projected.item.kind, ItemKind::Frame { .. }))
+        .filter_map(|(id, projected)| Some((*id, projected.item.kind.text()?)))
+        .filter(|(_, words)| !words.is_empty())
+        .collect();
+    items.sort_unstable_by_key(|(id, _)| *id);
+    let check = !ask;
+    let mut needs = Needs::default();
+    for (_, words) in items {
+        text.export_needs(&mut needs, &vellum_project::runs::convert(words), ask, check);
+        if pdf {
+            text.export_needs(&mut needs, &StyledText::plain(words.to_plain()), ask, check);
+        }
+    }
+    needs
 }
 
 /// The union of the members' bounds — a selection's extent.

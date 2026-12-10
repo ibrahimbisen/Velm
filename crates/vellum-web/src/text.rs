@@ -321,6 +321,26 @@ impl TextLayer {
         Ok(added)
     }
 
+    /// Looks at one block of an export's words (QA-12, [`crate::glyphs`]): when `ask`, asks for
+    /// the faces they need, as [`Self::queue`] does for a block it shapes; when `check`, records
+    /// which characters would still come out as NO GLYPH boxes.
+    pub(crate) fn export_needs(
+        &mut self,
+        needs: &mut crate::glyphs::Needs,
+        text: &StyledText,
+        ask: bool,
+        check: bool,
+    ) {
+        let fonts = if ask { Some(&mut self.fonts) } else { None };
+        needs.add(&mut self.engine, fonts, text, check);
+    }
+
+    /// Drops the glyph pictures an export drew at sizes of its own (a PDF's pictured lines). The
+    /// screen's atlas keeps what it holds; a glyph it lacks is rasterised again when asked.
+    pub(crate) fn forget_export_bitmaps(&mut self) {
+        self.engine.forget_glyph_bitmaps();
+    }
+
     /// The shaper itself, for a layer that has to *measure* before it can lay anything out.
     ///
     /// ⚠ Handed out rather than duplicated, and that is the point. A mind map's geometry comes

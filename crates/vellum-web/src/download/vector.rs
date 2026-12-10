@@ -29,6 +29,16 @@
 //! character past U+00FF is written as `?`. A Turkish or Greek board comes out as question marks.
 //! [`velm_export_info`] says when a scope holds such text (`wide_text`), and the dialog then
 //! embeds Inter — the bundle, `BundledFonts` — which the writer already supports.
+//!
+//! # Words no PDF font here can set, and words whose face has not come yet (QA-12)
+//!
+//! Inter has no Arabic, Hebrew, CJK, Thai, Devanagari or emoji, and the writer sets a line
+//! character by character, unshaped. So a PDF line the writer cannot set in its font is drawn
+//! as a picture by the tab's own engine, where the writer would have set it
+//! (`crate::glyphs::Pictured`): no box and no `?` in the file. And the faces those words need
+//! come from velmd only when asked for: `web/export.js` asks first (`velm_export_glyphs`, in
+//! `raster.rs`) and waits for them before calling [`velm_export_file`], so an SVG's and a
+//! PDF's lines break and fit with the faces they will be read in.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -49,6 +59,18 @@ thread_local! {
     static PICTURES: RefCell<HashMap<String, ImageData>> = RefCell::new(HashMap::new());
     /// Why the last [`velm_export_file`] produced nothing.
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
+    /// What the last PDF drew as pictures: `(lines, NO GLYPHs among them)`.
+    static LAST_PICTURED: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
+}
+
+/// What the last [`velm_export_file`] of a PDF drew itself (QA-12): `{"lines","boxes"}`, the
+/// lines its writer could not set and the tab's engine drew as pictures, and the NO GLYPH boxes
+/// among them (characters no face here maps). Zeros before any PDF. For a test harness and a
+/// bug report: what a person is told comes from `velm_export_glyphs`, before the file is written.
+#[wasm_bindgen]
+pub fn velm_export_report() -> String {
+    let (lines, boxes) = LAST_PICTURED.with(|last| *last.borrow());
+    serde_json::json!({ "lines": lines, "boxes": boxes }).to_string()
 }
 
 /// The scene ids an export covers: `None` for the whole board, or the selection and everything
@@ -316,9 +338,10 @@ fn write_file(options: &str) -> Result<Vec<u8>, String> {
                 // ⚠ `shape_text_with(.., runs::params_for)`, never `shape_text`: a tab's font
                 // database is the bundle, so the bundled family is forced — trap 10's guard.
                 source.shape_text_with(text.engine_mut(), vellum_project::runs::params_for);
-                let scene = vellum_export::Scene::collect(&source, &export_scope(members.as_ref()))
-                    .map_err(|error| sentence(&error))?;
                 if options.format == "svg" {
+                    let scene =
+                        vellum_export::Scene::collect(&source, &export_scope(members.as_ref()))
+                            .map_err(|error| sentence(&error))?;
                     let svg = vellum_export::svg::SvgOptions {
                         background,
                         ..Default::default()
@@ -333,6 +356,34 @@ fn write_file(options: &str) -> Result<Vec<u8>, String> {
                         background,
                         ..vellum_export::pdf::PdfOptions::new()
                     };
+                    // The lines the writer cannot set in its font, drawn by this tab's engine
+                    // where they go (QA-12): no NO GLYPH box and no `?` in the file.
+                    let page = pdf.page;
+                    let only: Option<HashSet<vellum_export::ItemId>> = members
+                        .as_ref()
+                        .map(|members| members.iter().map(|id| vellum_export::ItemId(*id)).collect());
+                    let pictured = crate::glyphs::Pictured::new(
+                        &source,
+                        text.engine_mut(),
+                        only.as_ref(),
+                        |frame| points_per_unit(page, frame),
+                    );
+                    text.forget_export_bitmaps();
+                    LAST_PICTURED.with(|last| *last.borrow_mut() = (pictured.lines, pictured.boxes));
+                    if pictured.lines > 0 {
+                        log::info!(
+                            "velm pdf: {} line(s) drawn as pictures, {} NO GLYPH(s) among them",
+                            pictured.lines,
+                            pictured.boxes
+                        );
+                    }
+                    // A selection names its items by id, so it names their pictures too.
+                    let mut scope = export_scope(members.as_ref());
+                    if let (Scope::Selection(ids), Some(only)) = (&mut scope, only.as_ref()) {
+                        ids.extend(pictured.pictures_of(only));
+                    }
+                    let scene = vellum_export::Scene::collect(&pictured, &scope)
+                        .map_err(|error| sentence(&error))?;
                     vellum_export::pdf::write(&scene, &pdf).map_err(|error| sentence(&error))
                 }
             })
@@ -351,6 +402,18 @@ fn export_scope(members: Option<&HashSet<SceneId>>) -> Scope {
             ids.sort_unstable();
             Scope::selection(ids.into_iter().map(vellum_export::ItemId))
         }
+    }
+}
+
+/// Points per board unit on the page a frame `frame` becomes: `vellum_export::pdf`'s `PageMap`
+/// rule, which a pictured line is drawn sharp enough for (`crate::glyphs::picture_scale`).
+fn points_per_unit(page: vellum_export::pdf::PageSize, frame: vellum_export::Rect) -> f64 {
+    match page {
+        vellum_export::pdf::PageSize::FitLongestSide(points) => {
+            let longest = frame.width.max(frame.height);
+            if longest > 0.0 { points / longest } else { 1.0 }
+        }
+        vellum_export::pdf::PageSize::Fixed { points_per_unit } => points_per_unit.max(f64::EPSILON),
     }
 }
 
