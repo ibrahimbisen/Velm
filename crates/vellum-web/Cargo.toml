@@ -94,4 +94,7 @@ features = [
   # `Window::navigator()` -> `sendBeacon`, the only fire-and-forget that survives a tab
   # being closed. It is how an unacknowledged edit gets one last chance to reach the server.
   "Navigator",
+  # `text.rs`'s `CanvasDrawer` (QA-4): colour emoji drawn by the browser in its own emoji face
+  # with a 2D canvas, measured and read back for the glyph atlas.
+  "CanvasRenderingContext2d", "TextMetrics",
 ]

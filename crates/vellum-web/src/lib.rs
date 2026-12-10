@@ -104,10 +104,15 @@ mod text;
 /// rather than dead code until each one does. Pure: `tests/theme_mode.rs` runs it natively.
 pub mod theme_mode;
 mod tools;
+/// VP-ARRANGE's Arrange menu, Zoom to selection and the clipboard between board tabs
+/// (`web/arrange.js`), over `vellum_project::arrange`.
+mod arrange;
 /// Zoom as a person reads it and a fit clear of the islands. Pure: `tests/view.rs` runs it.
 mod view;
 /// Auto-fitted text keeps its words whole. Pure: `tests/words.rs` runs it.
 mod words;
+/// VP-VIEW's minimap, camera moves, presentation and version exports (`web/board-extras.js`).
+mod navigate;
 
 /// Everything a frame needs, once startup has resolved.
 struct Viewer {
@@ -805,6 +810,83 @@ pub fn view_report() -> String {
                     "inset": FIT_INSET.with(std::cell::Cell::get),
                 })
                 .to_string()
+            }
+            Err(_) => "busy".to_owned(),
+        },
+        None => "none".to_owned(),
+    })
+}
+
+/// What this tab's words need and no face in it maps (QA-4), as JSON for `web/fonts.js`:
+/// `[{"chars":"…","bold":false}]`. Each character is asked for once per weight for the life
+/// of the tab, at most 256 to a request (`vellum_text::FallbackRequests`). A Latin board's
+/// answer is always `[]`. Also `[]` before boot and while a frame holds the viewer; what is
+/// queued then is still queued at the next call.
+#[wasm_bindgen]
+pub fn velm_font_wants() -> String {
+    with_viewer(String::from("[]"), |viewer| {
+        let wants: Vec<serde_json::Value> = viewer
+            .text
+            .font_wants()
+            .into_iter()
+            .map(|want| serde_json::json!({ "chars": want.chars, "bold": want.bold }))
+            .collect();
+        serde_json::Value::Array(wants).to_string()
+    })
+}
+
+/// Whether to fetch the face velmd listed as `id`: `true` the first time it is named, `false`
+/// once it is loaded or on its way.
+#[wasm_bindgen]
+pub fn velm_font_claim(id: &str) -> bool {
+    with_viewer(false, |viewer| viewer.text.claim_face(id))
+}
+
+/// Loads a face's file from `GET /api/v1/fonts/{id}`. `drawn` is the list's flag for it: a
+/// colour face sent as metrics, whose glyphs the page's canvas draws. On success every shaped
+/// block, fitted size and widget is dropped, because they were shaped without the face, and
+/// the next frame lays them out again. Answers whether the face loaded; the reason for a
+/// `false` is in the log.
+#[wasm_bindgen]
+pub fn velm_font_add(bytes: Vec<u8>, drawn: bool) -> bool {
+    with_viewer(false, |viewer| match viewer.text.add_face(bytes, drawn) {
+        Ok(_) => {
+            // Tables, mind maps and kanban keep their own shaped words.
+            viewer.widgets.retain_visible(&[]);
+            true
+        }
+        Err(why) => {
+            log::warn!("velm fonts: a face from velmd would not load: {why}");
+            false
+        }
+    })
+}
+
+/// A list request that failed (velmd restarting, a network error): its characters may be
+/// noted, and asked for, again.
+#[wasm_bindgen]
+pub fn velm_font_failed(chars: &str, bold: bool) {
+    with_viewer((), |viewer| {
+        viewer.text.retry_fonts(&vellum_text::FontWant { chars: chars.to_owned(), bold });
+    });
+}
+
+/// A face whose download failed: it may be claimed again.
+#[wasm_bindgen]
+pub fn velm_font_release(id: &str) {
+    with_viewer((), |viewer| viewer.text.release_face(id));
+}
+
+/// For a test harness: `{"blocks": n, "missing": m}`, the blocks shaped now and how many of
+/// them still hold a NO GLYPH (a character no face here maps). `"none"` before boot,
+/// `"busy"` while a frame holds the viewer. Reads only.
+#[wasm_bindgen]
+pub fn velm_font_report() -> String {
+    VIEWER.with(|slot| match slot.borrow().as_ref() {
+        Some(viewer) => match viewer.try_borrow() {
+            Ok(viewer) => {
+                let (blocks, missing) = viewer.text.glyph_report();
+                serde_json::json!({ "blocks": blocks, "missing": missing }).to_string()
             }
             Err(_) => "busy".to_owned(),
         },

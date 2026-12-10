@@ -26,17 +26,35 @@
 //!
 //! # Fonts
 //!
-//! Inter only, from [`vellum_text::BUNDLED_FONTS`], which are `include_bytes!`'d into the
-//! binary. That is not a limitation of the port so much as the honest state of the web:
-//! `fontdb`'s system scan compiles out to a no-op on wasm, so a board asking for a named
-//! family it does not carry gets Inter. Native has the same gap for any family the machine
-//! lacks (trap 10); the browser just has it for *every* family.
+//! Inter, from [`vellum_text::BUNDLED_FONTS`], which are `include_bytes!`'d into the binary,
+//! and then whatever the board's words need that Inter lacks, **from the machine's own fonts**
+//! (QA-4). `fontdb`'s system scan compiles out to a no-op on wasm, so the tab cannot see the
+//! fonts the desktop draws Arabic, Hebrew, CJK, Thai, Devanagari and emoji with. velmd runs
+//! on that machine and can, so it serves them, one face at a time and only when a board has
+//! the script (`vellum_text::fallback` has the whole exchange):
+//!
+//! 1. Every block shaped here is noted ([`FallbackRequests::note`]): what its characters need
+//!    that no face in the engine maps, once per character and weight. A Latin block costs one
+//!    pass over its characters.
+//! 2. `web/fonts.js` takes the requests (`velm_font_wants`), asks velmd which faces draw
+//!    them, fetches each new face once (`velm_font_claim`) and hands its bytes back
+//!    (`velm_font_add` → [`TextLayer::add_face`]).
+//! 3. Every block shaped before the face arrived was shaped without it, so the shaped blocks
+//!    and the auto-fitted sizes are dropped; the next frame lays them out again.
+//!
+//! A colour face (Apple Color Emoji, Segoe UI Emoji) arrives as **metrics only** (0.62 MB of
+//! the 192 MB file): the engine shapes with it as the desktop does, and the browser draws each
+//! glyph from its words with a 2D canvas, the face the browser itself draws emoji with
+//! ([`CanvasDrawer`], `vellum_text::drawn`). A family the board names and the machine has is
+//! still Inter here, as natively for a family the machine lacks (trap 10).
 
 use std::collections::HashMap;
 
 use vellum_render::{DrawList, GlyphAtlas, Rgba};
 use vellum_scene::ItemId as SceneId;
-use vellum_text::{GlyphImage, GlyphKey, Layout, LayoutParams, StyledText, TextEngine};
+use vellum_text::{
+    FallbackRequests, FontWant, GlyphImage, GlyphKey, Layout, LayoutParams, StyledText, TextEngine,
+};
 
 /// What a cached layout was shaped for. Reshaped when any of it moves.
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
@@ -121,6 +139,9 @@ pub struct TextLayer {
     /// under and the key it is drawn under have to be the same value, and the surest way to
     /// guarantee that is for only one place to compute it.
     pending: Vec<(Key, [f32; 2], f32, Rgba)>,
+    /// The machine's faces this tab's words need and the engine has not got (QA-4): noted as
+    /// blocks are shaped, taken by `web/fonts.js`. See the module's *Fonts*.
+    fonts: FallbackRequests,
 }
 
 /// Below this many device pixels, text is greeked rather than shaped.
@@ -191,8 +212,14 @@ impl TextLayer {
     pub fn new() -> Result<Self, String> {
         // `with_fonts` deliberately, not `new`: `new` scans the system's fonts, which is a
         // no-op on wasm but does real work natively, and this crate only ever runs on wasm.
-        let engine = TextEngine::with_fonts(BUNDLED_FONTS.iter().map(|f| f.to_vec()))
+        let mut engine = TextEngine::with_fonts(BUNDLED_FONTS.iter().map(|f| f.to_vec()))
             .map_err(|e| format!("cannot start the text engine: {e}"))?;
+        // Who draws the glyphs of a colour face sent as metrics. Without one they draw nothing
+        // (not a NO GLYPH box), so a page with no canvas loses emoji and nothing else.
+        match CanvasDrawer::new() {
+            Some(drawer) => engine.set_glyph_drawer(Box::new(drawer)),
+            None => log::warn!("velm text: no 2D canvas, so colour emoji will not draw"),
+        }
         Ok(Self {
             engine,
             layouts: HashMap::new(),
@@ -201,7 +228,58 @@ impl TextLayer {
             greeked: Vec::new(),
             last_scale: 0.0,
             pending: Vec::new(),
+            fonts: FallbackRequests::default(),
         })
+    }
+
+    /// The shaper and the font requests together, for a layer that shapes a board's words
+    /// itself (`widgets.rs`'s tables, mind maps and kanban): `fonts.note(engine, text)` for each
+    /// block it shapes, so a script the tab has no face for is asked for (QA-4).
+    // Offered to VWEB for `widgets.rs` (coordination.md, VA 18:34); unused until that lands.
+    #[allow(dead_code)]
+    pub fn shaper(&mut self) -> (&mut TextEngine, &mut FallbackRequests) {
+        (&mut self.engine, &mut self.fonts)
+    }
+
+    /// The requests to send now (`velm_font_wants`): each character once per weight, ever.
+    pub(crate) fn font_wants(&mut self) -> Vec<FontWant> {
+        self.fonts.take()
+    }
+
+    /// `true` the first time a face is named: fetch it. `false` once it is loaded or on its way.
+    pub(crate) fn claim_face(&mut self, id: &str) -> bool {
+        self.fonts.claim_face(id)
+    }
+
+    /// A face whose download failed, so it may be claimed again.
+    pub(crate) fn release_face(&mut self, id: &str) {
+        self.fonts.release_face(id);
+    }
+
+    /// A request that failed: its characters may be asked for again.
+    pub(crate) fn retry_fonts(&mut self, want: &FontWant) {
+        self.fonts.retry(want);
+    }
+
+    /// How many blocks are shaped now, and how many of them hold a NO GLYPH: a character no
+    /// face here maps. For `velm_font_report`.
+    pub(crate) fn glyph_report(&self) -> (usize, usize) {
+        let missing = self.layouts.values().filter(|held| held.layout.misses_glyphs()).count();
+        (self.layouts.len(), missing)
+    }
+
+    /// Loads a face velmd sent (`drawn`: a colour face sent as metrics, drawn by the canvas).
+    ///
+    /// ⚠ **Every shaped block and every fitted size goes with it**: they were shaped without
+    /// the face, so a block that needed it would keep its NO GLYPH boxes until its item
+    /// changed. The next frame lays them out again; the glyph bitmaps already rasterised stay,
+    /// because a new face changes which glyphs are chosen, not what an old glyph looks like.
+    pub(crate) fn add_face(&mut self, bytes: Vec<u8>, drawn: bool) -> Result<usize, String> {
+        let added =
+            self.engine.add_fallback_face(bytes, drawn).map_err(|error| error.to_string())?;
+        self.layouts.clear();
+        self.fitted.clear();
+        Ok(added)
     }
 
     /// The shaper itself, for a layer that has to *measure* before it can lay anything out.
@@ -298,6 +376,9 @@ impl TextLayer {
                 || held.width_tenths != width_tenths
         });
         if stale {
+            // What these words need that no face here maps, asked for once (QA-4). Shaped now
+            // all the same: the glyphs Inter has draw at once, and the rest when the face comes.
+            self.fonts.note(&mut self.engine, text);
             let layout = self.engine.layout(
                 text,
                 &LayoutParams {
@@ -493,3 +574,105 @@ impl TextLayer {
 }
 
 use vellum_text::BUNDLED_FONTS;
+
+/// Draws the glyphs of a face the browser has (`vellum_text::drawn`) with a 2D canvas: colour
+/// emoji, in the very face the browser draws them with on any page — Apple Color Emoji in
+/// WKWebView and Safari, Segoe UI Emoji in WebView2 and Chrome on Windows.
+///
+/// One canvas, kept off the page and grown as needed, read back as straight RGBA, which the
+/// atlas premultiplies on upload. The engine caches each picture per glyph and size, so this
+/// runs once per emoji per zoom level.
+struct CanvasDrawer {
+    canvas: web_sys::HtmlCanvasElement,
+    context: web_sys::CanvasRenderingContext2d,
+    /// The canvas's size, which only grows: setting it clears the canvas and its state.
+    side: (u32, u32),
+}
+
+/// The largest picture drawn, either way, in device pixels. An emoji at 2048 px is 16 MB of
+/// read-back; past that, at a zoom nobody reads emoji at, it is not drawn (and not cached, so
+/// the next zoom asks again).
+const MAX_DRAWN_SIDE: i32 = 2048;
+
+impl CanvasDrawer {
+    fn new() -> Option<Self> {
+        use wasm_bindgen::JsCast;
+        let document = web_sys::window()?.document()?;
+        let canvas: web_sys::HtmlCanvasElement =
+            document.create_element("canvas").ok()?.dyn_into().ok()?;
+        canvas.set_width(64);
+        canvas.set_height(64);
+        // Read back on every glyph: a canvas that says so is kept where reading is cheap.
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"willReadFrequently".into(), &true.into()).ok()?;
+        let context: web_sys::CanvasRenderingContext2d =
+            canvas.get_context_with_context_options("2d", &options).ok()??.dyn_into().ok()?;
+        Some(Self { canvas, context, side: (64, 64) })
+    }
+}
+
+/// The CSS `font` for a drawn glyph: style, weight, size in device pixels, and the face's
+/// family, quoted (a family name is somebody else's words: `"` and `\` are escaped).
+fn canvas_font(glyph: &vellum_text::DrawnGlyph<'_>) -> String {
+    let family = glyph.family.replace('\\', "\\\\").replace('"', "\\\"");
+    let style = if glyph.italic { "italic" } else { "normal" };
+    format!("{style} {} {}px \"{family}\"", glyph.weight, glyph.size)
+}
+
+impl vellum_text::GlyphDrawer for CanvasDrawer {
+    fn draw(&mut self, glyph: &vellum_text::DrawnGlyph<'_>) -> Option<GlyphImage> {
+        if !(glyph.size.is_finite() && glyph.size > 0.0) || glyph.text.is_empty() {
+            return None;
+        }
+        let font = canvas_font(glyph);
+        self.context.set_font(&font);
+        // The ink's own box, from the pen and the baseline: `left` to its left edge, `top` up to
+        // its top row, as swash's pictures are placed. `slanted` is not drawn: emoji stay
+        // upright in every browser.
+        let metrics = self.context.measure_text(glyph.text).ok()?;
+        let left = (-metrics.actual_bounding_box_left()).floor() as i32;
+        let top = metrics.actual_bounding_box_ascent().ceil() as i32;
+        let width = metrics.actual_bounding_box_right().ceil() as i32 - left;
+        let height = top + metrics.actual_bounding_box_descent().ceil() as i32;
+        if width <= 0 || height <= 0 {
+            return Some(GlyphImage {
+                content: vellum_text::GlyphContent::Color,
+                width: 0,
+                height: 0,
+                left,
+                top,
+                data: Vec::new(),
+            });
+        }
+        if width > MAX_DRAWN_SIDE || height > MAX_DRAWN_SIDE {
+            return None;
+        }
+        let (want_w, want_h) = (width as u32, height as u32);
+        if want_w > self.side.0 || want_h > self.side.1 {
+            self.side = (
+                self.side.0.max(want_w.next_power_of_two()),
+                self.side.1.max(want_h.next_power_of_two()),
+            );
+            self.canvas.set_width(self.side.0);
+            self.canvas.set_height(self.side.1);
+            // A resized canvas forgets its state, the font with it.
+            self.context.set_font(&font);
+        }
+        let (w, h) = (f64::from(want_w), f64::from(want_h));
+        self.context.clear_rect(0.0, 0.0, w, h);
+        self.context.fill_text(glyph.text, f64::from(-left), f64::from(top)).ok()?;
+        let pixels = self.context.get_image_data(0.0, 0.0, w, h).ok()?;
+        let data = pixels.data().0;
+        if data.len() != (want_w * want_h * 4) as usize {
+            return None;
+        }
+        Some(GlyphImage {
+            content: vellum_text::GlyphContent::Color,
+            width: want_w,
+            height: want_h,
+            left,
+            top,
+            data,
+        })
+    }
+}

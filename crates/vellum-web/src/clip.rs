@@ -164,6 +164,11 @@ thread_local! {
     /// sits beside already uses.
     static CLIPBOARD: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) };
 
+    /// How many copies this tab has made (wrapping). Bumped by `copy_selection` alone — not by
+    /// `hold` — so `arrange.rs` can tell a copy made *here*, to hand to the pasteboard and the
+    /// other tabs, from one another tab handed in, which must not be sent back round.
+    static GENERATION: Cell<u32> = const { Cell::new(0) };
+
     /// Where the next paste aims, in **client CSS pixels**, or `None` for the viewport centre.
     ///
     /// ⚠ **Screen, not world, and it must stay screen.** "At the pointer" is a statement about
@@ -404,6 +409,44 @@ fn clipboard_items() -> Vec<Item> {
 }
 
 // ---------------------------------------------------------------------------------------
+// The clipboard shared by board tabs (`arrange.rs`, VP-ARRANGE). The Mac's clipboard is the
+// app's, so a copy in one board pastes in another; a tab's lives here, so `arrange.rs` sends
+// what this tab copied to the others and to the pasteboard, and `hold`s what they copied.
+// ---------------------------------------------------------------------------------------
+
+/// What this tab's clipboard holds, cloned out.
+#[allow(dead_code, reason = "arrange.rs (VP-ARRANGE) calls it; drop this line when it lands")]
+pub(crate) fn held() -> Vec<Item> {
+    clipboard_items()
+}
+
+/// Make `items` this tab's clipboard, as another tab copied them. Does not count as a copy
+/// here (`generation` stays). Refused whole past `MAX_CLIPBOARD_ITEMS`, as a copy is; answers
+/// whether they were taken.
+#[allow(dead_code, reason = "arrange.rs (VP-ARRANGE) calls it; drop this line when it lands")]
+pub(crate) fn hold(items: Vec<Item>) -> bool {
+    if items.len() > MAX_CLIPBOARD_ITEMS {
+        log::warn!(
+            "velm clip: refusing {} items from another tab — this build holds at most {MAX_CLIPBOARD_ITEMS}",
+            items.len()
+        );
+        return false;
+    }
+    CLIPBOARD.with(|held| {
+        held.try_borrow_mut().is_ok_and(|mut slot| {
+            *slot = items;
+            true
+        })
+    })
+}
+
+/// How many copies this tab has made (wrapping): a change means a new copy to share.
+#[allow(dead_code, reason = "arrange.rs (VP-ARRANGE) calls it; drop this line when it lands")]
+pub(crate) fn generation() -> u32 {
+    GENERATION.with(Cell::get)
+}
+
+// ---------------------------------------------------------------------------------------
 // The exports the page calls.
 //
 // ⚠ **Named without the `velm_` prefix, unlike `edit.rs`'s.** That module prefixes because
@@ -458,6 +501,7 @@ pub fn copy_selection() -> u32 {
         CLIPBOARD.with(|held| {
             if let Ok(mut slot) = held.try_borrow_mut() {
                 *slot = items;
+                GENERATION.with(|copies| copies.set(copies.get().wrapping_add(1)));
             }
         });
         u32::try_from(count).unwrap_or(u32::MAX)
