@@ -986,6 +986,190 @@ fn a_duplicate_is_a_whole_new_board_called_a_copy() {
     assert_eq!(sidecar.post_json("/api/v1/boards/no-such-board/duplicate", "{}").status, 404);
 }
 
+// ----- the filing, written by the desktop and by a tab --------------------------------------
+
+/// What a tab's library does to file a board (`web/boards.js` `editFiling`): read the library,
+/// rebuild the filing from its rows, change it, and write it whole with `If-Match`. Answers the
+/// write's status.
+fn tab_files(sidecar: &Sidecar, change: impl FnOnce(&mut Value)) -> u16 {
+    let library = sidecar.get("/api/v1/library");
+    assert_eq!(library.status, 200, "{}", library.text());
+    let library = library.json();
+    let rows = library["boards"].as_array().unwrap();
+    let filed = |id: &Value| json!(format!("{}.vellum", id.as_str().unwrap()));
+    let spaces: Vec<Value> = library["spaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|space| {
+            let boards: Vec<Value> =
+                rows.iter().filter(|row| row["space"] == space["name"]).map(|row| filed(&row["id"])).collect();
+            json!({ "name": space["name"], "pinned": space["pinned"], "boards": boards })
+        })
+        .collect();
+    let starred: Vec<Value> = rows.iter().filter(|row| row["starred"] == true).map(|row| filed(&row["id"])).collect();
+    let trashed: Vec<Value> = rows
+        .iter()
+        .filter(|row| row["trashed"].is_u64())
+        .map(|row| json!({ "path": filed(&row["id"]), "at": row["trashed"] }))
+        .collect();
+    let mut filing = json!({ "spaces": spaces, "starred": starred, "trashed": trashed });
+    change(&mut filing);
+    let revision = format!("\"{}\"", library["revision"].as_str().unwrap());
+    let headers = [("Content-Type", "application/json"), ("If-Match", revision.as_str())];
+    sidecar.call("POST", "/api/v1/library", &headers, filing.to_string().as_bytes()).status
+}
+
+/// The server's filing, as the rows a tab draws: each board's folder, star and delete time.
+fn filed_rows(sidecar: &Sidecar) -> std::collections::BTreeMap<String, (Value, bool, Value)> {
+    let library = sidecar.get("/api/v1/library").json();
+    library["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let id = row["id"].as_str().unwrap().to_owned();
+            (id, (row["space"].clone(), row["starred"] == true, row["trashed"].clone()))
+        })
+        .collect()
+}
+
+/// The manager's decision 2, with both writers on a real velmd: the desktop's filing rounds
+/// (`vellum_app::push`) and a tab's `If-Match` writes, interleaved. Each changes something the
+/// other did not, and after the next round both changes are on both sides. A desktop write
+/// that a tab write overtook is refused (409) with nothing written, and the round after it
+/// merges. Nothing either writer did is undone.
+#[test]
+fn the_desktop_and_a_tab_file_boards_without_undoing_each_other() {
+    use vellum_app::library::Library;
+    use vellum_app::push::{RemoteIds, merge_with_server, server_filing, sync_filing_now, FilingBases, filing_body};
+
+    let sidecar = Sidecar::start(&scratch("filing-both"));
+    let server = format!("http://127.0.0.1:{}/", sidecar.port);
+    let credential = vellum_app::sync::Credential::Bearer(TOKEN.to_owned());
+    let (bmw, audi, dune, tab_made) =
+        (create(&sidecar, "BMW"), create(&sidecar, "Audi"), create(&sidecar, "Dune"), create(&sidecar, "Tab made"));
+
+    // The desktop: its own copies of three of them, as a push run leaves them, and one board
+    // it has never sent.
+    let desk = scratch("filing-both-desk");
+    let mut library = Library::open(&desk);
+    let mut ids = RemoteIds::open(&desk);
+    let mut here = std::collections::BTreeMap::new();
+    for (title, id) in [("BMW", &bmw), ("Audi", &audi), ("Dune", &dune)] {
+        let path = library.create(title).unwrap();
+        ids.record(&path, &server, id);
+        here.insert(id.clone(), path);
+    }
+    let unsent = library.create("Never sent").unwrap();
+    library.create_space("Cars");
+    for board in [&here[&bmw], &here[&audi], &unsent] {
+        library.move_to_space(board, Some("Cars"));
+    }
+    library.set_starred(&here[&bmw], true);
+
+    // First round: the server learns the Mac's filing, and never the unsent board.
+    sync_filing_now(&mut library, &server, &credential).unwrap();
+    let rows = filed_rows(&sidecar);
+    assert_eq!(rows[&bmw], (json!("Cars"), true, Value::Null));
+    assert_eq!(rows[&audi], (json!("Cars"), false, Value::Null));
+    assert_eq!(rows.len(), 4, "the unsent board reached the server: {rows:?}");
+    let library_json = std::fs::read_to_string(sidecar.dir.join("boards").join("library.json")).unwrap();
+    assert!(!library_json.contains(desk.to_str().unwrap()), "a desktop path reached the server");
+
+    // The tab: pins Cars, deletes `audi`, and files its own board with `dune` in a new folder.
+    let status = tab_files(&sidecar, |filing| {
+        filing["spaces"][0]["pinned"] = json!(true);
+        filing["spaces"].as_array_mut().unwrap().push(json!({
+            "name": "Tab", "pinned": false,
+            "boards": [format!("{tab_made}.vellum"), format!("{dune}.vellum")],
+        }));
+        filing["trashed"].as_array_mut().unwrap().push(json!({ "path": format!("{audi}.vellum"), "at": 1_700_000_000_u64 }));
+    });
+    assert_eq!(status, 204);
+    // The desktop, meanwhile: unstars `bmw`, stars `dune`, makes a folder.
+    library.set_starred(&here[&bmw], false);
+    library.set_starred(&here[&dune], true);
+    assert!(library.create_space("Mac"));
+
+    // Second round: both.
+    assert!(sync_filing_now(&mut library, &server, &credential).unwrap(), "the tab's changes did not reach the Mac");
+    let rows = filed_rows(&sidecar);
+    assert_eq!(rows[&bmw], (json!("Cars"), false, Value::Null), "the Mac's unstar was lost");
+    assert_eq!(rows[&audi], (json!("Cars"), false, json!(1_700_000_000_u64)), "the tab's delete was undone");
+    assert_eq!(rows[&dune], (json!("Tab"), true, Value::Null));
+    assert_eq!(rows[&tab_made], (json!("Tab"), false, Value::Null), "the tab's own board lost its folder");
+    let spaces = sidecar.get("/api/v1/library").json()["spaces"].clone();
+    let pins: std::collections::BTreeMap<String, bool> = spaces
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap().to_owned(), s["pinned"] == true))
+        .collect();
+    let expected = [("Cars", true), ("Mac", false), ("Tab", false)].map(|(name, pinned)| (name.to_owned(), pinned));
+    assert_eq!(pins, std::collections::BTreeMap::from(expected));
+    // And on the Mac: the pin, the delete and the tab's folder, with the unsent board untouched.
+    assert!(library.is_trashed(&here[&audi]));
+    let mac = library.filing_by_path();
+    let folder_of = |name: &str| mac.folders.iter().find(|f| f.name == name).unwrap().clone();
+    assert!(folder_of("Cars").pinned);
+    assert_eq!(folder_of("Tab").boards, vec![here[&dune].clone()]);
+    assert!(folder_of("Cars").boards.contains(&unsent));
+
+    // A desktop write that a tab write overtakes: read, the tab writes, then the desktop's
+    // write against what it read. Refused, and nothing written.
+    library.set_starred(&here[&audi], true);
+    let read = sidecar.get("/api/v1/library");
+    let theirs = server_filing(&read.text()).unwrap();
+    assert_eq!(tab_files(&sidecar, |filing| filing["starred"].as_array_mut().unwrap().push(json!(format!("{tab_made}.vellum")))), 204);
+    let merged = merge_with_server(&library, &RemoteIds::open(&desk), &server, &theirs, &FilingBases::open(&desk).base_for(&server));
+    assert!(merged.send);
+    let stale = format!("\"{}\"", theirs.revision.clone().unwrap());
+    let headers = [("Content-Type", "application/json"), ("If-Match", stale.as_str())];
+    let refused = sidecar.call("POST", "/api/v1/library", &headers, &filing_body(&merged.remote));
+    assert_eq!(refused.status, 409);
+    assert!(filed_rows(&sidecar)[&tab_made].1, "the refused write undid the tab's star");
+    // The next round merges both stars.
+    sync_filing_now(&mut library, &server, &credential).unwrap();
+    let rows = filed_rows(&sidecar);
+    assert!(rows[&audi].1 && rows[&tab_made].1, "{rows:?}");
+
+    // A round with nothing new on either side writes nothing.
+    let before = sidecar.get("/api/v1/library").header("etag");
+    assert!(!sync_filing_now(&mut library, &server, &credential).unwrap());
+    assert_eq!(sidecar.get("/api/v1/library").header("etag"), before, "an idle round wrote");
+}
+
+/// A desktop from before the filing sync pushes without `If-Match` and without reading. Its
+/// push is merged, not written over what a tab did since its last one.
+#[test]
+fn an_older_desktops_push_keeps_what_a_tab_filed() {
+    let sidecar = Sidecar::start(&scratch("filing-old-push"));
+    let (bmw, audi, mine) = (create(&sidecar, "BMW"), create(&sidecar, "Audi"), create(&sidecar, "Mine"));
+    let filed = |id: &str| format!("{id}.vellum");
+    let push = |filing: Value| {
+        let wrote = sidecar.post_json("/api/v1/library", &filing.to_string());
+        assert_eq!(wrote.status, 204, "{}", wrote.text());
+    };
+    push(json!({ "spaces": [{ "name": "Cars", "boards": [filed(&bmw), filed(&audi)], "pinned": false }], "starred": [filed(&bmw)], "trashed": [] }));
+    // The tab files its own board in a folder of its own and deletes `audi`.
+    assert_eq!(
+        tab_files(&sidecar, |filing| {
+            filing["spaces"].as_array_mut().unwrap().push(json!({ "name": "Tab", "pinned": true, "boards": [filed(&mine)] }));
+            filing["trashed"].as_array_mut().unwrap().push(json!({ "path": filed(&audi), "at": 1_700_000_000_u64 }));
+        }),
+        204
+    );
+    // The old desktop, which saw none of it, unstars `bmw` and pushes everything it has.
+    push(json!({ "spaces": [{ "name": "Cars", "boards": [filed(&bmw), filed(&audi)], "pinned": false }], "starred": [], "trashed": [] }));
+    let rows = filed_rows(&sidecar);
+    assert_eq!(rows[&bmw], (json!("Cars"), false, Value::Null), "the push's unstar was lost");
+    assert_eq!(rows[&audi].2, json!(1_700_000_000_u64), "the push undid the tab's delete");
+    assert_eq!(rows[&mine].0, json!("Tab"), "the push undid the tab's folder");
+    // The base a GET never shows.
+    assert!(!sidecar.get("/api/v1/library").text().contains("last_push"));
+}
+
 // ----- history ---------------------------------------------------------------------------
 
 #[test]

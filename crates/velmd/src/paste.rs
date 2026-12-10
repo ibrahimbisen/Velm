@@ -192,8 +192,9 @@ pub(crate) fn handle(
     let blobs = BlobStore::open(&server.config.blobs)?;
 
     // ⚠ **Everything above the lock, and nothing on disk yet.** See the module header: this
-    // program cannot remove a file, so a failure after a board file exists leaves litter
-    // nothing is allowed to sweep up.
+    // program removes a board's file only when a person deletes it for good from Recently
+    // deleted, so a failure after a board file exists leaves litter nothing is allowed to
+    // sweep up.
     //
     // Pictures come from every Miro backup the server holds (`archives.rs`). With none, items
     // that need one import without their pixels and say so in the answer.
@@ -808,8 +809,9 @@ mod tests {
     }
 
     /// 🛑 The sequencing, made executable: a body that is not Miro's must leave the data
-    /// directory **exactly as it found it**. This program cannot remove a file, so a board
-    /// created before the import was known to be good is litter forever.
+    /// directory **exactly as it found it**. This program removes a board's file only on Delete
+    /// permanently, so a board created before the import was known to be good is litter until
+    /// a person finds it and deletes it.
     #[test]
     fn a_payload_that_is_not_miros_creates_nothing() {
         let dir = scratch("not-miro");

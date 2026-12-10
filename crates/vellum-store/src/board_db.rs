@@ -960,7 +960,7 @@ mod tests {
     fn opening_an_existing_board_never_creates_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(format!("gone.{BOARD_EXTENSION}"));
-        let refused = BoardDb::open_existing(&path).err().expect("no file, no board");
+        let Err(refused) = BoardDb::open_existing(&path) else { panic!("no file, no board") };
         assert!(matches!(&refused, StoreError::NoSuchBoard(at) if at == &path), "{refused}");
         assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "the refusal wrote a file");
         assert!(list_boards(dir.path()).unwrap().is_empty());

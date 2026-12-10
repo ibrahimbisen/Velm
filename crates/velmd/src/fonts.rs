@@ -16,9 +16,10 @@
 //! the characters it lacks in (the list), and fetches each face it does not hold yet (the
 //! file). Both answers come from velmd's desktop shaper, `TextEngine::new()`, the one
 //! `export.rs` keeps ([`crate::export::Kit::with_text`]), through `vellum_text`'s
-//! `fallback_faces` and `fallback_face_file`. Those hold the rules: the fewest faces that map
-//! every character, one face of a collection and never the whole file, and only the metrics of
-//! a colour face, whose glyphs the tab draws itself. Apple Color Emoji is 0.62 MB that way, of
+//! `fallback_faces` and `fallback_face_file`. Those hold the rules: every face the desktop
+//! draws one of the characters' scripts with, a last-resort face (Arial Unicode MS on a Mac)
+//! only for characters none of those maps, one face of a collection and never the whole file,
+//! and only the metrics of a colour face, whose glyphs the tab draws itself. Apple Color Emoji is 0.62 MB that way, of
 //! 192 MB.
 //!
 //! The list ignores spaces and joiners, reads at most `vellum_text::MAX_WANTED_CHARS` (256)

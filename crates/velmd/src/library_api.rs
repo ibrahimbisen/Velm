@@ -81,10 +81,11 @@
 //! their files kept. It is still read, and still hides what it names (see [`purged`]). Nothing
 //! appends to it any more.
 //!
-//! The filing is still not this server's to own — the Mac is the authority and this is a
-//! copy. That is what makes the worst case survivable: a filing lost here is one the desktop
-//! sends again, and [`read_filing`] degrades a damaged one to "no folders" rather than
-//! refusing to serve the boards.
+//! The filing has two writers: the desktop's push and the tab. Neither undoes the other. The
+//! tab and a desktop that reads first write with `If-Match` and merge their change into what
+//! they read; a push without it is merged here, field by field (see [`pushed`]). A filing lost
+//! here is one the desktop sends again, and [`read_filing`] degrades a damaged one to "no
+//! folders" rather than refusing to serve the boards.
 //!
 //! ⚠ [`list_boards`] does open every board with SQLite, which is not a passive act — see
 //! `serve.rs`'s own header. That is why this takes the same board lock `/api/v1/boards` does.
@@ -605,6 +606,113 @@ fn merged(body: &[u8], existing: Option<&[u8]>) -> Option<Vec<u8>> {
     serde_json::to_vec_pretty(&serde_json::Value::Object(out)).ok()
 }
 
+/// The key in `library.json` that keeps what the last push without `If-Match` sent: the base
+/// the next such push is merged against. See [`pushed`].
+///
+/// A key in the filing's own file rather than a file of its own, so the filing and its base
+/// are written by the one write and can never disagree. Every other writer here carries a key
+/// it does not model through untouched, and a GET never shows it.
+pub(crate) const LAST_PUSH: &str = "last_push";
+
+/// A filing by board id: every path reduced by [`stem_of`], as every read here reduces them.
+fn by_id(filing: &Filing) -> vellum_store::filing::Filing<String> {
+    let id = |path: &PathBuf| stem_of(path).map(str::to_owned);
+    vellum_store::filing::Filing {
+        folders: filing
+            .spaces
+            .iter()
+            .map(|space| vellum_store::filing::Folder {
+                name: space.name.clone(),
+                pinned: space.pinned,
+                boards: space.boards.iter().filter_map(id).collect(),
+            })
+            .collect(),
+        starred: filing.starred.iter().filter_map(id).collect(),
+        trashed: filing
+            .trashed
+            .iter()
+            .filter_map(|entry| Some((stem_of(&entry.path)?.to_owned(), entry.at)))
+            .collect(),
+    }
+}
+
+/// The three keys of a filing by id, in the shape the desktop sends and [`Filing`] reads:
+/// `"<id>.vellum"` for a board, seconds for a time.
+fn wire_of(filing: &vellum_store::filing::Filing<String>) -> [(&'static str, serde_json::Value); 3] {
+    let path = |id: &String| serde_json::Value::String(format!("{id}.{}", vellum_store::BOARD_EXTENSION));
+    let spaces = filing
+        .folders
+        .iter()
+        .map(|folder| {
+            serde_json::json!({
+                "name": folder.name,
+                "boards": folder.boards.iter().map(path).collect::<Vec<_>>(),
+                "pinned": folder.pinned,
+            })
+        })
+        .collect();
+    let trashed = filing
+        .trashed
+        .iter()
+        .map(|(id, at)| serde_json::json!({ "path": path(id), "at": at }))
+        .collect();
+    [
+        ("spaces", serde_json::Value::Array(spaces)),
+        ("starred", serde_json::Value::Array(filing.starred.iter().map(path).collect())),
+        ("trashed", serde_json::Value::Array(trashed)),
+    ]
+}
+
+/// A push sent without `If-Match`, merged onto the filing on disk, as bytes to write.
+///
+/// ⚠ **The desktop's push used to replace the filing, and that undid every change a tab had
+/// made since the push before.** A desktop that sends `If-Match` has read the filing and
+/// merged its own change into it first (`vellum-app`'s `push.rs`), so [`merged`] writes what
+/// it sends. One that sends none has read nothing: every build before that one. Its push is
+/// merged here instead, field by field ([`vellum_store::filing::merge`]): what the desktop
+/// changed since its last push (kept under [`LAST_PUSH`]) is taken, and everything else on
+/// disk stays as the tab left it. Where both changed one field, the push wins: it is the
+/// later write.
+///
+/// The first such push meets no base, and then nothing is dropped from either side: a folder
+/// the Mac deleted since its previous push can come back once, which a person can delete
+/// again, where the other choice would quietly undo what they did in the tab.
+///
+/// A filing on disk that will not parse is taken to say what the last push said, so the push
+/// is written whole: there is nothing readable left to keep.
+///
+/// `None` when the body is not a filing, exactly as [`merged`]. Pure, so it is tested without a
+/// socket.
+fn pushed(body: &[u8], existing: Option<&[u8]>) -> Option<Vec<u8>> {
+    let ours: Filing = serde_json::from_slice(body).ok()?;
+    let sent: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let sent = sent.as_object()?;
+    let mut out = existing
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let base: Filing = out
+        .get(LAST_PUSH)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    let (base, ours) = (by_id(&base), by_id(&ours));
+    let theirs = match existing {
+        None => vellum_store::filing::Filing::default(),
+        Some(_) => serde_json::from_value::<Filing>(serde_json::Value::Object(out.clone()))
+            .map_or_else(|_| base.clone(), |filing| by_id(&filing)),
+    };
+    for (key, value) in wire_of(&vellum_store::filing::merge(&base, &ours, &theirs)) {
+        out.insert(key.to_owned(), value);
+    }
+    // The next push's base: what this one said, the three keys and nothing else.
+    let said: serde_json::Map<String, serde_json::Value> = ["spaces", "starred", "trashed"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), sent.get(key)?.clone())))
+        .collect();
+    out.insert(LAST_PUSH.to_owned(), serde_json::Value::Object(said));
+    serde_json::to_vec_pretty(&serde_json::Value::Object(out)).ok()
+}
+
 /// `POST /api/v1/library` — the desktop replaces this server's copy of its filing.
 ///
 /// # Why this route exists
@@ -624,8 +732,8 @@ fn merged(body: &[u8], existing: Option<&[u8]>) -> Option<Vec<u8>> {
 /// [`read_filing`] already degrades to "no folders" for, and which the desktop rebuilds by
 /// sending again, because the Mac is the authority and this is a copy.
 ///
-/// The write is a temporary file and a rename, so a crash half way leaves the previous filing
-/// whole rather than a truncated one.
+/// The write is one `fs::write` of the whole file, as the desktop's own `Library::persist`
+/// makes (RULE ZERO forbids the rename that would make it atomic; see the note on the write).
 ///
 /// # The board ids
 ///
@@ -642,8 +750,9 @@ fn merged(body: &[u8], existing: Option<&[u8]>) -> Option<Vec<u8>> {
 /// first. So a write may carry `If-Match: <revision>` (quoted or bare, as `GET` handed it
 /// out); when the filing on disk is no longer that revision nothing is written and the answer
 /// is **409** with the current revision in `ETag`, and the client reads again, re-applies its
-/// one change and resends. A write with no `If-Match` is written as before, because the
-/// desktop's push sends none. Every success answers `ETag: "<new revision>"`.
+/// one change and resends. A write with no `If-Match` is a push from a desktop that reads
+/// nothing first, and it is merged rather than written: see [`pushed`]. Every success answers
+/// `ETag: "<new revision>"`.
 pub(crate) fn receive(
     server: &Server,
     headers: &BTreeMap<String, String>,
@@ -667,7 +776,12 @@ pub(crate) fn receive(
         let why = b"the filing changed since you read it\n";
         return respond_with(stream, 409, "text/plain", why, origin, &etag);
     }
-    let Some(bytes) = merged(body, existing.as_deref()) else {
+    let bytes = if headers.contains_key("if-match") {
+        merged(body, existing.as_deref())
+    } else {
+        pushed(body, existing.as_deref())
+    };
+    let Some(bytes) = bytes else {
         return respond(stream, 400, "text/plain", b"that is not a filing\n", origin);
     };
     // RULE ZERO: the target is `--data` joined to the constant `library.json`. It is a
@@ -934,6 +1048,25 @@ fn unfile(data: &Path, ids: &[String]) -> anyhow::Result<()> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&existing) else {
         return Ok(());
     };
+    // From the filing, and from the last push's copy of one too: a board deleted here and sent
+    // again later is then a board that push never named, and it takes the desktop's filing.
+    let mut changed = unfile_in(&mut value, ids);
+    if let Some(last) = value.get_mut(LAST_PUSH) {
+        changed |= unfile_in(last, ids);
+    }
+    if !changed {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(&value)?;
+    // RULE ZERO: `--data` joined to the constant `library.json` — the preference sidecar
+    // `receive` writes, never a board, and no part of the path comes from the request. The
+    // same single write, with the same recoverable failure, as `receive` explains.
+    std::fs::write(data.join(FILING_FILE), bytes)?;
+    Ok(())
+}
+
+/// Takes the boards `ids` out of one filing object's three lists. Whether anything went.
+fn unfile_in(value: &mut serde_json::Value, ids: &[String]) -> bool {
     let gone = |entry: &serde_json::Value| {
         entry.as_str().and_then(|path| stem_of(Path::new(path))).is_some_and(|stem| {
             ids.iter().any(|id| id == stem)
@@ -959,15 +1092,7 @@ fn unfile(data: &Path, ids: &[String]) -> anyhow::Result<()> {
             }
         }
     }
-    if !changed {
-        return Ok(());
-    }
-    let bytes = serde_json::to_vec_pretty(&value)?;
-    // RULE ZERO: `--data` joined to the constant `library.json` — the preference sidecar
-    // `receive` writes, never a board, and no part of the path comes from the request. The
-    // same single write, with the same recoverable failure, as `receive` explains.
-    std::fs::write(data.join(FILING_FILE), bytes)?;
-    Ok(())
+    changed
 }
 
 /// Files the board `copy` in the folder `original` is in, if it is in one. For duplicate.
@@ -1380,6 +1505,124 @@ mod tests {
         assert_eq!(value["boards"][0]["space"], "Cars");
         assert_eq!(value["spaces"][0]["pinned"].as_bool(), Some(true));
         assert_eq!(value["spaces"][0]["boards"].as_u64(), Some(1));
+    }
+
+    /// The bug this merge exists for, with both writers: the desktop pushes without reading,
+    /// the tab files a board in between, and the next push keeps what the tab did while it
+    /// takes what the desktop changed.
+    #[test]
+    fn a_push_without_if_match_keeps_what_the_tab_did_since_the_last_one() {
+        let first = br#"{"spaces":[{"name":"Cars","boards":["bmw.vellum"],"pinned":false}],
+                         "starred":["bmw.vellum"],"trashed":[]}"#;
+        let disk = pushed(first, Some(br#"{"theme":"dark"}"#)).expect("refused");
+        // The tab: a folder of its own with its own board, a star, and `bmw` deleted.
+        let tab = br#"{"spaces":[{"name":"Cars","boards":["bmw.vellum"],"pinned":false},
+                                  {"name":"Tab","boards":["made-here.vellum"],"pinned":true}],
+                       "starred":["bmw.vellum","made-here.vellum"],
+                       "trashed":[{"path":"bmw.vellum","at":1700000000}]}"#;
+        let disk = merged(tab, Some(&disk)).expect("refused");
+        // The desktop, which has seen none of that, pins Cars and stars `audi`.
+        let second = br#"{"spaces":[{"name":"Cars","boards":["bmw.vellum"],"pinned":true}],
+                          "starred":["bmw.vellum","audi.vellum"],"trashed":[]}"#;
+        let disk = pushed(second, Some(&disk)).expect("refused");
+        let filing: Filing = serde_json::from_slice(&disk).unwrap();
+        let got = by_id(&filing);
+        let pinned: BTreeMap<&str, bool> = got.folders.iter().map(|f| (f.name.as_str(), f.pinned)).collect();
+        assert_eq!(pinned, BTreeMap::from([("Cars", true), ("Tab", true)]));
+        assert_eq!(got.folders.iter().find(|f| f.name == "Tab").unwrap().boards, vec!["made-here"]);
+        let stars: BTreeSet<&str> = got.starred.iter().map(String::as_str).collect();
+        assert_eq!(stars, BTreeSet::from(["bmw", "made-here", "audi"]));
+        assert_eq!(got.trashed, vec![("bmw".to_owned(), 1_700_000_000)], "the tab's delete was undone");
+        let value: serde_json::Value = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(value["theme"], "dark", "an unmodelled key was dropped");
+        assert_eq!(value[LAST_PUSH]["starred"], serde_json::json!(["bmw.vellum", "audi.vellum"]));
+        // What the GET draws: the push's pin and star, the tab's folder and delete.
+        let body = render(
+            &[board_at("bmw", "BMW", 30), board_at("audi", "Audi", 20), board_at("made-here", "Mine", 10)],
+            &filing,
+            None,
+        );
+        assert!(!body.contains(LAST_PUSH), "the base reached the wire");
+        let value = parsed(&body);
+        let row = |id: &str| value["boards"].as_array().unwrap().iter().find(|b| b["id"] == id).unwrap().clone();
+        assert_eq!(row("made-here")["space"], "Tab");
+        assert_eq!(row("bmw")["trashed"].as_u64(), Some(1_700_000_000));
+        assert_eq!(row("audi")["starred"], true);
+    }
+
+    /// The desktop's own changes still arrive whole: an unstar, an unfile, a folder deleted and
+    /// a board restored, each a change since its last push.
+    #[test]
+    fn a_push_without_if_match_takes_back_what_the_desktop_took_back() {
+        let first = br#"{"spaces":[{"name":"Cars","boards":["bmw.vellum","audi.vellum"],"pinned":true},
+                                   {"name":"Old","boards":["dune.vellum"],"pinned":false}],
+                         "starred":["bmw.vellum"],"trashed":[{"path":"vw.vellum","at":5}]}"#;
+        let disk = pushed(first, None).expect("refused");
+        let second = br#"{"spaces":[{"name":"Cars","boards":["bmw.vellum"],"pinned":true}],
+                          "starred":[],"trashed":[]}"#;
+        let disk = pushed(second, Some(&disk)).expect("refused");
+        let got = by_id(&serde_json::from_slice::<Filing>(&disk).unwrap());
+        let expected = vellum_store::filing::Filing {
+            folders: vec![vellum_store::filing::Folder { name: "Cars".to_owned(), pinned: true, boards: vec!["bmw".to_owned()] }],
+            starred: Vec::new(),
+            trashed: Vec::new(),
+        };
+        assert!(got.agrees_with(&expected), "{got:?}");
+    }
+
+    /// A desktop that renames a folder takes the tab's boards in it along, and the tab's
+    /// folder a push has never heard of stays.
+    #[test]
+    fn a_folder_the_desktop_renamed_keeps_the_tabs_boards() {
+        let first = br#"{"spaces":[{"name":"Work","boards":["a.vellum"],"pinned":false}],"starred":[],"trashed":[]}"#;
+        let disk = pushed(first, None).expect("refused");
+        let tab = br#"{"spaces":[{"name":"Work","boards":["a.vellum","tab.vellum"],"pinned":false}],"starred":[],"trashed":[]}"#;
+        let disk = merged(tab, Some(&disk)).expect("refused");
+        let renamed = br#"{"spaces":[{"name":"Job","boards":["a.vellum"],"pinned":false}],"starred":[],"trashed":[]}"#;
+        let disk = pushed(renamed, Some(&disk)).expect("refused");
+        let got = by_id(&serde_json::from_slice::<Filing>(&disk).unwrap());
+        assert_eq!(got.folders.len(), 1, "{got:?}");
+        assert_eq!(got.folders[0].name, "Job");
+        let boards: BTreeSet<&str> = got.folders[0].boards.iter().map(String::as_str).collect();
+        assert_eq!(boards, BTreeSet::from(["a", "tab"]));
+    }
+
+    /// The first push without a base, and one onto a filing that will not parse.
+    #[test]
+    fn a_first_push_drops_nothing_and_a_damaged_filing_takes_the_push() {
+        // A filing written by the tab alone, before any push: kept beside the push.
+        let tab = br#"{"spaces":[{"name":"Tab","boards":["t.vellum"],"pinned":false}],"starred":["t.vellum"],"trashed":[]}"#;
+        let disk = merged(tab, None).expect("refused");
+        let push = br#"{"spaces":[{"name":"Mac","boards":["m.vellum"],"pinned":true}],"starred":["m.vellum"],"trashed":[]}"#;
+        let got = by_id(&serde_json::from_slice::<Filing>(&pushed(push, Some(&disk)).unwrap()).unwrap());
+        let names: BTreeSet<&str> = got.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, BTreeSet::from(["Mac", "Tab"]));
+        assert_eq!(got.starred.len(), 2);
+        // Damaged on disk: the push is the filing.
+        let out = pushed(push, Some(br#"{"spaces":7,"theme":"dark"}"#)).expect("refused");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["spaces"][0]["name"], "Mac");
+        assert_eq!(value["theme"], "dark");
+        // And the body is checked as [`merged`] checks it.
+        assert!(pushed(br#"{"spaces":7}"#, None).is_none());
+        assert!(pushed(b"[1]", None).is_none());
+    }
+
+    /// A board deleted for good leaves the last push's copy too, so the same id sent again
+    /// later is a board that push never named.
+    #[test]
+    fn unfiling_takes_a_board_out_of_the_last_push_as_well() {
+        let dir = scratch("unfile-last-push");
+        let push = br#"{"spaces":[{"name":"Cars","boards":["gone.vellum","kept.vellum"],"pinned":false}],
+                        "starred":["gone.vellum"],"trashed":[{"path":"gone.vellum","at":9}]}"#;
+        std::fs::write(dir.join(FILING_FILE), pushed(push, None).unwrap()).unwrap();
+        unfile(&dir, &["gone".to_owned()]).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(FILING_FILE)).unwrap()).unwrap();
+        for filing in [&value, &value[LAST_PUSH]] {
+            assert_eq!(filing["starred"], serde_json::json!([]));
+            assert_eq!(filing["trashed"], serde_json::json!([]));
+            assert_eq!(filing["spaces"][0]["boards"], serde_json::json!(["kept.vellum"]));
+        }
     }
 
     /// The pre-body gate: the type first, then the length, then the cap.
