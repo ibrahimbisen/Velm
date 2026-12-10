@@ -163,6 +163,13 @@ committed: the manager commits. New files are staged by explicit path.
      and, when it changes, at the next frame, dropping every shaped block (and the widgets'
      words) so the face the language needs is asked for. `velm_font_report` says the
      language (`lang`).
+   - **Exports** (the coordinator, 20:3x; `download/paint.rs` is VG's and VG is inactive, so
+     it was given to VA for this change): the export's widget arm passes `text.shaper()`, as
+     the screen's does. A widget no screen frame has laid out (off screen, or never shown in
+     the tab) is first measured by its export, and a chart's words, which nothing draws, can
+     ask for their faces nowhere else. Every widget measurement in the tab now asks (lib.rs,
+     paint.rs, caret.rs), so VWEB can drop `widgets/shaper.rs`' bare-engine `From`. Verified
+     by the e2e's export run (item 13); see *Open problems* for the first export.
 12. **Hooks for VP-VIEW, VP-ARRANGE and VWEB** (18:30 to 18:50): `mod navigate;` and
    `mod arrange;` in lib.rs (the latter after VNATIVE's `pub mod arrange;`); `viewer.js`
    mounts `arrange.js` and `board-extras.js`; `shell.js` raises `velm:tab-message` for
@@ -225,6 +232,19 @@ committed: the manager commits. New files are staged by explicit path.
      pastes its address on a board. velmd fetches all three. The loop asks once and the card
      no longer lacks anything; the card reaches velmd and a flush finds nothing unsaved. The
      loop stands still while its tab is behind another and runs again in front.
+   - The export run (`--only export`, one step; with the hosted and standalone runs, 32 steps
+     pass): a sidecar velmd serves the bundle and the machine's faces. One page load places a
+     table with Arabic in a cell and a chart whose four categories are Japanese kana. A
+     second load opens the board at `zoom=1&cx=-60000&cy=-60000`, so neither is ever on its
+     screen, and it asks for no face (checked). Then `export.js`'s own `exportPng` (1x on
+     white, 1520x320, two tiles), with the widget and block reports read in each tile's draw
+     task. The first export measures both widgets' words with NO GLYPHs (12 of the chart's
+     labels), and its requests fetch Geeza Pro and Hiragino Sans in two list requests. The
+     second measures both and draws every block with no glyph missing; 874 pixels change.
+     The pictures were checked by eye too: boxes in the table first, Arabic second. Against a
+     build with `paint.rs` put back to the bare engine, the step fails as it should: only
+     Geeza Pro is fetched (one list request), as the drawn Arabic asks for it, and the
+     chart's Japanese is never asked for.
    - The e2e serves its own copy of the bundle, so another worker's rebuild cannot change it
      mid-run.
 
@@ -237,6 +257,8 @@ Outside my paths: `crates/vellum-web/Cargo.toml` (vellum-io for VG; `unicode-lin
 glue in `crates/vellum-web/src/text.rs` (claimed at 18:34), web-sys's
 `CanvasRenderingContext2d` and `TextMetrics` features, and the explicit-colour lines in
 `crates/vellum-web/src/{strokes.rs, shapes.rs}` (QA-3, claimed at 18:02).
+And one line of VG's `crates/vellum-web/src/download/paint.rs` (`text.shaper()`), given to VA
+for that change by the coordinator because VG is inactive.
 
 ## Next
 
@@ -254,14 +276,27 @@ glue in `crates/vellum-web/src/text.rs` (claimed at 18:34), web-sys's
   from a tab. Today the item is only revealed and selected; a new tab gets the words.
 - Copying items between two board tabs is VP-ARRANGE's (`arrange.rs` is compiled in;
   `web/arrange.js` was not in the tree at the last build, and the build skips it until it is).
-- QA-4 for an exported widget: `download/paint.rs` (VG's) still measures widgets with the
-  bare engine, so a script that appears only in an exported chart is not asked for there.
-  One token (`text.shaper()`), requested of VG by VWEB at 19:40. On screen widgets ask.
+- An export that waits for its faces (the first open problem below). The fix is in VG's
+  files, `download/raster.rs`, `download/vector.rs` and `web/export.js`: lay the scope out
+  once without drawing (widgets through `text.shaper()`, every block noted), then let
+  `exportPng` and the vector path wait, with a time limit, until `fonts.js` has nothing out
+  or queued (a `settle()` there, mine). Asked of the manager in `coordination.md`; VA can
+  do it if given the files.
 - Keep undo history across a tab's eviction or a reload. Today the tabs come back, but undo
   history does not.
 
 ## Open problems
 
+- **The first export of words the tab has no face for draws NO GLYPH boxes.** An export now
+  asks for every face its words need, but it draws in the same task and the faces land
+  after. Seen in the e2e's export run: the first PNG drew the table's Arabic as boxes, and its
+  column was measured to them; the second, after the faces arrived, drew it whole. This
+  holds for any words not yet on screen in that tab, a sticky's as much as a widget's. On
+  screen it heals within a frame of the face; in a file it does not. Fix: *Next*.
+- SVG and PDF shape their words with the bare engine (`download.rs:77`,
+  `download/points.rs:168`, `download/vector.rs:318`, all VG's), so they ask for no face. What
+  that changes in the file (SVG writes `<text>` that the viewer's fonts draw; the PDF embeds
+  Inter) is not checked.
 - **Not verified in WKWebView or WebView2.** That includes the `tauri://localhost` origin (Velm
   refuses `"null"`), and a `keepalive` fetch with a token on `pagehide`. `velm:flush` is the
   reliable path. QA-4's emoji drawn by a 2D canvas (`measureText`'s bounding box and
@@ -295,7 +330,7 @@ cargo install --locked wasm-bindgen-cli --version 0.2.126   # once; must match C
 ~/Developer/velm-lock.sh cargo clippy --locked --target wasm32-unknown-unknown -p vellum-web -- -D warnings
 ~/Developer/velm-lock.sh cargo clippy --locked -p vellum-web --all-targets   # the native tests; RULES.md wants zero
 ~/Developer/velm-lock.sh cargo build --locked -p velmd       # a velmd from this tree (needs --sidecar)
-~/Developer/velm-lock.sh node web/tests/e2e.mjs --velmd <path to velmd> [--keep] [--headed] [--only hosted|standalone]
+~/Developer/velm-lock.sh node web/tests/e2e.mjs --velmd <path to velmd> [--keep] [--headed] [--only hosted|standalone|export]
 ```
 
 The e2e needs Chrome (it is found at its usual install path, or pass `--chrome`) and Node 22 or

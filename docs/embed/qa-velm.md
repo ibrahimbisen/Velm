@@ -23,6 +23,10 @@ node web/tests/qa_wkwebview.mjs --velmd <velmd> [--dist web/dist] [--obc <open-b
 node --test web/tests/qa_export_csp.test.mjs web/tests/qa_obc_tauri_events.test.mjs web/tests/qa_ready_order.test.mjs
 cargo test -p vellum-text --test qa_web_glyph_coverage -- --include-ignored
 cargo test -p vellum-link --test qa_provider_ip_host -- --include-ignored
+# QA-VELM2: two tabs, palette, chords, undo; Rule Zero under kills, corruption and purge; VB2's routes
+node web/tests/qa_velm2.e2e.mjs --velmd <velmd> [--dist <a copy of web/dist>] [--only same,stress] [--keep]
+cargo test -p vellum-link --test qa_velm2_provider_whatwg
+cargo test -p vellum-render --test glass_budget
 ```
 
 `vd`, `ready` and `electron` need `--obc`. The driver (`qa_wkdriver.swift`) is a WKWebView in a
@@ -138,10 +142,15 @@ same-origin tab draws at the display's rate.
 | QA-1 | High | **fixed 18:04**, confirmed in WKWebView | VA | `web/tests/qa_export_csp.test.mjs` (now a regression test); `qa_wkwebview.mjs` runs `tauri`, `vd` |
 | QA-2 | High | open | REV-VOBC + CORE3 (host save); VG (the sentence) | `qa_wkwebview.mjs` runs `tauri`, `vd`, `export` |
 | QA-3 | High (OBC is dark by default) | **fixed 18:04**, confirmed (13.5:1) | VA (took strokes.rs, shapes.rs 18:02) | `qa_wkwebview.mjs` run `tauri` (pixels) |
-| QA-4 | Medium | open: engine ready, needs a decision on how fonts reach the browser (VNATIVE 17:55) | manager; VNATIVE | `crates/vellum-text/tests/qa_web_glyph_coverage.rs` |
-| QA-5 | Low | open | CORE2/CORE3 (tauri-shell) | `web/tests/qa_obc_tauri_events.test.mjs` |
-| QA-6 | Low | open | VA (viewer.js, pictures.js) | `qa_wkwebview.mjs` run `ready`; `web/tests/qa_ready_order.test.mjs` |
-| QA-7 | Cosmetic | open | VB2 (vellum-link) | `crates/vellum-link/tests/qa_provider_ip_host.rs` |
+| QA-4 | Medium | **fixed** (VA 19:00); confirmed in Chrome by QA-VELM2 21:10 (`e2e.mjs`: 8 scripts drawn); export follow-up is QA-12 | VA; VNATIVE; VB2 | `crates/vellum-text/tests/qa_web_glyph_coverage.rs`; `web/tests/e2e.mjs` |
+| QA-5 | Low | **fixed** in OBC (`emit_to_main_window`, the shim listens on its own label); confirmed by QA-VELM2 21:00 | CORE2/CORE3 (tauri-shell) | `web/tests/qa_obc_tauri_events.test.mjs` (now a regression test) |
+| QA-6 | Low | **fixed** (VA 19:00); `qa_ready_order.test.mjs` passes with `QA_STRICT=1` (QA-VELM2 21:00); `qa_wkwebview.mjs` run `ready` not re-run | VA (viewer.js, pictures.js) | `qa_wkwebview.mjs` run `ready`; `web/tests/qa_ready_order.test.mjs` |
+| QA-7 | Cosmetic | **fixed** (VB2 18:44); confirmed by QA-VELM2 21:00 against Node's WHATWG `URL` on 62 spellings; the gaps found are QA-8 | VB2 (vellum-link) | `crates/vellum-link/tests/qa_provider_ip_host.rs`, `qa_velm2_provider_whatwg.rs` |
+| QA-8 | Cosmetic | **fixed** by QA-VELM2 21:00 | QA-VELM2 (vellum-link `provider.rs`; VB2 inactive) | `crates/vellum-link/tests/qa_velm2_provider_whatwg.rs` |
+| QA-9 | Low | **fixed** by QA-VELM2 21:00 | QA-VELM2 (`web/board-extras.js`; VP-VIEW inactive) | `web/tests/qa_velm2.e2e.mjs` step "⌥⌘M … B follows" |
+| QA-10 | Medium (a test that measured nothing) | **fixed** by QA-VELM2 20:50 | QA-VELM2 (`vellum-render/tests/glass_budget.rs`, no owner) | `cargo test -p vellum-render --test glass_budget` |
+| QA-11 | Low (harness) | **fixed** by QA-VELM2 20:50 | QA-VELM2 (VWEB's and VG's e2e harnesses; both inactive) | `tools.e2e.mjs`, `structured.e2e.mjs`, `io.e2e.mjs` exit 0 and remove their folders |
+| QA-12 | Medium | open (reported by VA 20:57, not found here) | manager to route: VA, if given VG's `download/raster.rs`, `download/vector.rs`, `web/export.js` | VA's e2e export run |
 
 ### QA-1 (fixed 18:04): an export from a board tab saved nothing in WKWebView, and said it did
 
@@ -255,39 +264,39 @@ n/a = cannot apply to a web page.
 | New board, Open… | yes | library, `velm:new-board`, `velm:open-board` (WK) |
 | Import from Miro… | yes | ⌘V into a board (WK, 13 and 596 objects); the panel with `.rtb` (VG) |
 | Save | yes | live sync, `velm:flush`, pagehide keepalive (WK) |
-| Save as… | yes | VP-ARRANGE: Board ▸ Save as… and ⇧⌘S, the desktop's dialog; flush, duplicate, name the copy, open it, the board keeps its name (`arrange.e2e.mjs`, checked through `GET /api/v1/boards`) |
+| Save as… | yes | VP-ARRANGE: Board ▸ Save as… and ⇧⌘S, the desktop's dialog; flush, duplicate, name the copy, open it, the board keeps its name (`arrange.e2e.mjs`, checked through `GET /api/v1/boards`); **re-checked QA-VELM2 2026-12-09 21:10**: `arrange.e2e.mjs` re-run on the 20:44 bundle, 30/30 |
 | Star this board, Duplicate board, Delete board…, Close board | yes | WK |
 | Export PNG, PDF, SVG, CSV, .velm (5) | partial | all five work through `files: "host"` (WK) and in Chrome (VG); in OBC's Tauri app nothing is saved until QA-2 is fixed |
 | History… | yes | WK |
 | Undo, Redo | yes | buttons and native ⌘Z / ⇧⌘Z (WK) |
-| Commands… | yes | VP-VIEW: ⌘K, the Board menu, and the library page; all 60 commands from the generated table (held to `Command::availability` in every context), the desktop's word match (plus a fuzzy fallback), runnable rows first, keys, ✓ for toggles, greyed rows with the desktop's reason (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
+| Commands… | yes | VP-VIEW: ⌘K, the Board menu, and the library page; all 60 commands from the generated table (held to `Command::availability` in every context), the desktop's word match (plus a fuzzy fallback), runnable rows first, keys, ✓ for toggles, greyed rows with the desktop's reason (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`); **re-checked QA-VELM2 2026-12-09 21:10**: own run (`qa_velm2.e2e.mjs`): ⌘K, words, Enter in two tabs on one board, light and dark; rows, field, sheet and About ≥ 4.5:1 in both themes; `vp_view.e2e.mjs` re-run 30/30 |
 | Find… | yes | find.js (VG) |
-| Cut, Copy, Paste (3) | yes | within a board (VF1; paste WK); between two board tabs over a `BroadcastChannel` and the system clipboard (`application/x-velm-items`), between two servers by the clipboard alone; groups with their members (VP-ARRANGE `arrange.e2e.mjs`) |
+| Cut, Copy, Paste (3) | yes | within a board (VF1; paste WK); between two board tabs over a `BroadcastChannel` and the system clipboard (`application/x-velm-items`), between two servers by the clipboard alone; groups with their members (VP-ARRANGE `arrange.e2e.mjs`); **re-checked QA-VELM2 2026-12-09 21:10**: `arrange.e2e.mjs` re-run 30/30 |
 | Duplicate, Delete, Select all | yes | VF1; WK |
 | Bring to front, Send to back | yes | context menu (VF1); in Arrange ▸ since VP-ARRANGE |
-| Bring forward, Send backward | yes | VP-ARRANGE: Arrange ▸ and ⌘] / ⌘[, the desktop's one-step rule, locked items skipped, one undo step (`arrange.e2e.mjs`) |
-| Group, Ungroup | yes | VP-ARRANGE: ⌘G / ⇧⌘U and Arrange ▸; union box, selection, a real drag moves the members, a grip resizes the box only (as the desktop), one undo step each (`arrange.e2e.mjs`) |
+| Bring forward, Send backward | yes | VP-ARRANGE: Arrange ▸ and ⌘] / ⌘[, the desktop's one-step rule, locked items skipped, one undo step (`arrange.e2e.mjs`); **re-checked QA-VELM2 2026-12-09 21:10**: own run: ⌘] / ⌘[ in tab A, one ⌘Z each, tab B follows |
+| Group, Ungroup | yes | VP-ARRANGE: ⌘G / ⇧⌘U and Arrange ▸; union box, selection, a real drag moves the members, a grip resizes the box only (as the desktop), one undo step each (`arrange.e2e.mjs`); **re-checked QA-VELM2 2026-12-09 21:10**: own run: ⌘G, ⌘Z, ⇧⌘Z, ⇧⌘U in tab A; tab B follows each; the members never move |
 | Lock, Unlock | yes | VF1 |
-| Align left / centre / right / top / middle / bottom (6) | yes | VP-ARRANGE: Arrange ▸ and the palette; the selection's box, locked items anchor and stay, one undo step each (`arrange.e2e.mjs`) |
-| Distribute horizontally / vertically (2) | yes | VP-ARRANGE: Arrange ▸; equal gaps, outer items stay, one undo step each (`arrange.e2e.mjs`) |
+| Align left / centre / right / top / middle / bottom (6) | yes | VP-ARRANGE: Arrange ▸ and the palette; the selection's box, locked items anchor and stay, one undo step each (`arrange.e2e.mjs`); **re-checked QA-VELM2 2026-12-09 21:10**: own run: Align top from the palette, ⌘Z back in one step, ⇧⌘Z again, tab B follows; A aligning while B distributes at the same moment converges, velmd agrees |
+| Distribute horizontally / vertically (2) | yes | VP-ARRANGE: Arrange ▸; equal gaps, outer items stay, one undo step each (`arrange.e2e.mjs`); **re-checked QA-VELM2 2026-12-09 21:10**: own run (the concurrent step above); `arrange.e2e.mjs` 30/30 |
 | Zoom in, Zoom out, Zoom to fit, Zoom to 100% | yes | chrome.js menu and keys |
-| Zoom to selection | yes | VP-ARRANGE: ⇧⌘2, the selection menu and the zoom menu; greyed with nothing selected, as the desktop (`arrange.e2e.mjs`) |
-| Minimap | yes | VP-VIEW: ⌥⌘M, the palette and a view-island button; 200 × 132 bottom right, hidden under 500 × 360 and while presenting, kept in velmd; a press or drag moves the view (the desktop's is display-only) (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
+| Zoom to selection | yes | VP-ARRANGE: ⇧⌘2, the selection menu and the zoom menu; greyed with nothing selected, as the desktop (`arrange.e2e.mjs`); **re-checked QA-VELM2 2026-12-09 21:10**: `arrange.e2e.mjs` re-run 30/30 |
+| Minimap | yes | VP-VIEW: ⌥⌘M, the palette and a view-island button; 200 × 132 bottom right, hidden under 500 × 360 and while presenting, kept in velmd; a press or drag moves the view (the desktop's is display-only) (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`); **re-checked QA-VELM2 2026-12-09 21:10**: own run: ⌥⌘M; **QA-9 found and fixed**: a second page on the same velmd did not follow until a reload |
 | Properties panel | yes | inspect.js (VF2) |
-| Go to start view, Set start view here | yes | VP-VIEW: kept where the desktop keeps it (`library.json` `start_views`, through velmd; not the CRDT); "Start view set", Go back to it or fit, a board opens at it unless its address names a place (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
-| Presentation mode | yes | VP-VIEW: ⇧⌘P; frames in the desktop's order, fitted; → ← Space Page Up/Down Home End, no wrap; Esc or ⇧⌘P leaves; the desktop's empty-deck sentence; full screen on a page with no host; in a host `velm:presentation` / `velm:end-presentation` and the tab strip hidden (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
-| Settings… | yes | VP-VIEW: ⌘, opens the desktop's Board band (Align objects, Snap to grid, Fetch link previews) kept in velmd beside the desktop's keys; a host that says `settings: "host"` gets `velm:open-settings` and shows them itself (`velm:settings` / `velm:set-setting`, protocol §9); every tab and the host follow a change (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
-| Translucent chrome | n/a | a web page cannot draw the system's material: the browser or host composites it. The palette greys the row with that reason (VP-VIEW) |
-| Fetch link previews (switch) | yes | VP-VIEW: in Settings and the palette, the desktop's toasts; off, velmd makes no network request (VB2) and every board stops asking; on again, the loop comes back; *Fill in link cards* fetches off-screen cards too (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
+| Go to start view, Set start view here | yes | VP-VIEW: kept where the desktop keeps it (`library.json` `start_views`, through velmd; not the CRDT); "Start view set", Go back to it or fit, a board opens at it unless its address names a place (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`); **re-checked QA-VELM2 2026-12-09 21:10**: own run: both from the palette in a dark tab, velmd keeps `[x, y, zoom]`, a reload opens there |
+| Presentation mode | yes | VP-VIEW: ⇧⌘P; frames in the desktop's order, fitted; → ← Space Page Up/Down Home End, no wrap; Esc or ⇧⌘P leaves; the desktop's empty-deck sentence; full screen on a page with no host; in a host `velm:presentation` / `velm:end-presentation` and the tab strip hidden (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`); **re-checked QA-VELM2 2026-12-09 21:10**: own run: ⇧⌘P with no frame says the desktop's sentence (dark); `vp_view.e2e.mjs` re-run 30/30 |
+| Settings… | yes | VP-VIEW: ⌘, opens the desktop's Board band (Align objects, Snap to grid, Fetch link previews) kept in velmd beside the desktop's keys; a host that says `settings: "host"` gets `velm:open-settings` and shows them itself (`velm:settings` / `velm:set-setting`, protocol §9); every tab and the host follow a change (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`); **re-checked QA-VELM2 2026-12-09 21:10**: `vp_view.e2e.mjs` re-run 30/30; across pages see QA-9 |
+| Translucent chrome | n/a | a web page cannot draw the system's material: the browser or host composites it. The palette greys the row with that reason (VP-VIEW); **re-checked QA-VELM2 2026-12-09 21:10**: agreed |
+| Fetch link previews (switch) | yes | VP-VIEW: in Settings and the palette, the desktop's toasts; off, velmd makes no network request (VB2) and every board stops asking; on again, the loop comes back; *Fill in link cards* fetches off-screen cards too (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`); **re-checked QA-VELM2 2026-12-09 21:10**: `vp_view.e2e.mjs` re-run 30/30 |
 | Align objects, Snap to grid | yes | VF1 |
 | Fill in link cards | yes | WK `links` (18:04 bundle): title and blurb from the page, through velmd |
-| Keyboard shortcuts, Documentation, About | yes | VP-VIEW: a sheet generated from the command table (only keys the page binds); the desktop's document list, links through `window.open` (the host's `velm:open-link` in a host); About with the version, build and server (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
+| Keyboard shortcuts, Documentation, About | yes | VP-VIEW: a sheet generated from the command table (only keys the page binds); the desktop's document list, links through `window.open` (the host's `velm:open-link` in a host); About with the version, build and server (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`); **re-checked QA-VELM2 2026-12-09 21:10**: own run: the sheet and About ≥ 4.5:1 in light and dark; `vp_view.e2e.mjs` 30/30 |
 
 The desktop's submenus (Export, Move to, Arrange, Background colour, Grid, Transparency, Accent
 colour, Grid colour, Grid opacity) are covered by the rows above or are preferences the web client
 deliberately leaves to the host (boards.js, `SettingsTab::General`).
 
-**Tools, widgets, text, library, sync and theme** (16 rows): **15 yes, 0 partial, 1 no.**
+**Tools, widgets, text, library, sync and theme** (16 rows): **16 yes, 0 partial, 0 no** (QA-VELM2, 21:10).
 
 | Feature | Web | Evidence |
 |---|---|---|
@@ -302,10 +311,119 @@ deliberately leaves to the host (boards.js, `SettingsTab::General`).
 | Table, Kanban, Mind map, Chart | yes | VF2 |
 | Link cards from a pasted address | yes | WK `links`; VF2 |
 | Text: caret, typing, bold, italic | yes | WK: native double-click and typing; bold, italic and bold italic drawn (snapshot). IME composition is handled in tools.js but was not driven here |
-| Words in non-Latin scripts and emoji | no | QA-4 |
+| Words in non-Latin scripts and emoji | yes | QA-4 fixed (VA 19:00, VNATIVE, VB2's font routes). **Re-checked QA-VELM2 2026-12-09 21:10** in Chrome against a sidecar (`e2e.mjs` re-run, 31/31): Arabic, Hebrew, Japanese, Korean, Chinese, Thai, Devanagari and emoji drawn, none missing, faces from velmd; Han follows the host's language. Not re-run in WKWebView. Open: a first PNG export of words not yet on screen still draws boxes (VA 20:57, QA-12) |
 | Library: folders, stars, trash, search inside boards, rename, duplicate | yes | WK |
 | Live sync, reload, velmd restart | yes | WK |
 | Pictures in exports, large PNG tiling | yes | WK (`io`), VG |
 | Light and dark from the host | yes | UI, canvas and ink follow live (WK pixels) |
 
-Together: **69 yes, 5 partial, 1 no, 1 n/a** of 76.
+Together: **70 yes, 5 partial, 0 no, 1 n/a** of 76 (QA-VELM2, 21:10).
+
+## QA-VELM2: independent re-check (2026-12-09, 20:40–21:15)
+
+QA-VELM2 took this file over from QA-VELM (inactive). Nothing below is taken from a worker's
+report: each claim was run again on a snapshot taken under `velm-lock.sh` (velmd debug build
+20:44, `web/dist` 20:44, `1c6a0d1…-dirty`, with QA-8's fix in the wasm), in headless Chrome 158
+with WebGPU, against throwaway velmd data folders. Load average 10–26 throughout (other agents'
+builds).
+
+| Run | Result |
+|---|---|
+| `vp_view.e2e.mjs` | 30/30 |
+| `arrange.e2e.mjs` | 30/30 |
+| `e2e.mjs` (hosted with a token, standalone; locale, fonts in 8 scripts, restart) | 31/31 |
+| `tools.e2e.mjs` (incl. every script in every widget) | 36/36 steps; exited 1 on its own cleanup (QA-11, fixed) |
+| `structured.e2e.mjs`, `io.e2e.mjs` | 17/17, all passed |
+| `node --test web/tests/*.test.mjs` | 205: 204 pass, 1 todo, 0 fail |
+| QA bug tests with `QA_STRICT=1` | QA-1, QA-6, QA-5 (after its fix was found in OBC) pass |
+| `cargo test -p vellum-link` (+ `--no-default-features`), `clippy -p vellum-link -p vellum-render --all-targets -D warnings` | pass, clean |
+| `cargo test -p vellum-render --test glass_budget` | fails every run before QA-10's fix; 4/4 three runs in a row after, under load |
+| **`web/tests/qa_velm2.e2e.mjs`** (new, below) | **19/19** (21:08), exit 0, its folders removed |
+| `tools.e2e.mjs` after QA-11's fix | 36/36, its folder removed |
+
+`node web/tests/qa_velm2.e2e.mjs --velmd <velmd> [--dist <copy of web/dist>] [--only same,stress]`
+is this re-check as a test. Real keys and the palette, two pages of one browser on one board
+(A light, B dark), every result read back from both tabs and from velmd:
+
+- **same board, two tabs**: an edit in A reaches B and velmd; Align top from ⌘K, ⌘Z back in one
+  step, ⇧⌘Z again; ⌘G, ⌘Z, ⇧⌘Z, ⇧⌘U with the members never moving; ⌘] / ⌘[ each undone by
+  one ⌘Z; **⌘Z in one tab never undoes the other tab's edit**; A aligning while B distributes
+  at the same moment converges in both tabs and on velmd; the palette, its field, the shortcut
+  sheet and About at ≥ 4.5:1 in light and in dark; Set / Go to start view from the palette,
+  kept by velmd, a reload opens there; ⌥⌘M in A shows the minimap in B too (QA-9); ⇧⌘P with
+  no frame says the desktop's sentence and does not present.
+- **Rule Zero under stress** (two host pages framing the library as OBC does, a sidecar with a
+  token): velmd **SIGKILLed** while both hosts paste 60 stickies each (48 on velmd at the kill),
+  restarted on a new port and token, `velm:init` again: both tabs and velmd hold all 120, the
+  board passes `PRAGMA integrity_check`. Then 300 stickies in one burst with velmd SIGKILLed
+  150 ms in: all 420 on velmd after the restart, the file intact.
+- **A corrupted board** (first 4 KiB overwritten while velmd is stopped): velmd starts, the
+  other boards list whole, the corrupt one answers 404 and is left out of the list; the tab
+  that still had it open keeps editing and its `velm:flush` answers `unsaved: true`; after all
+  that the file is byte-identical to the corrupted one, not removed or renamed, and no file in
+  the folder changed.
+- **Delete permanently**: a board not in Recently deleted → 409, file kept; forged ids
+  (`..%2F…`, `%2E%2E`, `Keep.vellum`, `../<id>`, empty) refused; once trashed (the tab's
+  If-Match write), purge removes exactly `<id>.vellum` and its `-wal`/`-shm`; its duplicate,
+  a board whose name starts with its id, and every other board stay and pass integrity; Empty
+  Recently deleted removes only what is in it. A board purged while a tab still has it open is
+  **not** brought back by that tab's next save (`unsaved: true`, no file).
+- **VB2's routes**: export SVG (the board's words inside) and PNG at scale 0.25; PDF of a board
+  without frames → 409 "no frames" as specified; refusals (format, scale 9 and 0, an unknown
+  frame or board, no token); the font list for Japanese + Arabic and one face
+  (`font/sfnt`, sfnt magic, the listed length); refusals (no token, no chars, `bold=2`, 4 KiB+
+  of characters, a traversal id, an unknown id); a desktop push without If-Match after a tab's
+  star with If-Match keeps the star and takes the push's new folder; a stale If-Match → 409;
+  `last_push` never shown.
+
+### Bugs found by QA-VELM2
+
+**QA-8 (cosmetic, fixed): link-card names for addresses `provider_for` could not read.**
+Against Node's WHATWG `URL` on 62 spellings, QA-7's fix holds for every IP address a browser
+opens, but four fell through to the name rule: `http://%31%32%37.0.0.1/` and full-width digits
+(a browser opens 127.0.0.1) were named "0", and so were a port past 65535 and a host with a
+space; `1.2.3.4..`, `example..com` and `example.com..` were named ""; `example.com.` (a fully
+qualified name) "Com", `example.co.uk.` "Uk". Fix (`provider.rs`): a host that still ends in a
+number after `address_name` gets no name; one trailing dot is dropped before naming; a name
+with an empty label gets none. Test: `crates/vellum-link/tests/qa_velm2_provider_whatwg.rs`
+(the probe before the fix printed the wrong names; the test passes after).
+
+**QA-9 (low, fixed): a setting changed in one page did not reach another page on the same
+velmd.** ⌥⌘M in tab A showed the minimap there and velmd kept it, but tab B (another page,
+not a tab of the same shell) kept its old switches until a reload: `board-extras.js` only told
+the host (`velm:settings-changed`), so two browser tabs, or two OBC windows each with a shell,
+never heard. Fix: a `BroadcastChannel` named after the server (never the token) rings the
+other pages, which read the switches again; they also read them again when the page becomes
+visible. Test: `qa_velm2.e2e.mjs` "⌥⌘M in A … B follows" (failed before, passes after).
+
+**QA-10 (medium, fixed): `glass_budget` measured no GPU time at all.** The "known GPU timing"
+failure was not timing. On this Mac (Apple M6, macOS 27, wgpu 30 on Metal) the timestamp
+resolve sat in the same command buffer as the work and ran before the closing sentinel's
+end-of-pass sample was written, so it copied the **previous run's** end time: every end tick
+was older than its start (`t0=…912806458 t1=…857100125`), the saturating difference was 0, the
+two budget tests passed on the CPU half alone, and *the flat fallback is cheaper* failed
+comparing 0.1 µs with 0.0 µs — every run, idle or loaded. Fix (`tests/glass_budget.rs`): the
+resolve goes in its own command buffer after the measured one has finished; an out-of-order
+bracket or a zero GPU time for the blur now fails as a broken measurement. Measured after:
+material 56–85 µs GPU + 44–97 µs CPU at 1440×900, 104–129 µs GPU at 2880×1800, flat 0.1 µs;
+the budget (500 µs) unchanged. RULES.md's paragraph says so.
+
+**QA-11 (low, fixed): three e2e harnesses failed after passing.** `tools.e2e.mjs` (and the same
+code in `structured.e2e.mjs`) killed Chrome and removed its profile at once, without waiting;
+Chrome's helpers were still writing, `rmSync` threw `ENOTEMPTY`, the run exited 1 after 36/36
+steps and left its temp folder (about thirty such folders from earlier runs were in `$TMPDIR`). Fix: wait
+for every child to exit, then remove with retries, as `arrange.e2e.mjs` does; `io.e2e.mjs` got
+the retries.
+
+### Noted, not bugs here
+
+- An unreadable board disappears from the library without a word (velmd leaves it out of the
+  list and answers 404; the desktop's `rescan` does the same and also drops its filing). Its
+  file is untouched, so nothing is lost; a "this board cannot be opened" card would say why.
+- `POST /api/v1/library` over a `library.json` that will not parse writes the three filing keys
+  over it (`merged` starts from empty), so keys only the desktop wrote (`start_views`, the
+  switches) are lost with the corrupt file. Boards are untouched.
+- Purge (here and on the desktop) leaves the board's `start_views` entry; a new board later made
+  with the same name would open at the old camera.
+- Not re-run by QA-VELM2: the WKWebView harness (`qa_wkwebview.mjs`), so QA-2's OBC fix
+  (REV-VOBC 18:32/19:04) and QA-6 in WebKit are still to be confirmed there.
