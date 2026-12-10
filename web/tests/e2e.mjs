@@ -2073,6 +2073,17 @@ async function exportRun(cdp) {
     expect(report.lines > 0, `the PDF drew no line itself: ${JSON.stringify(pdfFirst.report)}`);
     expect(report.boxes === 0, `the PDF's own lines hold NO GLYPHs: ${JSON.stringify(pdfFirst.report)}`);
     expect((text.match(/\/Subtype \/Image/g) || []).length >= (report.lines || 1), 'a pictured line is not in the file');
+    // And its words over each picture, so the file can be searched, selected and copied: each
+    // pictured line set invisibly (rendering mode 3, a marked-content sequence of its own), and
+    // every character of the stickies named by an invisible font's one-byte `/ToUnicode` codes.
+    const invisible = (text.match(/\/Span BMC\s+q\s+BT\s+3 Tr\b/g) || []).length;
+    expect(invisible >= report.lines, `the PDF sets ${invisible} invisible line(s) over ${report.lines} picture(s)`);
+    const named = new Set();
+    for (const [, hex] of text.matchAll(/^<[0-9A-F]{2}> <((?:[0-9A-F]{4})+)>$/gm)) {
+      named.add(String.fromCharCode(...hex.match(/.{4}/g).map((unit) => parseInt(unit, 16))));
+    }
+    const unnamed = [...stickies.join('')].filter((ch) => ch.trim() && !named.has(ch));
+    expect(unnamed.length === 0, `no invisible glyph says ${JSON.stringify(unnamed)}`);
 
     // The truth: the frame on screen, every face its words need fetched by the canvas itself.
     const truth = await open(board.id, '&zoom=0.5&cx=450&cy=300');
