@@ -32,8 +32,8 @@ use std::collections::{HashMap, HashSet};
 
 use vellum_export::pdf::PdfOptions;
 use vellum_export::{
-    Affine, BoardSource, Cluster, ExportError, FontSpec, Geometry, ImageData, ImageRef, Item, ItemId,
-    Kind, PicturedLine, Point, Rect, Scene, Scope, Style, TextBlock, TextLine, ZOrder,
+    Affine, BoardSource, Cluster, ExportError, FontSpec, Geometry, ImageData, ImageRef, Item,
+    ItemId, Kind, PicturedLine, Point, Rect, Scene, Scope, Style, TextBlock, TextLine, ZOrder,
 };
 use vellum_text::{
     BUNDLED_FAMILY, FontId, GlyphContent, GlyphImage, Layout, LayoutParams, StyledText, TextEngine,
@@ -74,7 +74,11 @@ fn line_params(size: f64) -> LayoutParams {
 /// PDF writer can embed and set as text.
 pub fn bundled_faces(engine: &mut TextEngine) -> HashSet<FontId> {
     let probe = StyledText::plain("Hamburgefonstiv 0123456789");
-    engine.layout(&probe, &line_params(14.0)).glyphs().map(|glyph| glyph.font).collect()
+    engine
+        .layout(&probe, &line_params(14.0))
+        .glyphs()
+        .map(|glyph| glyph.font)
+        .collect()
 }
 
 /// One line of an export's words, laid out as a pictured line is drawn.
@@ -89,7 +93,9 @@ pub fn settable(layout: &Layout, words: &str, embedded: bool, bundled: &HashSet<
     if embedded {
         layout.glyphs().all(|glyph| bundled.contains(&glyph.font))
     } else {
-        words.chars().all(|ch| u32::from(ch) < 256 || needs_no_glyph(ch))
+        words
+            .chars()
+            .all(|ch| u32::from(ch) < 256 || needs_no_glyph(ch))
     }
 }
 
@@ -102,13 +108,22 @@ pub fn settable(layout: &Layout, words: &str, embedded: bool, bundled: &HashSet<
 /// the board says.
 pub fn words(layout: &Layout, words: &str, size: f64) -> PicturedLine {
     let Some(line) = layout.lines.first() else {
-        return PicturedLine { advance: 0.0, size, clusters: Vec::new() };
+        return PicturedLine {
+            advance: 0.0,
+            size,
+            clusters: Vec::new(),
+        };
     };
-    // The glyphs are in visual order; a cluster's glyphs are next to one another.
+    // The glyphs are in the paragraph's direction: left to right, or right to left in a
+    // right-to-left paragraph (`cosmic-text` lays one out from the right). A cluster's glyphs
+    // are next to one another either way.
     let mut drawn: Vec<(usize, f64, f64)> = Vec::new();
     let mut last: Option<std::ops::Range<usize>> = None;
     for glyph in &line.glyphs {
-        let (left, right) = (f64::from(glyph.x), f64::from(glyph.x) + f64::from(glyph.advance));
+        let (left, right) = (
+            f64::from(glyph.x),
+            f64::from(glyph.x) + f64::from(glyph.advance),
+        );
         match drawn.last_mut() {
             Some((_, from, to)) if last.as_ref() == Some(&glyph.cluster) => {
                 *from = from.min(left);
@@ -118,6 +133,15 @@ pub fn words(layout: &Layout, words: &str, size: f64) -> PicturedLine {
         }
         last = Some(glyph.cluster.clone());
     }
+    // Left to right as drawn, the order a reader expects a page's glyphs in: a right-to-left
+    // paragraph's turned round, then by centre, so a cluster with no width sits between the
+    // two it was drawn between.
+    if let (Some(head), Some(tail)) = (line.glyphs.first(), line.glyphs.last())
+        && head.x > tail.x
+    {
+        drawn.reverse();
+    }
+    drawn.sort_by(|a, b| (a.1 + a.2).total_cmp(&(b.1 + b.2)));
     // Where each cluster's characters end: where the next one in reading order starts.
     let mut starts: Vec<usize> = drawn.iter().map(|(start, _, _)| *start).collect();
     starts.sort_unstable();
@@ -134,10 +158,18 @@ pub fn words(layout: &Layout, words: &str, size: f64) -> PicturedLine {
             let end = starts.get(at).copied().unwrap_or(words.len());
             let from = if start == starts[0] { 0 } else { start };
             let text = words.get(from..end)?.to_owned();
-            Some(Cluster { text, x: left, width: right - left })
+            Some(Cluster {
+                text,
+                x: left,
+                width: right - left,
+            })
         })
         .collect();
-    PicturedLine { advance: f64::from(line.width), size, clusters }
+    PicturedLine {
+        advance: f64::from(line.width),
+        size,
+        clusters,
+    }
 }
 
 /// Pixels per board unit for a line set at `size` and `extent` (board units) on a page of
@@ -183,7 +215,10 @@ pub fn draw_line(
     let line = layout.lines.first()?;
     // The ink's own left edge: zero for a line laid out from the left, which every line here
     // is, but read rather than assumed — a right-to-left line is reordered, not mirrored.
-    let left = layout.glyphs().map(|glyph| f64::from(glyph.x)).fold(f64::INFINITY, f64::min);
+    let left = layout
+        .glyphs()
+        .map(|glyph| f64::from(glyph.x))
+        .fold(f64::INFINITY, f64::min);
     let left = if left.is_finite() { left.min(0.0) } else { 0.0 };
     let pad = (size * OVERHANG * scale).ceil();
     let width = ((f64::from(layout.extent.width) - left) * scale).ceil() + 2.0 * pad;
@@ -204,15 +239,34 @@ pub fn draw_line(
             boxes += 1;
         }
         let physical = glyph.physical(origin, scale as f32);
-        let Some(image) = engine.rasterise(physical.key) else { continue };
+        let Some(image) = engine.rasterise(physical.key) else {
+            continue;
+        };
         if image.is_blank() {
             continue;
         }
-        blit(&mut pixels, (w, h), &image, (physical.x + image.left, physical.y - image.top), colour);
+        blit(
+            &mut pixels,
+            (w, h),
+            &image,
+            (physical.x + image.left, physical.y - image.top),
+            colour,
+        );
     }
     // `PlacedGlyph::physical` truncates a baseline onto the pixel grid; so is the pen's.
-    let pen = (f64::from(origin.0), (f64::from(line.baseline) * scale + pad).trunc());
-    Some(Picture { pixels, width: w, height: h, scale, pen, advance: f64::from(line.width), boxes })
+    let pen = (
+        f64::from(origin.0),
+        (f64::from(line.baseline) * scale + pad).trunc(),
+    );
+    Some(Picture {
+        pixels,
+        width: w,
+        height: h,
+        scale,
+        pen,
+        advance: f64::from(line.width),
+        boxes,
+    })
 }
 
 /// `x × y / 255`, rounded.
@@ -223,7 +277,12 @@ pub fn mul(x: u8, y: u8) -> u8 {
 /// `colour` (straight) at `coverage`, premultiplied.
 pub fn tint(colour: [u8; 4], coverage: u8) -> [u8; 4] {
     let alpha = mul(colour[3], coverage);
-    [mul(colour[0], alpha), mul(colour[1], alpha), mul(colour[2], alpha), alpha]
+    [
+        mul(colour[0], alpha),
+        mul(colour[1], alpha),
+        mul(colour[2], alpha),
+        alpha,
+    ]
 }
 
 /// Premultiplied `source` over premultiplied `target`.
@@ -249,7 +308,9 @@ fn blit(pixels: &mut [u8], size: (u32, u32), image: &GlyphImage, at: (i32, i32),
                 continue;
             }
             let from = (row as usize * image.width as usize + column as usize) * step;
-            let Some(source) = image.data.get(from..from + step) else { continue };
+            let Some(source) = image.data.get(from..from + step) else {
+                continue;
+            };
             let ink = match image.content {
                 GlyphContent::Coverage => tint(colour, source[0]),
                 // Never asked for (cosmic-text asks swash for alpha masks), but a face may
@@ -261,7 +322,12 @@ fn blit(pixels: &mut [u8], size: (u32, u32), image: &GlyphImage, at: (i32, i32),
                 // A colour glyph is drawn as it is, whatever the run's colour: straight RGBA.
                 GlyphContent::Color => {
                     let alpha = source[3];
-                    [mul(source[0], alpha), mul(source[1], alpha), mul(source[2], alpha), alpha]
+                    [
+                        mul(source[0], alpha),
+                        mul(source[1], alpha),
+                        mul(source[2], alpha),
+                        alpha,
+                    ]
                 }
             };
             let to = (y as usize * size.0 as usize + x as usize) * 4;
@@ -303,8 +369,21 @@ impl Picture {
                 pixels[to..to + 4].copy_from_slice(&self.sample(u, v));
             }
         }
-        let rect = Rect::new(bounds.x, bounds.y, f64::from(w) / self.scale, f64::from(h) / self.scale);
-        Some((Self { pixels, width: w, height: h, ..*self }, rect))
+        let rect = Rect::new(
+            bounds.x,
+            bounds.y,
+            f64::from(w) / self.scale,
+            f64::from(h) / self.scale,
+        );
+        Some((
+            Self {
+                pixels,
+                width: w,
+                height: h,
+                ..*self
+            },
+            rect,
+        ))
     }
 
     /// The premultiplied pixel at `(u, v)`, between pixel centres; transparent outside.
@@ -317,9 +396,19 @@ impl Picture {
             }
             let index = (y as usize * self.width as usize + x as usize) * 4;
             let p = &self.pixels[index..index + 4];
-            [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]
+            [
+                f64::from(p[0]),
+                f64::from(p[1]),
+                f64::from(p[2]),
+                f64::from(p[3]),
+            ]
         };
-        let (a, b, c, d) = (at(x0, y0), at(x0 + 1.0, y0), at(x0, y0 + 1.0), at(x0 + 1.0, y0 + 1.0));
+        let (a, b, c, d) = (
+            at(x0, y0),
+            at(x0 + 1.0, y0),
+            at(x0, y0 + 1.0),
+            at(x0 + 1.0, y0 + 1.0),
+        );
         let mut out = [0_u8; 4];
         for (channel, value) in out.iter_mut().enumerate() {
             let top = a[channel] + (b[channel] - a[channel]) * fx;
@@ -337,7 +426,8 @@ impl Picture {
                 pixel.copy_from_slice(&[0, 0, 0, 0]);
             } else if alpha < 255 {
                 for channel in &mut pixel[..3] {
-                    let value = (u32::from(*channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
+                    let value =
+                        (u32::from(*channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
                     *channel = value.min(255) as u8;
                 }
             }
@@ -404,21 +494,32 @@ impl<'s, S: BoardSource> Pictured<'s, S> {
             boxes: 0,
             left: 0,
         };
-        for item in items.iter().filter(|item| only.is_none_or(|only| only.contains(&item.id))) {
+        for item in items
+            .iter()
+            .filter(|item| only.is_none_or(|only| only.contains(&item.id)))
+        {
             let Some(block) = &item.text else { continue };
-            let Some(frame) = item.frame.and_then(|id| frames.get(&id)) else { continue };
+            let Some(frame) = item.frame.and_then(|id| frames.get(&id)) else {
+                continue;
+            };
             let page = points_per_unit(*frame);
             for (index, line) in block.lines.iter().enumerate() {
                 if line.is_blank() {
                     continue;
                 }
-                let Some(font) =
-                    line.spans.iter().map(|span| &span.font).max_by(|a, b| a.size.total_cmp(&b.size))
+                let Some(font) = line
+                    .spans
+                    .iter()
+                    .map(|span| &span.font)
+                    .max_by(|a, b| a.size.total_cmp(&b.size))
                 else {
                     continue;
                 };
                 let plain = line.plain_text();
-                let embedded = line.spans.iter().all(|span| inner.font(&span.font).is_some());
+                let embedded = line
+                    .spans
+                    .iter()
+                    .all(|span| inner.font(&span.font).is_some());
                 let layout = lay_line(engine, &plain, font.size);
                 if settable(&layout, &plain, embedded, &bundled) {
                     continue;
@@ -441,9 +542,13 @@ impl<'s, S: BoardSource> Pictured<'s, S> {
                 picture.frame = item.frame;
                 picture.z = above(&item.z, index);
                 // The item's opacity covers its words, as it does on the page.
-                picture.style = Style { opacity: item.style.opacity, ..Style::NONE };
+                picture.style = Style {
+                    opacity: item.style.opacity,
+                    ..Style::NONE
+                };
                 picture.image = Some(ImageRef::new(key.clone()));
-                this.images.insert(key, ImageData::encoded("image/png", png));
+                this.images
+                    .insert(key, ImageData::encoded("image/png", png));
                 this.pictures.push((item.id, picture));
                 this.lines += 1;
             }
@@ -453,8 +558,14 @@ impl<'s, S: BoardSource> Pictured<'s, S> {
 
     /// The picture items standing in for lines of `items`: a selection's scope names items by
     /// id, and must name these too.
-    pub fn pictures_of<'a>(&'a self, items: &'a HashSet<ItemId>) -> impl Iterator<Item = ItemId> + 'a {
-        self.pictures.iter().filter(|(of, _)| items.contains(of)).map(|(_, picture)| picture.id)
+    pub fn pictures_of<'a>(
+        &'a self,
+        items: &'a HashSet<ItemId>,
+    ) -> impl Iterator<Item = ItemId> + 'a {
+        self.pictures
+            .iter()
+            .filter(|(of, _)| items.contains(of))
+            .map(|(_, picture)| picture.id)
     }
 
     /// `scope` over this board: a selection names the pictures of its `members`' lines too. A
@@ -482,7 +593,10 @@ fn line_picture(
     font: &FontSpec,
     page: f64,
 ) -> Option<(Rect, Option<Vec<u8>>, usize)> {
-    let extent = (f64::from(layout.extent.width), f64::from(layout.extent.height));
+    let extent = (
+        f64::from(layout.extent.width),
+        f64::from(layout.extent.height),
+    );
     let scale = picture_scale(page, font.size, extent)?;
     // Opaque, as the writer sets its text (`set_fill_rgb`): the item's opacity is the
     // picture's own, as it is the text's.
@@ -490,7 +604,9 @@ fn line_picture(
         .spans
         .iter()
         .find(|span| !span.text.trim().is_empty())
-        .map_or([0, 0, 0, 255], |span| [span.color.r, span.color.g, span.color.b, 255]);
+        .map_or([0, 0, 0, 255], |span| {
+            [span.color.r, span.color.g, span.color.b, 255]
+        });
     let drawn = draw_line(engine, layout, font.size, scale, ink)?;
     let pen = block.line_origin(item.text_box(), line, drawn.advance);
     let rect = Rect::new(
@@ -573,8 +689,15 @@ pub fn pdf<S: BoardSource>(
 ) -> Result<Written, ExportError> {
     let members: HashSet<ItemId> = scope.members(source).into_iter().collect();
     let page = options.page;
-    let pictured = Pictured::new(source, engine, Some(&members), |frame| page.points_per_unit(frame));
+    let pictured = Pictured::new(source, engine, Some(&members), |frame| {
+        page.points_per_unit(frame)
+    });
     let scene = Scene::collect(&pictured, &pictured.scope(scope, &members))?;
     let bytes = vellum_export::pdf::write(&scene, options)?;
-    Ok(Written { bytes, lines: pictured.lines, boxes: pictured.boxes, left: pictured.left })
+    Ok(Written {
+        bytes,
+        lines: pictured.lines,
+        boxes: pictured.boxes,
+        left: pictured.left,
+    })
 }

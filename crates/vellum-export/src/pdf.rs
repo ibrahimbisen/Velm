@@ -59,9 +59,22 @@
 //!   included), its widths in whole thousandths of an em and the rounding taken back
 //!   with `TJ` adjustments before it reaches half of one, so no glyph lands more
 //!   than half a thousandth of an em from where the picture shows its character.
+//! - **Each line is a marked-content sequence of its own** (`/Span BMC … EMC`).
+//!   pdf.js ends a text item there and puts each item's characters into reading
+//!   order by themselves, so no line's words are reordered with another's — two
+//!   stickies side by side included. Readers that read by position ignore it.
 //! - **The picture is not changed.** The words are text objects of their own,
 //!   inside `q`/`Q`, with nothing painted: taking them out leaves the page stream
 //!   exactly as it is without them (`tests/pdf_words.rs` checks so).
+//!
+//! What a reader then makes of a line that mixes directions is its own bidi rule's
+//! doing, as with any PDF of a shaped page: PDFKit reads `Hi مرحبا there` as it is
+//! typed; pdf.js reads a whole line as right to left once a third of it is, and
+//! poppler decides a direction for the whole page. A line in one direction, digits
+//! included, reads back as typed in PDFKit and pdf.js. pdf.js also leaves out the
+//! zero-width joiners of emoji sequences (it skips format characters in every PDF),
+//! and when a right-to-left line's leftmost letter carries a vowel mark, it reads
+//! that mark as a text item of its own (it does not measure a text item from a mark).
 
 use crate::error::ExportError;
 use crate::font::{Descriptor, Face};
@@ -304,14 +317,17 @@ fn hidden_glyphs(line: &PicturedLine) -> Vec<HiddenGlyph> {
     glyphs
 }
 
-/// Whether `ch` belongs to a right-to-left script (bidi class R or AL): the blocks
-/// PDF readers test for it (pdf.js's `isRTLRangeFor`, Hebrew to Arabic Extended-A and
-/// both presentation-form blocks), and the right-to-left blocks past the BMP.
+/// Whether `ch` is a right-to-left letter (bidi class R or AL): the blocks PDF
+/// readers test for it (pdf.js's `isRTLRangeFor`, Hebrew to Arabic Extended-A and
+/// both presentation-form blocks), and the right-to-left blocks past the BMP — but
+/// not the Arabic-Indic digits, which are numbers and run left to right.
 fn right_to_left(ch: char) -> bool {
-    matches!(
-        u32::from(ch),
-        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF
-    )
+    let value = u32::from(ch);
+    !matches!(value, 0x0660..=0x0669 | 0x06F0..=0x06F9)
+        && matches!(
+            value,
+            0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF
+        )
 }
 
 struct Builder<'a> {
@@ -971,6 +987,10 @@ impl<'a> Builder<'a> {
         if glyphs.is_empty() {
             return;
         }
+        // A marked-content sequence of its own: pdf.js ends a text item at one and puts
+        // each item into reading order by itself, so no other line's words are reordered
+        // with these. Readers that read by position ignore it.
+        content.begin_marked_content(Name(b"Span"));
         // Inside `q`/`Q`: the rendering mode is graphics state, and the item's next
         // line may be set text.
         content.save_state();
@@ -1008,6 +1028,7 @@ impl<'a> Builder<'a> {
         show(content, &mut run);
         content.end_text();
         content.restore_state();
+        content.end_marked_content();
     }
 
     /// The bytes of one run: two-byte glyph ids for an embedded font, WinAnsi bytes
@@ -1584,5 +1605,88 @@ mod tests {
         assert_eq!(jpeg_size(&[0xFF, 0xD8]), None);
         assert_eq!(jpeg_size(&[]), None);
         assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x00]), None);
+    }
+
+    #[test]
+    fn invisible_codes_are_every_byte_but_nul_and_the_space() {
+        let codes: Vec<u8> = (0..HIDDEN_CODES).map(hidden_code).collect();
+        // NUL no `/ToUnicode` may name; 32 is the byte `Tw` word spacing applies to.
+        assert!(!codes.contains(&0) && !codes.contains(&32));
+        assert_eq!(codes.iter().collect::<BTreeSet<_>>().len(), HIDDEN_CODES, "each once");
+        assert_eq!((codes[0], codes[30], codes[31], codes[HIDDEN_CODES - 1]), (1, 31, 33, 255));
+    }
+
+    #[test]
+    fn a_clusters_characters_share_its_width_a_right_to_left_letters_reversed() {
+        let cluster = |text: &str, x: f64| crate::text::Cluster { text: text.into(), x, width: 10.0 };
+        let line = PicturedLine {
+            advance: 40.0,
+            size: 20.0,
+            clusters: vec![
+                // A lam-alef, drawn as one glyph: reversed, so reading it backwards is لا.
+                cluster("لا", 0.0),
+                // A letter and its accent, left to right: as typed.
+                cluster("e\u{301}", 10.0),
+                // Arabic-Indic digits are a number, which runs left to right.
+                cluster("١٢", 20.0),
+                // A letter and its vowel mark: the mark first on the page.
+                cluster("بَ", 30.0),
+            ],
+        };
+        let glyphs = hidden_glyphs(&line);
+        let chars: String = glyphs.iter().map(|glyph| glyph.ch).collect();
+        assert_eq!(chars, "ال\u{65}\u{301}١٢\u{64e}ب");
+        // Ten units over two characters on a 20-unit em: 250 thousandths each, edge to edge.
+        assert!(glyphs.iter().all(|glyph| glyph.width == 250), "{glyphs:?}");
+        let at: Vec<f64> = glyphs.iter().map(|glyph| glyph.at).collect();
+        assert_eq!(at, [0.0, 250.0, 500.0, 750.0, 1000.0, 1250.0, 1500.0, 1750.0]);
+    }
+
+    #[test]
+    fn nothing_invisible_is_set_for_nul_a_bad_size_or_a_bad_place() {
+        let line = |size: f64, x: f64, text: &str| PicturedLine {
+            advance: 10.0,
+            size,
+            clusters: vec![crate::text::Cluster { text: text.into(), x, width: 10.0 }],
+        };
+        let glyphs = hidden_glyphs(&line(20.0, 0.0, "a\0"));
+        assert_eq!(glyphs.len(), 1, "NUL is no glyph");
+        assert_eq!(glyphs[0].width, 500, "and takes no share of the width: {glyphs:?}");
+        assert!(hidden_glyphs(&line(20.0, 0.0, "\0")).is_empty());
+        assert!(hidden_glyphs(&line(0.0, 0.0, "a")).is_empty());
+        assert!(hidden_glyphs(&line(f64::NAN, 0.0, "a")).is_empty());
+        assert!(hidden_glyphs(&line(20.0, f64::INFINITY, "a")).is_empty());
+    }
+
+    #[test]
+    fn right_to_left_is_those_scripts_letters_and_not_their_digits() {
+        // Hebrew, Arabic, Syriac, Thaana, N'Ko, a presentation form, Phoenician, Adlam.
+        for ch in ['א', 'ب', 'ܐ', 'ހ', 'ߊ', 'ﻻ', '\u{10900}', '\u{1E900}'] {
+            assert!(right_to_left(ch), "{ch:?}");
+        }
+        for ch in ['a', '1', '٣', '۴', '東', 'ก', '🍎', '\u{301}', ' '] {
+            assert!(!right_to_left(ch), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn an_invisible_glyph_is_named_as_the_glyph_list_names_its_character() {
+        assert_eq!(hidden_glyph_name('A', 1), b"uni0041.1");
+        assert_eq!(hidden_glyph_name('ا', 7), b"uni0627.7");
+        assert_eq!(hidden_glyph_name('🍎', 200), b"u1F34E.200");
+    }
+
+    #[test]
+    fn an_invisible_fonts_to_unicode_is_utf16_and_a_hundred_entries_a_block_at_most() {
+        let glyphs: Vec<(u8, char, i32)> = (0..HIDDEN_CODES)
+            .map(|index| (hidden_code(index), if index == 0 { '🍎' } else { 'ب' }, 250))
+            .collect();
+        let cmap = String::from_utf8(hidden_to_unicode(&glyphs)).unwrap();
+        assert!(cmap.contains("<00> <FF>"), "one byte a code: {cmap}");
+        // Past the BMP, a surrogate pair.
+        assert!(cmap.contains("<01> <D83CDF4E>"), "{cmap}");
+        assert!(cmap.contains("<21> <0628>"), "{cmap}");
+        assert_eq!(cmap.matches("beginbfchar").count(), 3, "100 + 100 + 54");
+        assert!(cmap.contains("54 beginbfchar"), "{cmap}");
     }
 }

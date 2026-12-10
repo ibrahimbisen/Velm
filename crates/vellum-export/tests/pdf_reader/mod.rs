@@ -33,7 +33,10 @@ fn is_space(byte: u8) -> bool {
 }
 
 fn is_delimiter(byte: u8) -> bool {
-    matches!(byte, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+    matches!(
+        byte,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
 }
 
 /// The tokens of a content stream, a dictionary or a CMap.
@@ -70,7 +73,10 @@ pub fn tokens(data: &[u8]) -> Vec<Token> {
                 i += 2;
             }
             b'<' => {
-                let end = data[i..].iter().position(|b| *b == b'>').map_or(data.len(), |at| i + at);
+                let end = data[i..]
+                    .iter()
+                    .position(|b| *b == b'>')
+                    .map_or(data.len(), |at| i + at);
                 out.push(Token::Str(hex(&data[i + 1..end])));
                 i = end + 1;
             }
@@ -93,7 +99,8 @@ pub fn tokens(data: &[u8]) -> Vec<Token> {
                     i += 1;
                 }
                 let word = String::from_utf8_lossy(&data[start..i]).into_owned();
-                let numeric = word.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
+                let numeric =
+                    word.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
                 match word.parse::<f64>() {
                     Ok(number) if numeric => out.push(Token::Number(number)),
                     _ => out.push(Token::Word(word)),
@@ -111,8 +118,9 @@ fn name(bytes: &[u8]) -> String {
     while i < bytes.len() {
         if bytes[i] == b'#'
             && i + 3 <= bytes.len()
-            && let Some(value) =
-                std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            && let Some(value) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
         {
             out.push(value);
             i += 3;
@@ -257,7 +265,8 @@ fn value(tokens: &[Token], at: &mut usize) -> Value {
     *at += 1;
     match token {
         Token::Number(number) => {
-            if let (Some(Token::Number(_)), Some(Token::Word(word))) = (tokens.get(*at), tokens.get(*at + 1))
+            if let (Some(Token::Number(_)), Some(Token::Word(word))) =
+                (tokens.get(*at), tokens.get(*at + 1))
                 && word == "R"
             {
                 *at += 2;
@@ -308,19 +317,30 @@ pub struct Document {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 impl Document {
     pub fn parse(pdf: &[u8]) -> Self {
         assert!(pdf.starts_with(b"%PDF-"), "not a PDF");
-        assert!(find(pdf, b"/ObjStm").is_none(), "object streams: not what this writer writes");
+        assert!(
+            find(pdf, b"/ObjStm").is_none(),
+            "object streams: not what this writer writes"
+        );
         let mut objects = BTreeMap::new();
         let mut at = 0;
         while let Some(found) = find(&pdf[at..], b" 0 obj") {
             let keyword = at + found;
-            let line = pdf[..keyword].iter().rposition(|b| *b == b'\n' || *b == b'\r').map_or(0, |p| p + 1);
-            let Ok(number) = String::from_utf8_lossy(&pdf[line..keyword]).trim().parse::<u32>() else {
+            let line = pdf[..keyword]
+                .iter()
+                .rposition(|b| *b == b'\n' || *b == b'\r')
+                .map_or(0, |p| p + 1);
+            let Ok(number) = String::from_utf8_lossy(&pdf[line..keyword])
+                .trim()
+                .parse::<u32>()
+            else {
                 at = keyword + 6;
                 continue;
             };
@@ -331,7 +351,10 @@ impl Document {
                 Some(stream) => {
                     let head = tokens(&rest[..stream]);
                     let dictionary = value(&head, &mut 0);
-                    let length = dictionary.get("Length").expect("a stream's length").number() as usize;
+                    let length = dictionary
+                        .get("Length")
+                        .expect("a stream's length")
+                        .number() as usize;
                     let mut start = stream + b"stream".len();
                     if rest[start] == b'\r' {
                         start += 1;
@@ -339,17 +362,33 @@ impl Document {
                     assert_eq!(rest[start], b'\n', "a stream's data starts on its own line");
                     start += 1;
                     let data = rest[start..start + length].to_vec();
-                    let close = start + length + find(&rest[start + length..], b"endobj").expect("endobj");
+                    let close =
+                        start + length + find(&rest[start + length..], b"endobj").expect("endobj");
                     objects.insert(
                         number,
-                        Object { value: dictionary, stream: Some(data), raw: pdf[line..body + close + 6].to_vec() },
+                        Object {
+                            value: dictionary,
+                            stream: Some(data),
+                            raw: pdf[line..body + close + 6].to_vec(),
+                        },
                     );
                     at = body + close + 6;
                 }
                 None => {
                     let parsed = tokens(&rest[..end]);
-                    let object = if parsed.is_empty() { Value::Word("null".into()) } else { value(&parsed, &mut 0) };
-                    objects.insert(number, Object { value: object, stream: None, raw: pdf[line..body + end + 6].to_vec() });
+                    let object = if parsed.is_empty() {
+                        Value::Word("null".into())
+                    } else {
+                        value(&parsed, &mut 0)
+                    };
+                    objects.insert(
+                        number,
+                        Object {
+                            value: object,
+                            stream: None,
+                            raw: pdf[line..body + end + 6].to_vec(),
+                        },
+                    );
                     at = body + end + 6;
                 }
             }
@@ -358,7 +397,9 @@ impl Document {
     }
 
     pub fn object(&self, id: u32) -> &Object {
-        self.objects.get(&id).unwrap_or_else(|| panic!("no object {id}"))
+        self.objects
+            .get(&id)
+            .unwrap_or_else(|| panic!("no object {id}"))
     }
 
     /// `value`, or what it refers to.
@@ -379,7 +420,10 @@ impl Document {
             })
             .expect("a catalog");
         let mut pages = Vec::new();
-        self.collect_pages(catalog.value.get("Pages").expect("a page tree").reference(), &mut pages);
+        self.collect_pages(
+            catalog.value.get("Pages").expect("a page tree").reference(),
+            &mut pages,
+        );
         pages
     }
 
@@ -399,14 +443,23 @@ impl Document {
     /// A page's content stream, as written.
     pub fn content(&self, page: u32) -> Vec<u8> {
         let contents = self.object(page).value.get("Contents").expect("contents");
-        self.object(contents.reference()).stream.clone().expect("a content stream")
+        self.object(contents.reference())
+            .stream
+            .clone()
+            .expect("a content stream")
     }
 
     /// A page's fonts by resource name, each its object.
     pub fn fonts(&self, page: u32) -> BTreeMap<String, u32> {
         let resources = self.resolve(self.object(page).value.get("Resources").expect("resources"));
-        let Some(fonts) = resources.get("Font") else { return BTreeMap::new() };
-        self.resolve(fonts).dict().iter().map(|(name, font)| (name.clone(), font.reference())).collect()
+        let Some(fonts) = resources.get("Font") else {
+            return BTreeMap::new();
+        };
+        self.resolve(fonts)
+            .dict()
+            .iter()
+            .map(|(name, font)| (name.clone(), font.reference()))
+            .collect()
     }
 
     pub fn font(&self, id: u32) -> Font {
@@ -415,8 +468,11 @@ impl Document {
 
     /// The glyphs a page shows, in content order.
     pub fn glyphs(&self, page: u32) -> Vec<Glyph> {
-        let fonts: BTreeMap<String, Font> =
-            self.fonts(page).into_iter().map(|(name, id)| (name, self.font(id))).collect();
+        let fonts: BTreeMap<String, Font> = self
+            .fonts(page)
+            .into_iter()
+            .map(|(name, id)| (name, self.font(id)))
+            .collect();
         interpret(&self.content(page), &fonts)
     }
 }
@@ -466,14 +522,25 @@ impl Font {
             dictionary: dictionary.clone(),
         };
         if let Some(cmap) = dictionary.get("ToUnicode") {
-            let data = document.object(cmap.reference()).stream.clone().expect("a CMap stream");
+            let data = document
+                .object(cmap.reference())
+                .stream
+                .clone()
+                .expect("a CMap stream");
             font.to_unicode = to_unicode(&data);
         }
         match kind {
             FontKind::Type3 => {
-                font.scale = dictionary.get("FontMatrix").expect("a font matrix").array()[0].number();
+                font.scale =
+                    dictionary.get("FontMatrix").expect("a font matrix").array()[0].number();
                 let first = dictionary.get("FirstChar").expect("FirstChar").number() as u32;
-                for (index, width) in dictionary.get("Widths").expect("widths").array().iter().enumerate() {
+                for (index, width) in dictionary
+                    .get("Widths")
+                    .expect("widths")
+                    .array()
+                    .iter()
+                    .enumerate()
+                {
                     font.widths.insert(first + index as u32, width.number());
                 }
                 let encoding = document.resolve(dictionary.get("Encoding").expect("an encoding"));
@@ -488,8 +555,15 @@ impl Font {
                         other => panic!("a difference of {other:?}"),
                     }
                 }
-                for (name, proc) in document.resolve(dictionary.get("CharProcs").expect("glyph procedures")).dict() {
-                    let stream = document.object(proc.reference()).stream.clone().expect("a glyph procedure");
+                for (name, proc) in document
+                    .resolve(dictionary.get("CharProcs").expect("glyph procedures"))
+                    .dict()
+                {
+                    let stream = document
+                        .object(proc.reference())
+                        .stream
+                        .clone()
+                        .expect("a glyph procedure");
                     font.procs.insert(name.clone(), stream);
                 }
             }
@@ -499,7 +573,12 @@ impl Font {
                 font.default_width = 556.0;
             }
             FontKind::Type0 => {
-                let descendant = document.resolve(&dictionary.get("DescendantFonts").expect("a descendant").array()[0]);
+                let descendant = document.resolve(
+                    &dictionary
+                        .get("DescendantFonts")
+                        .expect("a descendant")
+                        .array()[0],
+                );
                 font.default_width = descendant.get("DW").map_or(1000.0, Value::number);
                 if let Some(widths) = descendant.get("W") {
                     let widths = widths.array();
@@ -535,7 +614,10 @@ impl Font {
     /// A shown string's codes.
     fn codes(&self, bytes: &[u8]) -> Vec<u32> {
         if self.two_byte() {
-            bytes.chunks(2).map(|pair| u32::from(pair[0]) << 8 | u32::from(*pair.get(1).unwrap_or(&0))).collect()
+            bytes
+                .chunks(2)
+                .map(|pair| u32::from(pair[0]) << 8 | u32::from(*pair.get(1).unwrap_or(&0)))
+                .collect()
         } else {
             bytes.iter().map(|byte| u32::from(*byte)).collect()
         }
@@ -554,16 +636,27 @@ impl Font {
 
     /// A code's advance, in text space units per unit of font size.
     fn advance(&self, code: u32) -> f64 {
-        self.widths.get(&code).copied().unwrap_or(self.default_width) * self.scale
+        self.widths
+            .get(&code)
+            .copied()
+            .unwrap_or(self.default_width)
+            * self.scale
     }
 }
 
 /// A `/ToUnicode` CMap's `bfchar` and `bfrange` entries: code to text.
 pub fn to_unicode(data: &[u8]) -> BTreeMap<u32, String> {
     let parsed = tokens(data);
-    let code = |bytes: &[u8]| bytes.iter().fold(0_u32, |code, byte| code << 8 | u32::from(*byte));
+    let code = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(0_u32, |code, byte| code << 8 | u32::from(*byte))
+    };
     let text = |bytes: &[u8]| {
-        let units: Vec<u16> = bytes.chunks(2).map(|pair| u16::from(pair[0]) << 8 | u16::from(pair[1])).collect();
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|pair| u16::from(pair[0]) << 8 | u16::from(pair[1]))
+            .collect();
         String::from_utf16(&units).expect("UTF-16BE")
     };
     let mut map = BTreeMap::new();
@@ -583,11 +676,18 @@ pub fn to_unicode(data: &[u8]) -> BTreeMap<u32, String> {
             Token::Word(word) if word == "beginbfrange" => {
                 i += 1;
                 while parsed[i] != Token::Word("endbfrange".into()) {
-                    let (Token::Str(low), Token::Str(high), Token::Str(to)) = (&parsed[i], &parsed[i + 1], &parsed[i + 2])
+                    let (Token::Str(low), Token::Str(high), Token::Str(to)) =
+                        (&parsed[i], &parsed[i + 1], &parsed[i + 2])
                     else {
-                        panic!("a bfrange entry this reader does not take: {:?}", &parsed[i..i + 3]);
+                        panic!(
+                            "a bfrange entry this reader does not take: {:?}",
+                            &parsed[i..i + 3]
+                        );
                     };
-                    let mut units: Vec<u16> = to.chunks(2).map(|pair| u16::from(pair[0]) << 8 | u16::from(pair[1])).collect();
+                    let mut units: Vec<u16> = to
+                        .chunks(2)
+                        .map(|pair| u16::from(pair[0]) << 8 | u16::from(pair[1]))
+                        .collect();
                     for value in code(low)..=code(high) {
                         map.insert(value, String::from_utf16(&units).expect("UTF-16BE"));
                         *units.last_mut().expect("a destination") += 1;
@@ -621,32 +721,40 @@ pub fn operations(content: &[u8]) -> Vec<Operation> {
     let mut at = 0;
     while at < parsed.len() {
         if let Token::Word(word) = &parsed[at] {
-            out.push(Operation { operands: std::mem::take(&mut operands), operator: word.clone() });
+            out.push(Operation {
+                operands: std::mem::take(&mut operands),
+                operator: word.clone(),
+            });
             at += 1;
         } else {
             operands.push(value(&parsed, &mut at));
         }
     }
-    assert!(operands.is_empty(), "operands left over at the end: {operands:?}");
+    assert!(
+        operands.is_empty(),
+        "operands left over at the end: {operands:?}"
+    );
     out
 }
 
 /// `operations` without the invisible words the writer sets over a pictured line — each
-/// `q BT 3 Tr … ET Q` that paints nothing — and how many it took out. Panics on such a block
-/// that does anything but set text state and show text.
+/// `/Span BMC q BT 3 Tr … ET Q EMC` that paints nothing — and how many it took out. Panics on
+/// such a block that does anything but set text state and show text, or is not closed.
 pub fn without_invisible_words(operations: &[Operation]) -> (Vec<Operation>, usize) {
     let is = |op: &Operation, operator: &str| op.operator == operator;
     let mut out = Vec::new();
     let mut taken = 0;
     let mut i = 0;
     while i < operations.len() {
-        let opens = i + 2 < operations.len()
-            && is(&operations[i], "q")
-            && is(&operations[i + 1], "BT")
-            && is(&operations[i + 2], "Tr")
-            && operations[i + 2].operands == [Value::Number(3.0)];
+        let opens = i + 3 < operations.len()
+            && is(&operations[i], "BMC")
+            && operations[i].operands == [Value::Name("Span".into())]
+            && is(&operations[i + 1], "q")
+            && is(&operations[i + 2], "BT")
+            && is(&operations[i + 3], "Tr")
+            && operations[i + 3].operands == [Value::Number(3.0)];
         if opens {
-            let mut j = i + 3;
+            let mut j = i + 4;
             while !(is(&operations[j], "ET") && is(&operations[j + 1], "Q")) {
                 assert!(
                     matches!(operations[j].operator.as_str(), "Tf" | "Tm" | "TJ" | "Tj"),
@@ -655,8 +763,13 @@ pub fn without_invisible_words(operations: &[Operation]) -> (Vec<Operation>, usi
                 );
                 j += 1;
             }
+            assert!(
+                is(&operations[j + 2], "EMC"),
+                "an invisible block is not closed: {:?}",
+                operations[j + 2]
+            );
             taken += 1;
-            i = j + 2;
+            i = j + 3;
             continue;
         }
         out.push(operations[i].clone());
@@ -782,7 +895,17 @@ pub fn interpret(content: &[u8], fonts: &BTreeMap<String, Font>) -> Vec<Glyph> {
                 if operation.operator == "TD" {
                     state.leading = -operands[1].number();
                 }
-                tlm = multiply([1.0, 0.0, 0.0, 1.0, operands[0].number(), operands[1].number()], tlm);
+                tlm = multiply(
+                    [
+                        1.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        operands[0].number(),
+                        operands[1].number(),
+                    ],
+                    tlm,
+                );
                 tm = tlm;
             }
             "T*" => {
@@ -792,7 +915,9 @@ pub fn interpret(content: &[u8], fonts: &BTreeMap<String, Font>) -> Vec<Glyph> {
             "Tj" | "TJ" => {
                 assert!(in_text, "text shown outside a text object");
                 let name = state.font.clone().expect("a font set before text is shown");
-                let font = fonts.get(&name).unwrap_or_else(|| panic!("no font {name} on the page"));
+                let font = fonts
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("no font {name} on the page"));
                 let pieces: Vec<Value> = match operation.operator.as_str() {
                     "Tj" => vec![operands[0].clone()],
                     _ => operands[0].array().to_vec(),
@@ -807,10 +932,23 @@ pub fn interpret(content: &[u8], fonts: &BTreeMap<String, Font>) -> Vec<Glyph> {
                             for code in font.codes(&bytes) {
                                 let full = multiply(tm, state.ctm);
                                 let origin = apply(full, (0.0, state.rise));
-                                let em = apply([full[0], full[1], full[2], full[3], 0.0, 0.0], (state.size * state.scaling, 0.0));
-                                let up = apply([full[0], full[1], full[2], full[3], 0.0, 0.0], (0.0, state.size));
-                                let spacing = if !font.two_byte() && code == 32 { state.word_spacing } else { 0.0 };
-                                let tx = (font.advance(code) * state.size + state.char_spacing + spacing) * state.scaling;
+                                let em = apply(
+                                    [full[0], full[1], full[2], full[3], 0.0, 0.0],
+                                    (state.size * state.scaling, 0.0),
+                                );
+                                let up = apply(
+                                    [full[0], full[1], full[2], full[3], 0.0, 0.0],
+                                    (0.0, state.size),
+                                );
+                                let spacing = if !font.two_byte() && code == 32 {
+                                    state.word_spacing
+                                } else {
+                                    0.0
+                                };
+                                let tx = (font.advance(code) * state.size
+                                    + state.char_spacing
+                                    + spacing)
+                                    * state.scaling;
                                 tm = multiply([1.0, 0.0, 0.0, 1.0, tx, 0.0], tm);
                                 let end = apply(multiply(tm, state.ctm), (0.0, state.rise));
                                 glyphs.push(Glyph {
@@ -874,34 +1012,36 @@ pub fn reading_order(visual: &[char]) -> String {
     if lr >= rl {
         let mut i = 0;
         while i < len {
-            let mut j = i;
-            while j < len && !right_to_left(visual[j]) {
-                j += 1;
+            // A left-to-right section as it is…
+            let mut end = i;
+            while end < len && !right_to_left(visual[end]) {
+                end += 1;
             }
-            out.extend(&visual[i..j]);
-            i = j;
-            let mut j = i;
-            while j < len && !(left_to_right(visual[j]) || number(visual[j])) {
-                j += 1;
+            out.extend(&visual[i..end]);
+            // …then a right-to-left one, reversed.
+            let mut stop = end;
+            while stop < len && !(left_to_right(visual[stop]) || number(visual[stop])) {
+                stop += 1;
             }
-            out.extend(visual[i..j].iter().rev());
-            i = j;
+            out.extend(visual[end..stop].iter().rev());
+            i = stop;
         }
     } else {
+        // From the right: a right-to-left section, reversed, then a left-to-right one as it is.
         let mut i = len as isize - 1;
         while i >= 0 {
-            let mut j = i;
-            while j >= 0 && !(left_to_right(visual[j as usize]) || number(visual[j as usize])) {
-                j -= 1;
+            let mut end = i;
+            while end >= 0 && !(left_to_right(visual[end as usize]) || number(visual[end as usize]))
+            {
+                end -= 1;
             }
-            out.extend(visual[(j + 1) as usize..=i as usize].iter().rev());
-            i = j;
-            let mut j = i;
-            while j >= 0 && !right_to_left(visual[j as usize]) {
-                j -= 1;
+            out.extend(visual[(end + 1) as usize..=i as usize].iter().rev());
+            let mut stop = end;
+            while stop >= 0 && !right_to_left(visual[stop as usize]) {
+                stop -= 1;
             }
-            out.extend(&visual[(j + 1) as usize..(i + 1) as usize]);
-            i = j;
+            out.extend(&visual[(stop + 1) as usize..(end + 1) as usize]);
+            i = stop;
         }
     }
     out
@@ -916,7 +1056,10 @@ pub struct Line {
 impl Line {
     /// The characters in the order they are drawn.
     pub fn visual(&self) -> Vec<char> {
-        self.glyphs.iter().flat_map(|glyph| glyph.text.chars()).collect()
+        self.glyphs
+            .iter()
+            .flat_map(|glyph| glyph.text.chars())
+            .collect()
     }
 
     /// The line as a reader copies it.
@@ -936,7 +1079,9 @@ pub fn lines(glyphs: &[Glyph]) -> Vec<Line> {
         let direction = (glyph.em.0 / size, glyph.em.1 / size);
         let across = glyph.origin.0 * -direction.1 + glyph.origin.1 * direction.0;
         let found = groups.iter_mut().find(|(other, offset, _)| {
-            (other.0 - direction.0).abs() < 1e-3 && (other.1 - direction.1).abs() < 1e-3 && (offset - across).abs() < 0.05 * size
+            (other.0 - direction.0).abs() < 1e-3
+                && (other.1 - direction.1).abs() < 1e-3
+                && (offset - across).abs() < 0.05 * size
         });
         match found {
             Some((_, _, members)) => members.push(glyph.clone()),
@@ -953,7 +1098,13 @@ pub fn lines(glyphs: &[Glyph]) -> Vec<Line> {
                 let gap = along(&glyph) - (last.end.0 * direction.0 + last.end.1 * direction.1);
                 if gap > last.em_size() {
                     let start = along(&current[0]);
-                    out.push((across, start, Line { glyphs: std::mem::take(&mut current) }));
+                    out.push((
+                        across,
+                        start,
+                        Line {
+                            glyphs: std::mem::take(&mut current),
+                        },
+                    ));
                 }
             }
             current.push(glyph);

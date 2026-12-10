@@ -10560,9 +10560,29 @@ impl ActiveState {
         let written = match format {
             VectorFormat::Svg => vellum_export::svg::write(&scene, &vellum_export::svg::SvgOptions::default())
                 .map(String::into_bytes),
-            VectorFormat::Pdf => {
-                vellum_export::pdf::write(&scene, &vellum_export::pdf::PdfOptions::new())
-            }
+            // Through the door the browser writes its PDF through too: each line the writer
+            // cannot set (anything past Latin-1 in its Helvetica, which came out as `?`) is
+            // drawn by this engine where the line goes, with its words set invisibly over the
+            // picture so the file can still be searched, selected and copied.
+            VectorFormat::Pdf => vellum_project::pictured::pdf(
+                &source,
+                self.painter.text_mut().engine_mut(),
+                &scope,
+                &vellum_export::pdf::PdfOptions::new(),
+            )
+            .map(|written| {
+                if written.lines > 0 {
+                    log::info!(
+                        "exporting a PDF: {} lines drawn as pictures, {} characters with no face",
+                        written.lines,
+                        written.boxes
+                    );
+                }
+                if written.left > 0 {
+                    log::warn!("exporting a PDF: {} lines too large to draw, set as text", written.left);
+                }
+                written.bytes
+            }),
         };
         match written.map_err(|e| anyhow::anyhow!("{e}")).and_then(|bytes| {
             std::fs::write(&target, bytes)
