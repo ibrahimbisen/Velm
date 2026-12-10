@@ -496,8 +496,9 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
   half-edited. In order:
   1. ⌘Q settled 2026-12-10 04:45 (Open problems, first entry): OBC's shell, not Velm.
   2. Measure item 16 in WebView2 (Windows) when a Windows run exists.
-  3. No open requests from VA to other workers; REV-VOBC 23:10 and VA 01:17 are closed in
-     `coordination.md` (VA 03:12).
+  3. No open requests from VA to Velm workers; REV-VOBC 23:10 and VA 01:17 are closed in
+     `coordination.md` (VA 03:12). One request to OBC's shell owners (⌘Q in its test input,
+     OBC `integration-health.md` VA 04:45).
 - REV-VOBC (with VC and VD): send `clock` in every `velm:init` and `velm:set-theme`, from the
   system's 12/24-hour switch (`protocol.md` §4 lists sources; unverified). Sending nothing
   keeps the language's clock. The same for `locale`, but only if OBC has a language setting
@@ -560,9 +561,10 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
 - The old *Download as SVG* and *Download as spreadsheet* rows (`export_board`, `download.rs`)
   do not wait for faces. They are offered only when `export.js` is not on the page. Restore-point
   previews (`download/points.rs`) still shape with Inter alone.
-- **Not verified in WKWebView or WebView2.** That includes the `tauri://localhost` origin (Velm
-  refuses `"null"`), and a `keepalive` fetch with a token on `pagehide`. `velm:flush` is the
-  reliable path. QA-4's emoji drawn by a 2D canvas (`measureText`'s bounding box and
+- **Not verified in WebView2; WKWebView in part.** OBC's Tauri e2e (2026-12-10) ran the
+  `tauri://localhost` origin, the handshake, theme, tabs, WebGPU, PNG/SVG export through
+  `velm:save-file` and search reveal in WKWebView (`protocol.md` §8). Not run anywhere yet: a
+  `keepalive` fetch with a token on `pagehide`; `velm:flush` is the reliable path. QA-4's emoji drawn by a 2D canvas (`measureText`'s bounding box and
   `getImageData`) are verified in Chrome only.
 - **QA-4's cost:** a board with all eight scripts loads 24.2 MB of faces into its tab, and
   each board tab holds its own copy. The faces are fetched once per tab and cached by the web
@@ -571,9 +573,9 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
   page leaves alone (seen in a probe and in a run); the page goes to the background and its
   frames stop. The e2e sends `keyDown` only, gives every CDP command 90 s, and fails a step
   that finds a browser page in front. Why it happens is not known.
-- **`velm:save-file` has not run through a real host here.** OBC's Velm tab answers it
-  (REV-VOBC 18:32: Electron tested there; Tauri waits on its save panel). A host that does not
-  send `error` yet makes a failed save read as a cancel.
+- **`velm:save-file` through a real host: OBC's Tauri shell in test mode only** (PNG and SVG
+  reach its save answer, 2026-12-10). Electron's real save dialog and a failed save are not run.
+  A host that does not send `error` yet makes a failed save read as a cancel.
 - The standalone library logs a 401 from `/api/v1/whoami` for a signed-out visitor. This is by
   design, and browsers log every 4xx. It also logs a 404 for `/favicon.ico` (offered to VH).
 - **The shared tree:** other workers rebuild `web/dist` while tests run. One live run failed this
