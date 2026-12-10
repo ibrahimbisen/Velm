@@ -512,8 +512,8 @@ fn picture_needs(
 
 /// The words an SVG or a PDF of `members` sets: `BoardExport::shape_text_with`'s, every item's
 /// but a frame's title (the SVG names its family and the viewer sets it), as runs; and for a
-/// `pdf`, plain too, as its pictured lines are drawn (`crate::glyphs::lay_line`: one regular
-/// span a line, `vellum-project`'s `shaped_block`).
+/// `pdf`, plain too, as its pictured lines are drawn (`vellum_project::pictured::lay_line`: one
+/// regular span a line, `vellum-project`'s `shaped_block`).
 fn vector_needs(
     viewer: &mut crate::Viewer,
     members: Option<&HashSet<SceneId>>,

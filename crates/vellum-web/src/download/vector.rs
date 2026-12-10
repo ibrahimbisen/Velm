@@ -34,11 +34,13 @@
 //!
 //! Inter has no Arabic, Hebrew, CJK, Thai, Devanagari or emoji, and the writer sets a line
 //! character by character, unshaped. So a PDF line the writer cannot set in its font is drawn
-//! as a picture by the tab's own engine, where the writer would have set it
-//! (`crate::glyphs::Pictured`): no box and no `?` in the file. And the faces those words need
-//! come from velmd only when asked for: `web/export.js` asks first (`velm_export_glyphs`, in
-//! `raster.rs`) and waits for them before calling [`velm_export_file`], so an SVG's and a
-//! PDF's lines break and fit with the faces they will be read in.
+//! as a picture by the tab's own engine, where the writer would have set it, and its words are
+//! set invisibly over the picture so the file can still be searched and copied
+//! (`vellum_project::pictured`, the desktop's PDF door too): no box and no `?` in the file. And
+//! the faces those words need come from velmd only when asked for: `web/export.js` asks first
+//! (`velm_export_glyphs`, in `raster.rs`) and waits for them before calling
+//! [`velm_export_file`], so an SVG's and a PDF's lines break and fit with the faces they will
+//! be read in.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -357,34 +359,31 @@ fn write_file(options: &str) -> Result<Vec<u8>, String> {
                         ..vellum_export::pdf::PdfOptions::new()
                     };
                     // The lines the writer cannot set in its font, drawn by this tab's engine
-                    // where they go (QA-12): no NO GLYPH box and no `?` in the file.
-                    let page = pdf.page;
-                    let only: Option<HashSet<vellum_export::ItemId>> = members
-                        .as_ref()
-                        .map(|members| members.iter().map(|id| vellum_export::ItemId(*id)).collect());
-                    let pictured = crate::glyphs::Pictured::new(
+                    // where they go, their words set invisibly over them (QA-12): no NO GLYPH
+                    // box and no `?` in the file, and every word still found and copied.
+                    let written = vellum_project::pictured::pdf(
                         &source,
                         text.engine_mut(),
-                        only.as_ref(),
-                        |frame| points_per_unit(page, frame),
+                        &export_scope(members.as_ref()),
+                        &pdf,
                     );
                     text.forget_export_bitmaps();
-                    LAST_PICTURED.with(|last| *last.borrow_mut() = (pictured.lines, pictured.boxes));
-                    if pictured.lines > 0 {
+                    let written = written.map_err(|error| sentence(&error))?;
+                    LAST_PICTURED.with(|last| *last.borrow_mut() = (written.lines, written.boxes));
+                    if written.lines > 0 {
                         log::info!(
                             "velm pdf: {} line(s) drawn as pictures, {} NO GLYPH(s) among them",
-                            pictured.lines,
-                            pictured.boxes
+                            written.lines,
+                            written.boxes
                         );
                     }
-                    // A selection names its items by id, so it names their pictures too.
-                    let mut scope = export_scope(members.as_ref());
-                    if let (Scope::Selection(ids), Some(only)) = (&mut scope, only.as_ref()) {
-                        ids.extend(pictured.pictures_of(only));
+                    if written.left > 0 {
+                        log::warn!(
+                            "velm pdf: {} line(s) could not be drawn and are set as text",
+                            written.left
+                        );
                     }
-                    let scene = vellum_export::Scene::collect(&pictured, &scope)
-                        .map_err(|error| sentence(&error))?;
-                    vellum_export::pdf::write(&scene, &pdf).map_err(|error| sentence(&error))
+                    Ok(written.bytes)
                 }
             })
         }
@@ -402,18 +401,6 @@ fn export_scope(members: Option<&HashSet<SceneId>>) -> Scope {
             ids.sort_unstable();
             Scope::selection(ids.into_iter().map(vellum_export::ItemId))
         }
-    }
-}
-
-/// Points per board unit on the page a frame `frame` becomes: `vellum_export::pdf`'s `PageMap`
-/// rule, which a pictured line is drawn sharp enough for (`crate::glyphs::picture_scale`).
-fn points_per_unit(page: vellum_export::pdf::PageSize, frame: vellum_export::Rect) -> f64 {
-    match page {
-        vellum_export::pdf::PageSize::FitLongestSide(points) => {
-            let longest = frame.width.max(frame.height);
-            if longest > 0.0 { points / longest } else { 1.0 }
-        }
-        vellum_export::pdf::PageSize::Fixed { points_per_unit } => points_per_unit.max(f64::EPSILON),
     }
 }
 
