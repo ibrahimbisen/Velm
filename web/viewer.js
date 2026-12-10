@@ -555,7 +555,13 @@ async function openBoard(held, board) {
         const [editing, selected, dragging, marquee, items] = String(velm.velm_edit_report()).split(' ').map(Number);
         return { editing: editing === 1, selected, dragging: dragging === 1, marquee: marquee === 1, items };
       },
+      /** What the board holds on the GPU (`rest.rs`): how rested, its canvas, samples, glyph pages, pictures. */
+      gpu: () => (typeof velm.gpu_report === 'function' ? JSON.parse(velm.gpu_report()) : null),
     });
+    // The one knob a test may turn, and it changes no board: how soon a hidden board gives its
+    // GPU memory back (`rest.rs`, 2 s and 60 s otherwise), so a test need not wait a minute.
+    window.velmRestDelays = (restMs, sleepMs) =>
+      typeof velm.set_rest_delays === 'function' ? velm.set_rest_delays(restMs, sleepMs) : false;
   }
 
   const id = options.board;
