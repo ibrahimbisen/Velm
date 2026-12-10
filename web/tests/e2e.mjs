@@ -28,7 +28,7 @@
 //   export), the first SVG and PDF are byte for byte the ones a tab that showed the words
 //   writes, and with the font route failing the export says which characters are boxes and why.
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -548,6 +548,51 @@ class Cdp {
   }
 }
 
+/** The Chrome this run drives, for `gpuFootprint`. */
+let chromeChild = null;
+
+/**
+ * Chrome's GPU process as footprint(1) counts it, in MiB: its whole footprint, its GPU
+ * allocations (the categories marked `(graphics)`) and its IOSurfaces (a canvas's buffers among
+ * them). For a figure in the report, never a check: it counts every page Chrome draws, and
+ * frees land when the GPU gets to them. `null` off macOS or if it cannot be read.
+ */
+function gpuFootprint() {
+  if (process.platform !== 'darwin' || !chromeChild) return null;
+  try {
+    const rows = execFileSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8' })
+      .split('\n')
+      .map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line))
+      .filter(Boolean)
+      .map(([, pid, ppid, command]) => ({ pid: Number(pid), ppid: Number(ppid), command }));
+    const ours = new Set([chromeChild.pid]);
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const row of rows) {
+        if (!ours.has(row.pid) && ours.has(row.ppid)) {
+          ours.add(row.pid);
+          grew = true;
+        }
+      }
+    }
+    const gpu = rows.find((row) => ours.has(row.pid) && row.command.includes('--type=gpu-process'));
+    if (!gpu) return null;
+    const text = execFileSync('footprint', ['-f', 'bytes', String(gpu.pid)], { encoding: 'utf8' });
+    let graphics = 0;
+    let surfaces = 0;
+    for (const line of text.split('\n')) {
+      const row = /^\s*(\d+) B\s+\d+ B\s+\d+ B\s+\d+\s+(.+?)\s*$/.exec(line);
+      if (!row) continue;
+      if (row[2].includes('(graphics)')) graphics += Number(row[1]);
+      if (row[2] === 'IOSurface') surfaces += Number(row[1]);
+    }
+    const mib = (bytes) => Math.round(bytes / 1048576);
+    return { total: mib(Number((/Footprint: (\d+) B/.exec(text) || [])[1] || 0)), graphics: mib(graphics), surfaces: mib(surfaces) };
+  } catch {
+    return null;
+  }
+}
+
 async function launchChrome() {
   const profile = path.join(temp, 'chrome');
   fs.mkdirSync(profile);
@@ -564,6 +609,7 @@ async function launchChrome() {
   ];
   if (!args.headed) flags.unshift('--headless=new');
   const child = spawn(args.chrome, flags, { stdio: ['ignore', 'ignore', 'pipe'] });
+  chromeChild = child;
   children.add(child);
   child.on('exit', () => children.delete(child));
   const url = await new Promise((resolve, reject) => {
@@ -1235,7 +1281,7 @@ async function hostedRun(cdp) {
     }
   });
 
-  await step('hosted: a board behind another tab gives its GPU memory back, and is drawn the moment it is shown (rest.rs)', async () => {
+  await step('hosted: a hidden board gives its GPU memory back, and is drawn the moment it is shown (rest.rs)', async () => {
     if (!tabBooted) {
       console.log('     (skipped: no board booted here; WebGPU is checked in a headed run)');
       return;
@@ -1274,6 +1320,12 @@ async function hostedRun(cdp) {
         for (let x = box.x; x < Math.min(box.x + box.w, shot.width); x++) each(x, y);
       }
     };
+    const resting = (now) => {
+      check(String(now.canvas) === '1,1' && String(now.msaa) === '1,1', `the canvas and samples kept: ${JSON.stringify(now)}`);
+      check(now.glyphPages[0] === 0 && now.glyphPages[1] === 0, `glyph pages kept: ${JSON.stringify(now)}`);
+    };
+    const awakeAt = (now, box) =>
+      now.rest === 'awake' && String(now.canvas) === String(box.buffer) && String(now.msaa) === String(box.buffer);
 
     await page.cdp.send('Page.bringToFront', {}, page.sessionId);
     await show(alpha.id);
@@ -1282,52 +1334,73 @@ async function hostedRun(cdp) {
       return now && now.rest === 'awake' && now.pictures >= 1 && now.glyphPages[0] >= 1 ? now : false;
     }, { timeout: 20000 });
     const box = await canvasBox();
-    check(!box.hidden && String(awake.canvas) === String(box.buffer) && String(awake.msaa) === String(box.buffer),
-      `awake: ${JSON.stringify(awake)} for a canvas of ${JSON.stringify(box)}`);
+    check(!box.hidden && awakeAt(awake, box), `awake: ${JSON.stringify(awake)} for a canvas of ${JSON.stringify(box)}`);
     const before = await shoot('hosted-rest-before');
     let shown = 0;
     within(box, before, (x, y) => { if (blue(before.pixel(x, y))) shown++; });
     check(shown >= 400, `the card's picture is not on screen to compare (${shown} pixels of it)`);
 
-    try {
-      // A glance at another tab costs nothing: shown again inside the grace, nothing was given back.
-      await show(beta.id);
-      await pause(300);
-      check((await gpu()).rest === 'awake', 'rested after 300 ms hidden, inside the 2 s grace');
-      await show(alpha.id);
+    // A board behind another tab. A glance (300 ms) gives nothing back; longer, it rests, and
+    // it is drawn again when its tab comes back.
+    await show(beta.id);
+    await pause(300);
+    check((await gpu()).rest === 'awake', 'rested after 300 ms hidden, inside the 2 s grace');
+    await show(alpha.id);
+    check(await run(page, `return ${board}.velmRestDelays(250, 4000);`) === true, 'the delays were refused');
+    await show(beta.id);
+    const behind = await until('Alpha resting behind Beta', async () => {
+      const now = await gpu();
+      return now.rest !== 'awake' ? now : false;
+    }, { timeout: 5000 });
+    check(behind.rest === 'resting', `asleep before it rested: ${JSON.stringify(behind)}`);
+    resting(behind);
+    check(behind.pictures >= 1, `the pictures went with the rest, not the sleep: ${JSON.stringify(behind)}`);
+    check((await canvasBox()).hidden, 'the resting canvas is not hidden, so a moment of it could show stretched');
+    await show(alpha.id);
+    await until('Alpha drawn again in front', async () => awakeAt(await gpu(), box) && !(await canvasBox()).hidden, { timeout: 5000 });
 
-      // Hidden for longer (the delays shortened, as only a test may): resting, then asleep.
-      check(await run(page, `return ${board}.velmRestDelays(250, 1500);`) === true, 'the delays were refused');
-      await show(beta.id);
-      const resting = await until('Alpha resting', async () => {
+    // The host hides Velm altogether (`velm:visibility`), as OBC does when its tab is left: no
+    // board is drawn, and Alpha rests, then sleeps. Every other tab has long been resting, so
+    // what Chrome's GPU process gives back here is Alpha's.
+    await pause(2500);
+    const footprints = { awake: gpuFootprint() };
+    try {
+      await run(page, `hostSend('velm:visibility', { visible: false }); return true;`);
+      footprints.resting = await until('Alpha resting with Velm hidden', async () => {
         const now = await gpu();
-        return now.rest === 'resting' || now.rest === 'asleep' ? now : false;
-      }, { timeout: 5000 });
-      check(resting.rest === 'resting', `asleep before it rested: ${JSON.stringify(resting)}`);
-      check(String(resting.canvas) === '1,1' && String(resting.msaa) === '1,1', `the canvas and samples kept: ${JSON.stringify(resting)}`);
-      check(resting.glyphPages[0] === 0 && resting.glyphPages[1] === 0, `glyph pages kept: ${JSON.stringify(resting)}`);
-      check(resting.pictures >= 1, `the pictures went with the rest, not the sleep: ${JSON.stringify(resting)}`);
-      check((await canvasBox()).hidden, 'the resting canvas is not hidden, so a moment of it could show stretched');
+        return now.rest !== 'awake' ? now : false;
+      }, { timeout: 5000 }).then(async (now) => {
+        check(now.rest === 'resting', `asleep before it rested: ${JSON.stringify(now)}`);
+        resting(now);
+        await pause(1200);
+        return gpuFootprint();
+      });
       const asleep = await until('Alpha asleep', async () => {
         const now = await gpu();
         return now.rest === 'asleep' ? now : false;
-      }, { timeout: 5000 });
+      }, { timeout: 8000 });
       check(asleep.pictures === 0 && asleep.pictureBytes === 0, `pictures kept asleep: ${JSON.stringify(asleep)}`);
+      resting(asleep);
+      await pause(1200);
+      footprints.asleep = gpuFootprint();
 
       // The window changes size while the board sleeps: the canvas stays 1×1 until it is shown.
+      // Chrome may not lay out a hidden frame until it is shown, so the frame's own `resize` is
+      // also sent by hand: what matters is that one arriving now neither sizes nor wakes it.
       await page.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 720, deviceScaleFactor: 1, mobile: false }, page.sessionId);
-      await until('Alpha\'s frame resized', async () => (await canvasBox()).w < 1100);
+      await until('the host page resized', () => run(page, `return document.getElementById('velm').getBoundingClientRect().width <= 1100;`));
+      await run(page, `const w = ${board}; w.dispatchEvent(new w.Event('resize')); return true;`);
       await pause(300);
       const resized = await gpu();
-      check(resized.rest === 'asleep' && String(resized.canvas) === '1,1' && String(resized.msaa) === '1,1',
-        `a resize while asleep sized the canvas: ${JSON.stringify(resized)}`);
+      check(resized.rest === 'asleep', `a resize woke it: ${JSON.stringify(resized)}`);
+      resting(resized);
 
       // Shown: the first frame is drawn in the same task that hears of it, at the new size.
       const woke = await run(page, `
         const w = ${board};
         const canvas = w.document.getElementById('canvas');
         const started = performance.now();
-        velmWindow().velmShell.activate(${JSON.stringify(alpha.id)});
+        hostSend('velm:visibility', { visible: true });
         for (;;) {
           const now = w.velmReports.gpu();
           if (now && now.rest === 'awake' && canvas.style.visibility !== 'hidden') return { ms: performance.now() - started, gpu: now };
@@ -1337,24 +1410,29 @@ async function hostedRun(cdp) {
       check(woke.ms !== null, `not drawn within 5 s of being shown: ${JSON.stringify(woke.gpu)}`);
       console.log(`     shown again after sleeping: the canvas back and drawn in ${woke.ms.toFixed(1)} ms`);
       check(woke.ms < 1000, `the first frame took ${woke.ms} ms`);
-      const small = await canvasBox();
-      check(String(woke.gpu.canvas) === String(small.buffer) && String(woke.gpu.msaa) === String(small.buffer),
-        `woken at ${JSON.stringify(woke.gpu)} for a canvas of ${JSON.stringify(small)}`);
       check(woke.gpu.glyphPages[0] >= 1, `no glyph page after the first frame: ${JSON.stringify(woke.gpu)}`);
+      check(woke.gpu.msaa[0] > 1 && String(woke.gpu.msaa) === String(woke.gpu.canvas), `woken at ${JSON.stringify(woke.gpu)}`);
+      // At the window's new size: at once if the frame was laid out while hidden, or with the
+      // `resize` it gets when it is.
+      const small = await until('Alpha at the new size', async () => {
+        const [now, sized] = [await gpu(), await canvasBox()];
+        return sized.w <= 1100 && awakeAt(now, sized) ? { now, sized } : false;
+      }, { timeout: 5000 });
+      console.log(`     woken at ${woke.gpu.canvas.join('×')}; the window's new size ${small.now.canvas.join('×')}`);
     } finally {
       await page.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false }, page.sessionId);
-      await run(page, `const w = ${board}; if (w.velmRestDelays) w.velmRestDelays(2000, 60000); return true;`);
+      await run(page, `hostSend('velm:visibility', { visible: true }); const w = ${board}; if (w.velmRestDelays) w.velmRestDelays(2000, 60000); return true;`);
     }
 
     // Awake, a resize reaches the canvas as before; the pictures come back as they are drawn, and
     // the board looks as it did before it was hidden.
     const back = await until('Alpha at its old size, its picture back', async () => {
       const [now, sized] = [await gpu(), await canvasBox()];
-      return now.rest === 'awake' && String(now.canvas) === String(box.buffer) && String(now.msaa) === String(box.buffer)
-        && String(sized.buffer) === String(box.buffer) && now.pictures >= 1 ? now : false;
+      return awakeAt(now, box) && String(sized.buffer) === String(box.buffer) && now.pictures >= 1 ? now : false;
     }, { timeout: 15000 });
     check(back.glyphPages[0] >= 1, `no glyph page: ${JSON.stringify(back)}`);
     const after = await shoot('hosted-rest-after');
+    footprints.again = gpuFootprint();
     let again = 0;
     let differ = 0;
     within(box, after, (x, y) => {
@@ -1363,6 +1441,8 @@ async function hostedRun(cdp) {
       if (Math.max(Math.abs(p[0] - q[0]), Math.abs(p[1] - q[1]), Math.abs(p[2] - q[2])) > 40) differ++;
     });
     console.log(`     after: ${again} of ${shown} picture pixels, ${differ} of ${box.w * box.h} pixels more than 40/255 from before`);
+    const mib = (f) => (f ? `${f.total} (graphics ${f.graphics}, IOSurface ${f.surfaces})` : 'n/a');
+    console.log(`     Chrome's GPU process, MiB of footprint: awake ${mib(footprints.awake)}; resting ${mib(footprints.resting)}; asleep ${mib(footprints.asleep)}; shown again ${mib(footprints.again)}`);
     check(again >= shown * 0.95, `the picture did not come back: ${again} of ${shown} pixels`);
     check(differ <= box.w * box.h * 0.005, `${differ} pixels differ from before it was hidden`);
   });
