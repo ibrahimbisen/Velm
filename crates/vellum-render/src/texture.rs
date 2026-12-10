@@ -477,6 +477,11 @@ impl TextureManager {
     /// Returns how many textures were rebuilt smaller. Those keep their [`TextureId`]
     /// and their contents; nothing above them in the stack can tell. Textures found
     /// *too coarse* are queued for the next [`Self::begin_frame`] instead.
+    ///
+    /// ⚠ The texture a demotion replaces is **destroyed** once its copies are submitted,
+    /// so work recorded with it must be submitted first: a frame's draws are recorded
+    /// after this call and submitted before the next frame's, as every caller does
+    /// (`Renderer::prepare`, then the passes, then the submit).
     pub fn resolve_detail(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> usize {
         if self.resolved_frame == self.frame {
             return 0;
@@ -643,6 +648,11 @@ impl TextureManager {
     /// be met after that, it is left over budget rather than thrashing — that is a
     /// budget too small for one screenful, and dropping something needed right now
     /// would only turn a memory problem into a stutter.
+    ///
+    /// ⚠ What goes is **destroyed**, so nothing recorded and not yet submitted may draw
+    /// with it: call this before the frame's draws are recorded (as `vellum-app` does) or,
+    /// once the frame's list is built and marked, before it is prepared (as `vellum-web`
+    /// does).
     pub fn evict_to_budget(&mut self) -> Vec<TextureId> {
         if self.bytes <= self.budget.max_bytes {
             return Vec::new();
