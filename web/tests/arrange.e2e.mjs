@@ -656,16 +656,11 @@ async function run(pages, servers, boards) {
   });
 
   /**
-   * The board for comparing before and after an undo: a group by its place among the groups
-   * rather than by its id. Loro's undo re-creates a deleted tree node under a new id (see
-   * `vellum_project::arrange`'s ungroup test), so the group an undone Ungroup brings back is
-   * the same group — same box, same members, same place — with another name.
+   * The board for comparing before and after an undo or a redo: every row, ids included. An
+   * item keeps its id through both (`vellum_doc` `identity`), so the group an undone Ungroup
+   * brings back is the same group under the same id — not one in the same place under another.
    */
-  const comparable = (shape) => {
-    const groups = new Map(shape.filter((row) => row[1] === 'group').map((row, n) => [row[0], `group#${n}`]));
-    const name = (id) => (id === null ? null : groups.get(id) || id);
-    return J(shape.map(([id, kind, parent, ...rest]) => [name(id), kind, name(parent), ...rest]));
-  };
+  const comparable = (shape) => J(shape);
 
   /** Runs `act`, then checks one ⌘Z takes it all back and ⇧⌘Z puts it all back. */
   const oneStep = async (what, act, verify) => {

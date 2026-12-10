@@ -191,9 +191,36 @@ export function mountBoardExtras(mod, options = {}) {
     }
   };
 
+  /**
+   * Pages on this velmd that no one shell connects — two browser tabs, or two host windows each
+   * with a shell of its own — hear of a change here over a `BroadcastChannel` named after the
+   * server (never the token), and read the switches again; on a return to the page as well,
+   * should a change have come from somewhere that cannot ring. Before this, the minimap shown
+   * in one page stayed hidden in the other until a reload (QA-VELM2).
+   */
+  let siblings = null;
+  try {
+    siblings = typeof win.BroadcastChannel === 'function' ? new win.BroadcastChannel(`velm-settings ${base}`) : null;
+  } catch {
+    siblings = null;
+  }
+  const reread = () => {
+    void settings.load().then(apply).catch(() => {});
+  };
+  if (siblings) {
+    siblings.onmessage = reread;
+    removers.push(() => siblings.close());
+  }
+  const onReturn = () => {
+    if (win.document.visibilityState === 'visible') reread();
+  };
+  win.document.addEventListener('visibilitychange', onReturn);
+  removers.push(() => win.document.removeEventListener('visibilitychange', onReturn));
+
   /** Tell the page above that a setting changed here, so every other tab and the host follow. */
   const announce = () => {
     if (host) host.post('velm:settings-changed', { values: settings.values, revision: settings.revision });
+    if (siblings) siblings.postMessage('changed');
   };
 
   /** Change one switch: stored, applied here, announced. Answers the values, or throws. */

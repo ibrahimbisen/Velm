@@ -4,14 +4,14 @@
 // only check in pieces.
 //
 //   node web/tests/e2e.mjs --velmd <path to velmd> [--chrome <path>] [--dist web/dist]
-//                          [--headed] [--keep] [--only hosted|standalone]
+//                          [--headed] [--keep] [--only hosted|standalone|export]
 //
 // Needs a built bundle (`scripts/build-web.sh`) and a built velmd (`cargo build -p velmd`).
 // Only Node's own modules: Chrome is driven over the DevTools protocol with Node's WebSocket.
 //
-// ⚠ It never touches a real Velm folder. Every folder it uses — two velmd data folders and a
+// ⚠ It never touches a real Velm folder. Every folder it uses — three velmd data folders and a
 // Chrome profile — is made under the system's temporary directory and removed at the end
-// (`--keep` keeps them, with the screenshots, and prints where).
+// (`--keep` keeps them, with the screenshots and the exported pictures, and prints where).
 //
 // What it runs:
 // - **hosted** — a host page on one origin frames `boards.html?embed=1`, and velmd runs as a
@@ -21,6 +21,9 @@
 //   and checks the token never reaches a URL or storage.
 // - **standalone** — velmd serves the bundle itself on loopback with no token, and the library
 //   opens a board in a tab with no host above it.
+// - **export** — a sidecar velmd serves the bundle and the machine's faces; a board whose only
+//   Arabic is in a table and only Japanese in a chart is exported by a page that never had them
+//   on screen: the export asks for both faces, and the next export draws them whole.
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -395,9 +398,11 @@ function cleanEnv() {
 }
 
 /** velmd as Open Bot Code runs it: a sidecar on a random port, with a token. */
-async function startSidecar({ dataDir, appOrigin, web = null }) {
+async function startSidecar({ dataDir, appOrigin = null, web = null }) {
   const token = randomBytes(32).toString('hex');
-  const argv = ['serve', '--sidecar', '--data-dir', dataDir, '--port', '0', '--app-origin', appOrigin];
+  const argv = ['serve', '--sidecar', '--data-dir', dataDir, '--port', '0'];
+  // A sidecar serving the bundle itself is its own page's origin and needs no other.
+  if (appOrigin) argv.push('--app-origin', appOrigin);
   if (web) argv.push('--web', web);
   const child = spawnVelmd(argv, { ...cleanEnv(), VELMD_TOKEN: token });
   const ready = await new Promise((resolve, reject) => {
@@ -1738,6 +1743,207 @@ async function standaloneRun(cdp) {
   await stopVelmd(velmd.child);
 }
 
+// ── export ───────────────────────────────────────────────────────────────────
+
+/**
+ * An export that has to ask for faces: a board whose only Arabic is in a table's cell and whose
+ * only Japanese is in a chart's categories, opened by a page that never has either on screen.
+ *
+ * A sidecar velmd serves the bundle itself here — a sidecar is the only velmd that serves the
+ * machine's faces (`crates/velmd/src/fonts.rs`) — so the board page is the top document and its
+ * module can be asked directly. The export is `web/export.js`'s own `exportPng`, the pipeline
+ * the dialog runs; only the reports are read beside it.
+ */
+async function exportRun(cdp) {
+  const dataDir = path.join(temp, 'export');
+  fs.mkdirSync(dataDir);
+  const velmd = await startSidecar({ dataDir, web: bundle });
+  const api = apiClient(velmd);
+  const page = await openPage(cdp);
+  await page.cdp.send('Page.bringToFront', {}, page.sessionId);
+  /** `run`, with `m` the page's own module: the very instance the board draws with. */
+  const ask = (body) => run(page, `const m = await import('/vellum_web.js'); ${body}`);
+  const open = async (id, camera = '') => {
+    await navigate(page, `${velmd.base}index.html?board=${encodeURIComponent(id)}&token=${velmd.token}&debug=1&theme=light${camera}`);
+    return until('the board to boot', async () => {
+      const boot = await run(page, `return window.velmReports ? velmReports.boot() : null;`);
+      return boot && boot.state !== 'starting' ? boot : false;
+    }, { timeout: 60000 });
+  };
+  const click = async (x, y) => {
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      const pressed = type === 'mousePressed';
+      const moved = type === 'mouseMoved';
+      await page.cdp.send('Input.dispatchMouseEvent', {
+        type, x, y, button: moved ? 'none' : 'left', buttons: pressed ? 1 : 0, clickCount: moved ? 0 : 1,
+      }, page.sessionId);
+    }
+  };
+  const onCanvas = async (x, y) => {
+    const hit = await run(page, `const n = document.elementFromPoint(${x}, ${y});
+      return n ? (n.id === 'canvas' ? true : n.tagName + '.' + String(n.className)) : 'nothing';`);
+    check(hit === true, `(${x}, ${y}) is not on the canvas but on ${hit}`);
+  };
+  const edits = () => run(page, `return velmReports.edit();`);
+  const fonts = () => run(page, `return velmReports.fonts();`);
+
+  /**
+   * `exportPng` as the dialog runs it, a PNG of the whole board at 1× on white, with what each
+   * tile drew read in the draw's own task — the next screen frame drops whatever is off screen.
+   * Answers the reports summed over the tiles, and the picture.
+   */
+  const exportPng = async (name) => {
+    const answer = await ask(`
+      const io = await import('/export.js');
+      const tiles = [];
+      const mod = {
+        ...m,
+        velm_raster_render: (index) => {
+          const said = m.velm_raster_render(index);
+          if (said === '') tiles.push({ widgets: m.velm_widget_font_report(), drawn: m.velm_font_report() });
+          return said;
+        },
+      };
+      const { blob } = await io.exportPng(mod, { scope: 'board', scale: 1, background: 'white' }, { win: window });
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = '';
+      for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+      return { tiles, png: btoa(binary) };`);
+    const png = Buffer.from(answer.png, 'base64');
+    const file = path.join(temp, `${name}.png`);
+    fs.writeFileSync(file, png);
+    shots.push(file);
+    const sum = { tiles: answer.tiles.length, table: { labels: 0, missing: 0 }, chart: { labels: 0, missing: 0 }, blocks: 0, missing: 0 };
+    check(sum.tiles > 0, 'the export drew no tile');
+    for (const tile of answer.tiles) {
+      check(/^[{]/.test(tile.widgets) && /^[{]/.test(tile.drawn), `a tile's reports could not be read: ${JSON.stringify(tile)}`);
+      const widgets = JSON.parse(tile.widgets);
+      const drawn = JSON.parse(tile.drawn);
+      for (const kind of ['table', 'chart']) {
+        sum[kind].labels += widgets[kind].labels;
+        sum[kind].missing += widgets[kind].missing;
+      }
+      sum.blocks += drawn.blocks;
+      sum.missing += drawn.missing;
+    }
+    return { sum, picture: decodePng(png) };
+  };
+
+  await step('export: Arabic only in a table and Japanese only in a chart\'s categories, never on screen, ask for their faces from the export, and the next export draws both with no missing glyph', async () => {
+    const route = await fetch(`${velmd.base}api/v1/fonts?chars=${encodeURIComponent('م')}`, { headers: { authorization: `Bearer ${velmd.token}` } });
+    check(route.status === 200, `velmd's font list answered ${route.status}: build velmd again (crates/velmd/src/fonts.rs)`);
+    const arabic = 'مرحبا بالعالم';
+    // Kana: Japanese whatever the locale (Han alone may be read as Chinese).
+    const japanese = ['とうきょう', 'おおさか', 'きょうと', 'なごや'];
+    const board = await api('POST', '/api/v1/boards', 'Export scripts', 'text/plain');
+
+    // One page load writes them. It draws them too, and asks for their faces; the next load
+    // is a new module with Inter alone, as a tab that never showed them is.
+    const writer = await open(board.id);
+    if (writer.state !== 'ready') {
+      check(writer.code === 'no-webgpu', `the board did not open: ${JSON.stringify(writer)}`);
+      console.log('     (skipped: no WebGPU in this browser)');
+      return;
+    }
+    await until('the palette', async () => {
+      const tools = String(await ask(`return m.tools_available();`)).split(' ');
+      return tools.includes('table') && tools.includes('chart');
+    });
+    // At 50%, so the two land apart on bare board.
+    await ask(`m.zoom_by(0.5); return true;`);
+    const place = async (tool, x, y) => {
+      await onCanvas(x, y);
+      check(await ask(`return m.set_tool(${JSON.stringify(tool)});`), `the ${tool} tool would not arm`);
+      const before = (await edits()).items;
+      await click(x, y);
+      await until(`the ${tool}, placed and selected`, async () => {
+        const now = await edits();
+        return now.items === before + 1 && now.selected === 1;
+      });
+    };
+    const edit = async (op) => {
+      const said = await ask(`return m.velm_widget_edit(${JSON.stringify(JSON.stringify(op))});`);
+      check(said === '', `${op.op}: ${said}`);
+    };
+    await place('table', 380, 320);
+    await edit({ op: 'cell_text', row: 1, col: 0, text: arabic });
+    await place('chart', 900, 320);
+    for (const [index, name] of japanese.entries()) await edit({ op: 'category_name', index, name });
+    // Off both, until nothing is selected; then every edit on the server.
+    await onCanvas(640, 690);
+    await until('nothing selected', async () => {
+      if ((await edits()).selected === 0) return true;
+      await click(640, 690);
+      return false;
+    }, { every: 300 });
+    await until('every edit on the server', async () => (await run(page, `return velmReports.push();`)) === 'clean', { timeout: 20000 });
+
+    // Opened again far from both (`zoom`/`cx`/`cy` set the first frame's camera, and skip the
+    // start view): this load never has either on screen, so only an export can lay them out.
+    const reader = await open(board.id, '&zoom=1&cx=-60000&cy=-60000');
+    check(reader.state === 'ready', `the board did not open again: ${JSON.stringify(reader)}`);
+    await until('both on the board', async () => (await edits()).items === 2, { timeout: 20000 });
+    const [, cx, cy] = String(await run(page, `return velmReports.camera();`)).split(' ').map(Number);
+    check(Math.abs(cx + 60000) < 1 && Math.abs(cy + 60000) < 1, `the camera is not where the address put it: ${cx}, ${cy}`);
+    await until('the font loop', async () => {
+      const r = await fonts();
+      return r.mounted === true && r.live === true && r.off === false;
+    }, { timeout: 15000 });
+    // Several of the loop's ticks, for anything on screen to have asked.
+    await sleep(1500);
+    const quiet = await fonts();
+    check(quiet.asked === 0 && quiet.queued === 0 && quiet.out === 0 && quiet.loaded.length === 0,
+      `the page asked for faces with nothing on screen: ${JSON.stringify(quiet)}`);
+
+    // The first export lays both out with Inter alone: their words measure with NO GLYPHs,
+    // which is what it must ask for, and what makes this board a test of anything.
+    const first = await exportPng('export-fonts-first');
+    console.log(`     first export: ${JSON.stringify(first.sum)}`);
+    check(first.sum.table.labels > 0 && first.sum.chart.labels > 0, `the export laid out no table or chart words: ${JSON.stringify(first.sum)}`);
+    check(first.sum.table.missing > 0 && first.sum.chart.missing > 0, `the faces were here before the export: ${JSON.stringify(first.sum)}`);
+
+    // Its requests, taken by the font loop: a face for the Arabic, which the table draws, and
+    // one for the Japanese, which nothing draws and only the chart's measurement asks for.
+    const facesFor = async (chars) =>
+      new Set((await api('GET', `/api/v1/fonts?chars=${encodeURIComponent(chars)}`)).faces.map((face) => face.id));
+    const forArabic = await facesFor('مرحبا');
+    const forJapanese = await facesFor(japanese.join(''));
+    check(forArabic.size > 0 && forJapanese.size > 0, `velmd lists no face for Arabic (${forArabic.size}) or Japanese (${forJapanese.size}) here`);
+    let last = null;
+    const fetched = await until('the faces the export asked for, loaded', async () => {
+      const r = await fonts();
+      last = r;
+      const ids = r.loaded.map((face) => face.id);
+      return r.out === 0 && r.queued === 0 && ids.some((id) => forArabic.has(id)) && ids.some((id) => forJapanese.has(id)) ? r : false;
+    }, { timeout: 60000 }).catch((error) => {
+      const families = last ? last.loaded.map((face) => face.family) : [];
+      throw new Error(`${error.message}; loaded ${JSON.stringify(families)} after ${last ? last.asked : '?'} list requests`);
+    });
+    console.log(`     fetched: ${fetched.loaded.map((face) => face.family).join(', ')}; ${fetched.asked} list request${fetched.asked === 1 ? '' : 's'}`);
+    check(new Set(fetched.loaded.map((face) => face.id)).size === fetched.loaded.length, 'a face was fetched twice');
+
+    // The next export measures and draws every word with its face.
+    const second = await exportPng('export-fonts-second');
+    console.log(`     second export: ${JSON.stringify(second.sum)}`);
+    check(second.sum.table.labels > 0 && second.sum.chart.labels > 0, `the export laid out no table or chart words: ${JSON.stringify(second.sum)}`);
+    check(second.sum.table.missing === 0 && second.sum.chart.missing === 0, `a widget's words still miss a glyph in the export: ${JSON.stringify(second.sum)}`);
+    check(second.sum.blocks > 0 && second.sum.missing === 0, `a block the export drew misses a glyph: ${JSON.stringify(second.sum)}`);
+    const [one, two] = [first.picture, second.picture];
+    check(one.width === two.width && one.height === two.height, `the two pictures differ in size: ${one.width}×${one.height}, ${two.width}×${two.height}`);
+    let changed = 0;
+    for (let y = 0; y < two.height; y += 1) {
+      for (let x = 0; x < two.width; x += 1) {
+        const [a, b] = [one.pixel(x, y), two.pixel(x, y)];
+        if (Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2])) > 40) changed += 1;
+      }
+    }
+    console.log(`     ${two.width}×${two.height}; ${changed} pixels changed from the first export`);
+    check(changed >= 30, `the second export draws what the first did (${changed} pixels changed)`);
+  });
+
+  await stopVelmd(velmd.child);
+}
+
 // ── main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -1745,6 +1951,7 @@ async function main() {
   try {
     if (!args.only || args.only === 'hosted') await hostedRun(chrome.cdp);
     if (!args.only || args.only === 'standalone') await standaloneRun(chrome.cdp);
+    if (!args.only || args.only === 'export') await exportRun(chrome.cdp);
   } catch {
     /* reported by `step`; the diagnostics follow */
   } finally {
