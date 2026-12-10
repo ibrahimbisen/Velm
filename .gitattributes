@@ -1,0 +1,5 @@
+# Windows checkouts (Git for Windows defaults to core.autocrlf=true, as on GitHub's Windows runners) must keep
+# these LF: bash stops at the `\r` of a CRLF script (`set -euo pipefail` is the first command it runs), and
+# OBC's release reads the wasm-bindgen version out of Cargo.lock with awk, whose `$` does not match before a `\r`.
+*.sh text eol=lf
+Cargo.lock text eol=lf

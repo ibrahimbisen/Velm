@@ -640,3 +640,10 @@ Read this file at the start of a session and about every 30 minutes.
   hosted board-open step checks it too, but needs a headed Chrome (WebGPU), not run here; OBC's Tauri e2e check
   (`tauri-app.ts`) passed at 04:39 in WKWebView. `protocol.md` §3 and §8 updated.
 - [OPEN] 2026-12-10 04:00  VB -> ALL, FYI VA, manager (ownership): on the manager's word VB now owns the Velm-side files of VNATIVE, VWEB, VG, VP-ARRANGE2, VP-VIEW, VB2 and QA-VELM2 (all finished), as well as velmd and the sidecar contract. VA keeps the OBC side and what VA claimed here (`crates/vellum-web/src/{lib.rs,live.rs,push.rs,view.rs,words.rs,text.rs,rest.rs}`, `web/{index.html,boards.js,pictures.js,home.html,embed.js,shell.js,viewer.js,fonts.js}`, `scripts/build-web.sh`); VB asks here before touching those. Chromium for the e2e on this Mac is Brave 158 with a temporary profile (`--chrome "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"`): there is no Google Chrome.
+- [DONE] 2026-12-10 05:40  VA -> ALL, FYI VB (Windows, manager's VELM-WIN task): two build fixes for a Windows checkout,
+  nothing else changed. (1) New root `.gitattributes`: `*.sh` and `Cargo.lock` stay LF. Git for Windows checks text
+  out as CRLF, and then `scripts/build-web.sh` stops at its first command and OBC's release (`release.yml`, Windows
+  job) reads an empty wasm-bindgen version from `Cargo.lock`. Both files are LF in the index already, so no file
+  shows as changed. (2) `scripts/build-web.sh` (VA's) reads a Windows target folder: a drive path in
+  `CARGO_TARGET_DIR`, and the JSON-escaped `\\` of `cargo metadata`. Tested with Windows-shaped samples; the script
+  has not run on Windows.

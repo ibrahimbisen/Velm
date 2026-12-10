@@ -64,14 +64,18 @@ profile_dir="$profile"
 # Where cargo writes. `CARGO_TARGET_DIR` when it is set (relative to the workspace, as cargo
 # reads it), otherwise whatever `cargo metadata` reports — which also covers a
 # `build.target-dir` in a config file this script has never heard of.
+#
+# Windows (Git Bash, as on the release runner): an absolute `CARGO_TARGET_DIR` starts with a
+# drive (`D:\…` or `D:/…`), and `cargo metadata` writes the path as JSON, every `\` doubled —
+# so the doubled backslashes become `/`, which Git Bash and cargo both read.
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
   case "$CARGO_TARGET_DIR" in
-    /*) target_dir="$CARGO_TARGET_DIR" ;;
+    /*|[A-Za-z]:[\\/]*) target_dir="$CARGO_TARGET_DIR" ;;
     *) target_dir="$PWD/$CARGO_TARGET_DIR" ;;
   esac
 else
   target_dir=$(cargo metadata --format-version 1 --no-deps \
-    | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+    | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\//g')
   [ -n "$target_dir" ] || target_dir="$PWD/target"
 fi
 
