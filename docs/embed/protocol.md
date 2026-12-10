@@ -175,19 +175,21 @@ same envelope under the same trust rules, with the shell in the host's place:
   no host is above), `files: "host" | "page"` — and `velm:set-theme`, `velm:visibility` (only
   the board in front is visible, and only while the host shows Velm), `velm:flush {id}`,
   `velm:file-saved {id, saved, error?}` (the host's answer under the tab's own id, its `error`
-  trimmed to one line of at most 300 characters and left out when blank), `velm:reveal {item}`. `velm:init` and `velm:set-theme` carry the host's
+  trimmed to one line of at most 300 characters and left out when blank), `velm:reveal {item?, find?}`. `velm:init` and `velm:set-theme` carry the host's
   `clock` and `locale` when it named them, so every tab — and one opened later — shows the same
   clock and draws Han alike.
 - A hit from the library's search inside boards opens its board with `item` (a document id,
   `<peer>@<counter>`) and `find` (the words) in the tab's address; `find.js` reads both. When the
-  board is already open in a tab the shell brings it to the front and sends `velm:reveal {item}`
-  instead, which puts the item on screen and selects it (`velm_reveal_item`). The words are not
-  re-applied to a tab that is already open.
+  board is already open in a tab the shell brings it to the front and sends `velm:reveal {item,
+  find}` instead, which puts the item on screen and selects it (`velm_reveal_item`), then opens
+  the tab's find bar on the words with the item's row marked, searching this board (`find.js`
+  `arrive`, read with the address's rules: `arrivalOf`). A reveal that comes before the find bar
+  is mounted waits for it (VA, 2026-12-10).
 - A tab's `velm:open-board` is opened exactly so: the shell validates it (`embed.js`
   `readBoardRequest`: an `id` of 1–256 characters is required; a malformed `title`, `item` or
   `find` is dropped), names the tab by the library's title — else the request's, until the
   library lists the board, which it is asked to do — and opens a new tab with `item` and `find`
-  in its address, or brings the open tab to the front with `velm:reveal {item}`. A tab that is
+  in its address, or brings the open tab to the front with `velm:reveal {item, find}`. A tab that is
   still loading gets its reveal the moment it says `velm:ready`. The host also accepts `item`
   and `find` in its own `velm:open-board`, handled the same way.
 - At most four board frames are live at once (two on a touch screen). The least recently used

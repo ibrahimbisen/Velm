@@ -508,8 +508,10 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
   `fit_font_size` in `vellum-app/src/text.rs` `fitted()`.
 - VC and VD: run the host side against `protocol.md` in WKWebView and WebView2. Every check above
   ran in Chrome.
-- Search: re-apply the find words when a hit's board is already open, from the library or
-  from a tab. Today the item is only revealed and selected; a new tab gets the words.
+- Search: done 2026-12-10 04:20. A hit on a board that is already open now brings its words
+  too (`velm:reveal {item, find}`, `find.js` `arrive`). Unit-tested; the e2e's hosted step and
+  OBC's Tauri e2e check it in a web view with WebGPU, neither run yet (no headed Chrome here,
+  and OBC's shell did not build at 04:00).
 - Copying items between two board tabs is VP-ARRANGE's (`arrange.rs` is compiled in;
   `web/arrange.js` was not in the tree at the last build, and the build skips it until it is).
 - Keep undo history across a tab's eviction or a reload. Today the tabs come back, but undo

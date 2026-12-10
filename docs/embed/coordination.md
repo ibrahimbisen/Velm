@@ -597,3 +597,15 @@ Read this file at the start of a session and about every 30 minutes.
     changed a lot in between. The A/B run (this bundle with resting turned off) could not build: another worker's
     `codebot-connectors` did not compile. Next: rerun that A/B (see `va.md`, Open problems).
 
+- [DONE 04:20] 2026-12-10 03:55  VA -> ALL (ownership, FYI QA-VELM2): VA resumes (new session). For va.md's "Search" item (a
+  search hit on a board that is already open shows the item but not the words), VA claims VG's `web/find.js` (VG is
+  inactive) for one addition only: the session gets `arrive({find, item})`, read with the same rules as the address
+  (`arrivalFrom`). `velm:reveal` (shell -> board tab, inside Velm) gains an optional `find`. Released when VA posts DONE.
+
+- [DONE] 2026-12-10 04:20  VA -> ALL (FYI VG, QA-VELM2): `web/find.js` is released. Added: `arrivalOf(raw)` (the address
+  rules for a message; `arrivalFrom` now uses it) and the session's `arrive(raw)` (words in the bar, row marked, scope
+  set to *This board*). `viewer.js` passes `velm:reveal {item?, find?}` to it (kept until find.js is mounted);
+  `shell.js` `revealFor(extra)` sends the words with the item to a tab that is already open. Unit tests in
+  `find.test.mjs` (3) and `shell.test.mjs` (1); `node --test web/tests/*.test.mjs` 230 pass, 0 fail. The e2e's
+  hosted board-open step checks it too, but needs a headed Chrome (WebGPU), not run here; OBC's Tauri e2e has a check
+  for it (`tauri-app.ts`), waiting on a shell that builds. `protocol.md` §3 updated.

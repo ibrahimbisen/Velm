@@ -109,6 +109,20 @@ export function boardOpenTarget(data, rows = []) {
   };
 }
 
+/**
+ * What a board tab that is already open is told for a search hit on it (`velm:reveal`): the
+ * item, and the hit's words when it has them, so its find bar shows them as a new tab's address
+ * (`?find=&item=`) would. `null` when the hit names neither. The tab reads both again with its
+ * address's rules (`find.js` `arrivalOf`).
+ */
+export function revealFor(extra) {
+  if (!extra || typeof extra !== 'object') return null;
+  const item = typeof extra.item === 'string' && extra.item ? extra.item : null;
+  const find = typeof extra.find === 'string' && extra.find ? extra.find : null;
+  if (!item && !find) return null;
+  return { ...(item ? { item } : {}), ...(find ? { find } : {}) };
+}
+
 /** The saved tabs, validated: `{ tabs: [{id, title}], active: id | null }`. */
 export function readSavedTabs(raw) {
   const empty = { tabs: [], active: null };
@@ -660,10 +674,12 @@ function boot(win = window, doc = document) {
       // A search hit on a board already open: a sleeping tab wakes with the item in its
       // address, a live one is told to show it — at once when it is ready, the moment it says
       // ready when it is still loading. (A failed tab has nothing to show it on.)
+      // The hit's words go with it, so the tab's find bar shows them as a new tab's would.
+      const reveal = revealFor(extra);
       if (!existing.frame) createFrame(existing, extra);
-      else if (typeof extra.item === 'string' && extra.item) {
-        if (existing.state === 'ready') post(existing, 'velm:reveal', { item: extra.item });
-        else if (existing.state === 'loading') existing.reveal = extra.item;
+      else if (reveal) {
+        if (existing.state === 'ready') post(existing, 'velm:reveal', reveal);
+        else if (existing.state === 'loading') existing.reveal = reveal;
       }
       activate(existing.id);
       return;
@@ -790,7 +806,7 @@ function boot(win = window, doc = document) {
         drawTab(tab);
         arrange();
         if (tab.reveal) {
-          post(tab, 'velm:reveal', { item: tab.reveal });
+          post(tab, 'velm:reveal', tab.reveal);
           tab.reveal = null;
         }
         break;

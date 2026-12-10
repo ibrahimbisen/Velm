@@ -658,13 +658,23 @@ async function openBoard(held, board) {
     }
     return;
   }
+  // The find bar, once it is mounted (below), and a hit's words that came before it was.
+  let finder = null;
+  let pendingArrival = null;
   if (host) {
     // A search result names an item (`&item=42@7`); in a tab the shell can ask again later, for
     // a hit on this board while it is open. Listened for **before** `velm:ready`: the shell
     // sends a reveal it kept for a tab that was still loading the moment the tab says ready,
-    // and a message nobody listens for yet is gone.
+    // and a message nobody listens for yet is gone. A hit's words (`find`) go to the find bar,
+    // as a new tab's `?find=` does; one that comes before the bar is mounted waits for it.
     host.on('velm:reveal', (data) => {
-      if (typeof data.item === 'string') void revealItem(data.item);
+      void (async () => {
+        if (typeof data.item === 'string') await revealItem(data.item);
+        if (typeof data.find !== 'string' || !data.find) return;
+        const arrival = { find: data.find, item: typeof data.item === 'string' ? data.item : null };
+        if (finder && typeof finder.arrive === 'function') finder.arrive(arrival);
+        else pendingArrival = arrival;
+      })();
     });
   }
 
@@ -723,7 +733,9 @@ async function openBoard(held, board) {
   // Find, outside the `editable` gate: a read is wanted most on a board you cannot edit. Mounted
   // after tools.js so its capture keydown registers first — Escape is then a ladder, not a race.
   const { mountFind } = await import('./find.js');
-  mountPart('find.js', () => mountFind(velm, { canvas, apiBase: hosted ? apiBase.replace(/\/+$/, '') : '' }));
+  finder = mountPart('find.js', () => mountFind(velm, { canvas, apiBase: hosted ? apiBase.replace(/\/+$/, '') : '' }));
+  if (pendingArrival && finder && typeof finder.arrive === 'function') finder.arrive(pendingArrival);
+  pendingArrival = null;
 
   // VG's export, history and Miro paste — export for every board, the other two only where a
   // change can be saved. Each is skipped if its file is not in this build yet. ⚠ In a host the

@@ -623,9 +623,21 @@ export function arrivalFrom(location) {
   } catch {
     return null;
   }
-  const find = Array.from((params.get('find') || '').trim()).slice(0, MAX_ARRIVAL_CHARS).join('').trim();
-  const raw = (params.get('item') || '').trim();
-  const item = ITEM_ID.test(raw) ? raw : null;
+  return arrivalOf({ find: params.get('find'), item: params.get('item') });
+}
+
+/**
+ * The same, from a message rather than an address: `velm:reveal {item, find}`, which the shell
+ * sends a board tab that is already open when a search hit names it (VA). The rules are the
+ * address's, because a message is no more trusted than a URL: a document id or no item, and
+ * the words cut to the server's bound. Anything that is not a string counts as missing.
+ */
+export function arrivalOf(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const text = typeof raw.find === 'string' ? raw.find : '';
+  const find = Array.from(text.trim()).slice(0, MAX_ARRIVAL_CHARS).join('').trim();
+  const id = typeof raw.item === 'string' ? raw.item.trim() : '';
+  const item = ITEM_ID.test(id) ? id : null;
   if (!find && !item) return null;
   return { find: find || null, item };
 }
@@ -1753,6 +1765,19 @@ export function mountFind(mod, {
     },
     /** Step to the next (`1`) or previous (`-1`) match. */
     step,
+    /**
+     * A search hit on this board that came after it opened (`velm:reveal {item, find}`, VA):
+     * the hit's words in the bar and its row marked, as an address with `?find=&item=` does at
+     * mount. Read with the address's rules (`arrivalOf`), and searched on this board, never on
+     * all boards. Answers whether there was anything to show.
+     */
+    arrive: (raw) => {
+      const arrival = arrivalOf(raw);
+      if (!arrival || !state.live) return false;
+      if (arrival.find && state.scope !== 'board') setScope('board');
+      arrive(arrival);
+      return true;
+    },
     /** The matches as parsed, for a fixture. A copy: the caller must not edit the state. */
     results: () => state.matches.slice(),
     /** The index of the match the camera was last taken to, or -1. */

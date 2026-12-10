@@ -11,6 +11,7 @@ import {
   describeState,
   neighbourAfterClose,
   readSavedTabs,
+  revealFor,
   tabUrl,
   writeSavedTabs,
 } from '../shell.js';
@@ -19,6 +20,18 @@ import { CLIP_TYPE, clipMarker, droppedLink, isTypingTarget, isUploadRoute } fro
 import { describeHostedFailure } from '../boards.js';
 
 const PAGE = 'http://app.local/velm/boards.html?embed=1&api=x&debug=1';
+
+test('a hit on a board already open tells its tab the item and the words', () => {
+  assert.deepEqual(revealFor({ item: '42@7', find: 'red car' }), { item: '42@7', find: 'red car' });
+  assert.deepEqual(revealFor({ item: '42@7', find: null }), { item: '42@7' }, 'no words: the item alone, as before');
+  assert.deepEqual(revealFor({ item: null, find: 'red car' }), { find: 'red car' });
+  assert.equal(revealFor({ item: '', find: '' }), null, 'nothing to show');
+  assert.equal(revealFor({ item: 42, find: ['x'] }), null, 'only strings');
+  assert.equal(revealFor(undefined), null);
+  // The request a board tab or the host makes reaches the open tab with both.
+  const target = boardOpenTarget({ id: 'b1', item: '42@7', find: 'red car' });
+  assert.deepEqual(revealFor(target.extra), { item: '42@7', find: 'red car' });
+});
 
 test('a tab is the board page, framed, with nothing secret in its address', () => {
   const url = new URL(tabUrl(PAGE, 'my board', { item: '42@7', find: 'red car' }));

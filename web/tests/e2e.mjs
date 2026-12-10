@@ -1154,14 +1154,24 @@ async function hostedRun(cdp) {
     await screenshot(page, 'hosted-open-board-from-tab');
 
     // The same hit again, Alpha now open: its tab comes to the front and is told to show the
-    // item — no second tab, no reload.
+    // item and the words — no second tab, no reload. Its find bar is shut and empty first, so
+    // the words it shows afterwards came with the reveal.
     await run(page, `
       const w = ${frameOf(alpha.id)}.contentWindow;
+      const d = w.document;
+      const input = d.querySelector('.velm-find-input');
+      input.value = '';
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      w.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
       w.__e2eKept = true;
       w.__e2eRevealed = [];
-      w.addEventListener('message', (event) => { if (event.data && event.data.type === 'velm:reveal') w.__e2eRevealed.push(event.data.item); });
+      w.addEventListener('message', (event) => { if (event.data && event.data.type === 'velm:reveal') w.__e2eRevealed.push({ item: event.data.item, find: event.data.find }); });
       velmWindow().velmShell.activate(${JSON.stringify(beta.id)});
       return true;`);
+    check(
+      await run(page, `const d = ${frameOf(alpha.id)}.contentWindow.document; return d.querySelector('.velm-find-panel').hidden && d.querySelector('.velm-find-input').value === '';`),
+      'Alpha\'s find bar did not shut before the second hit',
+    );
     await readyInFront(beta.id, 'Beta in front again');
     if (!(await run(page, `return Boolean((() => { ${hitOnAlpha} })());`))) {
       check((await run(page, search)) === 'ok', 'searching again');
@@ -1169,8 +1179,11 @@ async function hostedRun(cdp) {
     }
     check(await run(page, press), 'no hit to press the second time');
     await until('Alpha in front again', () => run(page, `return velmWindow().velmShell.active === ${JSON.stringify(alpha.id)};`));
-    await until('Alpha told to show the item', () =>
-      run(page, `const w = ${frameOf(alpha.id)}.contentWindow; return w.__e2eRevealed.length === 1 && w.__e2eRevealed[0] === ${JSON.stringify(address.item)};`));
+    await until('Alpha told to show the item and the words', () =>
+      run(page, `const w = ${frameOf(alpha.id)}.contentWindow; const r = w.__e2eRevealed; return r.length === 1 && r[0].item === ${JSON.stringify(address.item)} && r[0].find === 'e2e';`));
+    await until('Alpha\'s find bar open on the words again, on this board', () =>
+      run(page, `const d = ${frameOf(alpha.id)}.contentWindow.document; const p = d.querySelector('.velm-find-panel'); const i = d.querySelector('.velm-find-input'); const board = byText(d, '.velm-find-scope-btn', 'This board'); return Boolean(p && !p.hidden && i && i.value === 'e2e' && (!board || board.getAttribute('aria-checked') === 'true'));`),
+      { timeout: 15000 });
     const after = await run(page, `return { tabs: velmWindow().velmShell.tabs.length, kept: ${frameOf(alpha.id)}.contentWindow.__e2eKept === true };`);
     check(after.tabs === before + 1 && after.kept, `fronted, not opened again: ${JSON.stringify(after)}`);
 

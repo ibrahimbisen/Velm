@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { allBoardsTarget, arrivalFrom, countLabel, mountFind, unmountFind } from '../find.js';
+import { allBoardsTarget, arrivalFrom, arrivalOf, countLabel, mountFind, unmountFind } from '../find.js';
 
 class FakeElement extends EventTarget {
   constructor(doc, tag) {
@@ -204,6 +204,47 @@ test('a board opened on an item opens the bar on the query with that row marked,
   assert.equal(find.current(), 1);
   find.step(1);
   assert.deepEqual(board.calls.slice(3), [['focus', 9], ['select', 9]], 'Enter carries on from the item');
+  find.unmount();
+});
+
+test('a message is read with the address rules: a document id or no item, the words cut, nothing else taken', () => {
+  assert.deepEqual(arrivalOf({ find: '  oil pump ', item: '42@7' }), { find: 'oil pump', item: '42@7' });
+  assert.deepEqual(arrivalOf({ find: 'pump', item: '<script>' }), { find: 'pump', item: null });
+  assert.deepEqual(arrivalOf({ item: ' 42@7 ' }), { find: null, item: '42@7' });
+  assert.equal(arrivalOf({ find: '   ', item: 'nope' }), null, 'nothing usable, no arrival');
+  assert.equal(arrivalOf({ find: 7, item: 42 }), null, 'only strings count');
+  assert.equal(arrivalOf(null), null);
+  assert.equal(arrivalOf('pump'), null);
+  const long = arrivalOf({ find: '🙂'.repeat(300) });
+  assert.equal(Array.from(long.find).length, 256, 'cut by code point, as the address is');
+});
+
+test('a hit on a board already open puts its words in the bar and marks its row, camera untouched', () => {
+  const page = fakePage('http://127.0.0.1:7878/index.html?board=b1');
+  const board = fakeBoard({ sceneOf: (item) => (item === '4@1' ? 9 : -1) });
+  const find = mountFind(board.mod, { canvas: page.canvas, document: page.doc });
+  assert.equal(find.isOpen(), false);
+  assert.deepEqual(board.calls, [], 'an address with no arrival does nothing');
+  assert.equal(find.arrive({ find: ' pump ', item: '4@1' }), true);
+  assert.equal(find.isOpen(), true);
+  assert.equal(find.input.value, 'pump');
+  assert.equal(page.doc.activeElement, null, 'the field does not take the keyboard from the board');
+  assert.deepEqual(board.calls, [['find', 'pump'], ['scene_of', '4@1'], ['select', 9]], 'selected, never moved');
+  assert.equal(find.current(), 2);
+  assert.equal(find.arrive({ find: '', item: 'bad' }), false, 'nothing usable is refused');
+  assert.equal(find.input.value, 'pump', 'and leaves the bar as it was');
+  find.unmount();
+  assert.equal(find.arrive({ find: 'pump' }), false, 'an unmounted bar takes nothing');
+});
+
+test('a later hit replaces the words of the first one', () => {
+  const page = fakePage('http://127.0.0.1:7878/index.html?board=b1&item=4@1&find=pump');
+  const board = fakeBoard({ sceneOf: (item) => (item === '4@1' ? 6 : -1) });
+  const find = mountFind(board.mod, { canvas: page.canvas, document: page.doc });
+  board.calls.length = 0;
+  find.arrive({ find: 'valve' });
+  assert.equal(find.input.value, 'valve');
+  assert.deepEqual(board.calls, [['find', 'valve'], ['focus', 5], ['select', 5]], 'no item: the first match, as a typed query');
   find.unmount();
 });
 
