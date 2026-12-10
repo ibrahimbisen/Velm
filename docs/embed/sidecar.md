@@ -50,14 +50,16 @@ These were not checked in a real Electron or Tauri build here. Two notes for the
 
 | Path | What | Written by |
 | --- | --- | --- |
-| `<DIR>/boards/*.vellum` | the boards (SQLite, Loro CRDT, history and restore points inside) | board routes |
+| `<DIR>/boards/*.vellum` | the boards (SQLite, Loro CRDT, history and restore points inside) | board routes; purge removes one, with its `-wal`/`-shm` |
 | `<DIR>/blobs/` | pictures and Miro backups, content-addressed (BLAKE3) | blob, import, archive and link-preview routes |
 | `<DIR>/boards/velmd.lock` | the one-writer lock | velmd while it runs |
-| `<DIR>/boards/library.json` | filing: folders, stars, Recently deleted | `POST /api/v1/library`, duplicate |
-| `<DIR>/boards/purged.log` | ids of boards deleted for good (hidden, file kept) | purge, empty-trash (append only) |
+| `<DIR>/boards/library.json` | filing: folders, stars, Recently deleted | `POST /api/v1/library`, duplicate, purge, empty-trash |
+| `<DIR>/boards/purged.log` | ids of boards an older velmd hid instead of deleting (files kept); read, never written | nothing now |
 | `<DIR>/boards/archives.json` | which blobs are Miro backups, and what is in them | `POST /api/v1/archives` |
 
-velmd never removes or renames a file (RULE ZERO, held by `crates/velmd/tests/rule_zero.rs`).
+velmd never renames a file. It removes one thing only: a board, with its `-wal`/`-shm`, that a
+person deletes permanently from Recently deleted, as the desktop does. `crates/velmd/tests/rule_zero.rs`
+holds the crate to that one site (RULE ZERO).
 
 ## stdout: one JSON object per line
 
@@ -164,6 +166,7 @@ percent-encoded in the URL). Sizes are request-body limits.
 | `POST /api/v1/boards/{id}/rename` | the new name, text | `{"id","title"}` (the title changes, the file keeps its name) |
 | `POST /api/v1/boards/{id}/duplicate` | `{}` JSON | `{"id","title"}`: a full copy with history and restore points, titled "… copy" and filed beside the original |
 | `GET /api/v1/boards/{id}/snapshot` | - | the Loro snapshot, octet-stream |
+| `GET /api/v1/boards/{id}/export?format=svg\|png\|pdf[&frame=<item id>][&scale=<0.25..4>]` | - | the file (see **Export** below) |
 | `POST /api/v1/boards/{id}/sync` | `[u32 LE vv length][vv][delta]`, at most 8 MiB | `[u32 LE vv length][vv][update]` |
 
 **History** (restore points)
@@ -187,8 +190,17 @@ one per 5 minutes of changes, and the newest 20 are kept. Labelled points are ne
 | `POST /api/v1/boards/{id}/purge` | `{}` | 200 and the library; 409 unless the board is in Recently deleted |
 | `POST /api/v1/library/empty-trash` | `{}` | 200 and the library |
 
-Purge **hides** a board for good: it leaves every list, the library and search, and can no
-longer be opened, synced or copied. Its file stays on disk.
+Purge is the desktop's "Delete permanently" (`Library::purge`), step for step:
+- It removes the board's `.vellum`, then the `-wal` and `-shm` beside it.
+- It takes the board out of starred, Recently deleted and every folder in `library.json`, and keeps every other key.
+- It releases the board's ownership and sharing records, so a later board with the same name starts fresh.
+- Pictures stay in the blob store, as they do on the desktop.
+
+Only a board in Recently deleted can be purged. If the file cannot be removed, the answer is 500 and nothing else changes. Empty does the same for every board in Recently deleted. A board that will not go is logged and stays there.
+
+This is the one place velmd removes a file. `tests/rule_zero.rs` allows the removal in `library_api::remove_board` only, and fails on any other.
+
+Boards that an older velmd hid instead (listed in `boards/purged.log`, files kept) stay hidden with their files. Nothing writes that log any more.
 
 **Search**
 
@@ -229,8 +241,31 @@ Imports find pictures through every held backup.
 card. A server that is not a sidecar answers 404, because the route fetches whatever address it
 is given.
 
-Not built: board export (`GET /api/v1/boards/{id}/export`, asked for by VE). It waits on a
-decision about `vellum-project`'s wgpu dependency (`docs/embed/vb.md`).
+**Export**
+
+`GET /api/v1/boards/{id}/export` has the same gate as `/snapshot` and is read-only: it does
+not save and takes no restore point.
+
+| Ask | Answer |
+| --- | --- |
+| `format=svg` | `image/svg+xml`: the desktop's own SVG export of the board, byte for byte |
+| `format=pdf` | `application/pdf`: the desktop's PDF, one page a frame. A board whose words hold a character past U+00FF embeds the bundled Inter (the tab's fix; the desktop prints `?`) |
+| `format=png[&scale=s]` | `image/png`: that SVG drawn on the CPU by resvg over the board's colour (the light canvas if it has none), `s` pixels a board unit (default 2), within 8192 px a side and 20 MP |
+| `&frame=<item id>` | only that frame and what is in it |
+
+Every 200 carries `Content-Disposition: attachment` (the board's title as the file name) and
+`Content-Security-Policy: sandbox; default-src 'none'; …`, so an SVG opened from this origin
+runs no script.
+
+| Status | Line (`text/plain`) |
+| --- | --- |
+| 400 | `say format=svg, format=png or format=pdf` · `scale is a number from 0.25 to 4` · `scale is for format=png only` · `that is not an item id` |
+| 404 | `no such board` · `that board holds no snapshot` · `no such frame` (unknown, or not a frame) |
+| 409 | `there is nothing on this board to export` · `this board has no frames, and a PDF is one page per frame` |
+
+velmd links no GPU code for this: the PNG never touches the canvas renderer, so it does not
+draw the board's dot or line pattern. Only the pictures inside the SVG are read: no other file
+is ever opened, whatever an `href` names.
 
 ## Platforms
 

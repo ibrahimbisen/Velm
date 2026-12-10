@@ -29,7 +29,10 @@ OBC renderer (origin O)                    velmd sidecar (http://127.0.0.1:P)
   sends a CSP **header** with the `/velm/` files, both apply, so that header must allow at least
   `script-src 'self' 'wasm-unsafe-eval'`, `style-src 'self' 'unsafe-inline'`,
   `connect-src 'self' http://127.0.0.1:*`, `img-src 'self' data: blob:`, `font-src 'self'` and
-  `frame-src 'self'`.
+  `frame-src 'self' blob:`. The `blob:` is a board tab's export: WebKit treats the tab's
+  `<a download href="blob:…">` as a navigation of the tab's frame and checks it against
+  `boards.html`'s `frame-src`, so without it WKWebView refuses the download (QA-1). A host that
+  saves files itself (`files: "host"`, `velm:save-file`) never reaches that path.
 - Serve `.wasm` as `application/wasm`, `.woff2` as `font/woff2`, `.js` as `text/javascript`
   (velmd serves the bundle with `nosniff`; a host server should too). The bundle is everything
   in `web/dist` including `fonts/` — and `fonts/OFL.txt`, Inter's licence (SIL OFL 1.1), which
@@ -107,9 +110,9 @@ Error codes (`velm:error.code`):
 
 | Type | Fields | When |
 |---|---|---|
-| `velm:init` | `token: string`, `apiBase: string`, `theme: "dark" \| "light"`, `colors?`, `font?`, `files?: "host"` | Answer to every `velm:hello`. **Send it again at any time** when velmd restarts with a new port or token: Velm applies it without a reload (open boards keep their unsent edits and resume syncing against the new address). `files: "host"` says the host saves files itself (`velm:save-file`) — for a web view that drops `<a download>`; leave it out and Velm uses the browser's own download. |
-| `velm:set-theme` | `theme`, `colors?`, `font?` | On every host theme change. Applied live, no reload. |
-| `velm:open-board` | `id: string` | Open the board in a tab (or bring its tab to the front). |
+| `velm:init` | `token: string`, `apiBase: string`, `theme: "dark" \| "light"`, `colors?`, `font?`, `clock?: "12" \| "24"`, `files?: "host"` | Answer to every `velm:hello`. **Send it again at any time** when velmd restarts with a new port or token: Velm applies it without a reload (open boards keep their unsent edits and resume syncing against the new address). `files: "host"` says the host saves files itself (`velm:save-file`) — for a web view that drops `<a download>`; leave it out and Velm uses the browser's own download. |
+| `velm:set-theme` | `theme`, `colors?`, `font?`, `clock?` | On every host theme change, and when the system's 12/24-hour switch changes. Applied live, no reload. |
+| `velm:open-board` | `id: string`, `item?: string`, `find?: string` | Open the board in a tab (or bring its tab to the front). Optional, as for a search hit: `item` (a document id, `42@7`) is put on screen, and `find` (words, at most 256 characters) opens a new tab's find bar on them. A malformed `item` or `find` is dropped and the board still opens. |
 | `velm:new-board` | `title?: string` | Make a board through velmd (`POST /api/v1/boards`; default title "Untitled") and open it in a tab. |
 | `velm:show-library` | — | Bring the library tab to the front. |
 | `velm:visibility` | `visible: boolean` | When the host hides or shows the Velm tab. Hidden: every board stops rendering (syncing continues). |
@@ -125,26 +128,54 @@ and `--velm-float`, `raised → --velm-surface-raised`, `border → --velm-borde
 `font` becomes `--velm-font-sans`. `accent` also colours the selection on the board canvas.
 A message without `colors` removes the previous ones.
 
+`clock` is the system's 12/24-hour setting: `"12"` ("4:31 PM") or `"24"` ("16:31"); the numbers
+12 and 24 are read the same, anything else is no clock. A web view formats times by its
+language and no web page can read the system's switch, so **only the host can supply it**. It
+is part of the look, like `colors`: **send it in every `velm:init` and every `velm:set-theme`**.
+A message without it means "follow the language" (the times of `en-US` are 12-hour, those of
+`en-GB` 24-hour), and that is also what to send when the host cannot tell. Where a host can
+read the switch (suggestions from VG, not verified here, since there is no host in this
+repository): macOS `AppleICUForce24HourTime` → `"24"` and `AppleICUForce12HourTime` → `"12"`
+(Electron: `systemPreferences.getUserDefault(key, 'boolean')`), with neither set the region's
+default, `new Intl.DateTimeFormat(app.getSystemLocale(), { hour: 'numeric' })
+.resolvedOptions().hourCycle` (`h23`/`h24` → `"24"`); Windows `HKCU\Control Panel\International\sShortTime`
+(a format with `H` → `"24"`, with `h` → `"12"`); Linux the same `Intl` test on `LC_TIME`'s
+locale. Velm applies it as `<html data-velm-clock="12|24">` on the library and on every board
+tab, and takes the attribute away for a message without it.
+
 ### Between the shell and a board tab (inside Velm; hosts never see these)
 
 A board tab is `index.html?embed=1&tab=1&board=<id>`, framed by `boards.html`. It speaks the
 same envelope under the same trust rules, with the shell in the host's place:
 
-- **tab → shell**: `velm:hello {page: "board", board}`, `velm:ready {page: "board", board: {id}}`,
+- **tab → shell**: `velm:hello {page: "board", board}`, `velm:ready {page: "board", board: {id}}`
+  (once the board has drawn and, where it can be edited, its paste listener and tools are
+  mounted and editing is on, so whatever acts on ready finds a board that takes an edit),
   `velm:state {page: "board", board: {id}, unsaved}` (folded into the shell's own `velm:state`),
   `velm:error` (forwarded to the host with `fatal: false`), `velm:flushed`, `velm:open-link`
   (forwarded), `velm:show-library` (the board's way back to the library — a tab never loads the
-  library inside itself), `velm:save-file` (relayed to the host under an id of the shell's own).
+  library inside itself), `velm:save-file` (relayed to the host under an id of the shell's own),
+  `velm:open-board {id, title?, item?, find?}` (another board, which a tab cannot open itself:
+  a hit on another board in its find bar's *All boards*, or the board *Import from Miro…* has
+  just made; see below).
 - **shell → tab**: `velm:init` with three more fields — `title` (the board's name for its bar,
   sent again on a rename), `links: "host" | "window"` (hand links up, or open them itself when
   no host is above), `files: "host" | "page"` — and `velm:set-theme`, `velm:visibility` (only
   the board in front is visible, and only while the host shows Velm), `velm:flush {id}`,
-  `velm:file-saved`, `velm:reveal {item}`.
+  `velm:file-saved`, `velm:reveal {item}`. `velm:init` and `velm:set-theme` carry the host's
+  `clock` when it named one, so every tab — and one opened later — shows the same clock.
 - A hit from the library's search inside boards opens its board with `item` (a document id,
   `<peer>@<counter>`) and `find` (the words) in the tab's address; `find.js` reads both. When the
   board is already open in a tab the shell brings it to the front and sends `velm:reveal {item}`
   instead, which puts the item on screen and selects it (`velm_reveal_item`). The words are not
   re-applied to a tab that is already open.
+- A tab's `velm:open-board` is opened exactly so: the shell validates it (`embed.js`
+  `readBoardRequest`: an `id` of 1–256 characters is required; a malformed `title`, `item` or
+  `find` is dropped), names the tab by the library's title — else the request's, until the
+  library lists the board, which it is asked to do — and opens a new tab with `item` and `find`
+  in its address, or brings the open tab to the front with `velm:reveal {item}`. A tab that is
+  still loading gets its reveal the moment it says `velm:ready`. The host also accepts `item`
+  and `find` in its own `velm:open-board`, handled the same way.
 - At most four board frames are live at once (two on a touch screen). The least recently used
   one with nothing unsaved gives its frame up and reloads when it is next shown; a tab with
   unsaved edits never does. Closing a tab pushes its edits first and asks before it would lose
@@ -182,8 +213,17 @@ colours). A new velmd port changes nothing (the iframe origin is the host's).
   build `?token=` into URLs and do not point `<img src>` / `<a href>` at the API (fetch, then use
   a `blob:` URL).
 - The theme is `<html data-velm-theme="dark|light">`; a `velm:themechange` event (detail
-  `{theme, changed}`) fires on `window` whenever it is applied. The canvas side is the wasm
-  export `set_theme("dark" | "light")` plus `set_accent("#rrggbb" | "")`.
+  `{theme, changed, clock}`) fires on `window` whenever it is applied. The canvas side is the
+  wasm export `set_theme("dark" | "light")` plus `set_accent("#rrggbb" | "")`.
+- The host's clock is `<html data-velm-clock="12|24">`, absent when the host named none. Read it
+  each time a time is shown — `history.js` `clockFrom(document)` gives `{hourCycle: 'h12' |
+  'h23'}` or `{}` for `Intl.DateTimeFormat` — never once at mount: it changes live. Absent means
+  the language's convention, which `Intl` follows when no `hourCycle` is given. (The library
+  shows dates and "3 days ago", no times of day, so nothing there reads it yet.)
+- To open another board from inside one, call `search.js` `openBoardElsewhere(window, {id,
+  title, item, find})`: a cancelable `velm:open-board` event on `window`. In a board tab
+  `embed.js` `installBoardHandoff` takes it (`defaultPrevented`) and asks the shell; a page
+  that is not framed goes to the board itself. Never navigate a tab to another board.
 - `window.open` is replaced by a hand-off to the host (`velm:open-link`) for http/https URLs.
 - Every board module (`find.js`, `export.js`, `history.js`, `import.js`) is mounted with
   `apiBase`: the API root with no trailing slash, `''` when the API is the page's own origin.
@@ -199,7 +239,13 @@ colours). A new velmd port changes nothing (the iframe origin is the host's).
 - With `?debug=1` a board page has `window.velmReports` — read-only `boot()`, `theme()`,
   `camera()` (`camera_report`: device zoom, centre, and the zoom a person reads in CSS pixels),
   `view()` (`view_report`: the camera, the content bounds and the fit inset, as JSON),
-  `push()`, `sync()`, `paused()` — for `web/tests/e2e.mjs`. Nothing in it changes a board.
+  `push()`, `sync()`, `paused()`, `links()` (VF2's link-card fill, `links.js`: whether it is
+  mounted, its counters, and how many cards on screen still lack something) — for
+  `web/tests/e2e.mjs`. Nothing in it changes a board.
+- A board that can be edited fills its link cards in from velmd's `GET /api/v1/link-preview`
+  (`links.js`, mounted by `viewer.js`; sidecar mode only — a server without the route answers
+  404 and the loop stops asking). Its requests go through the authorising `fetch`, like
+  every other, and it asks nothing while the tab is behind another (`velm:visibility`).
 
 ## 8. Verified, and not yet
 
@@ -217,7 +263,17 @@ copy's words and marker, and a pasted copy reaching velmd); the token in no addr
 storage; velmd refusing `boards`, `library` and `search` with no token or a wrong one
 (`health` answers without it); Zoom to fit keeping the board clear of every island at 1x and at
 an emulated 2x, the zoom a person reads (`camera_report`'s 4th field) being the device zoom
-over the ratio, a change of density keeping it; and `fonts/OFL.txt` being served. Standalone (`velmd serve --web`): the library and a board tab on the same origin.
+over the ratio, a change of density keeping it; `fonts/OFL.txt` being served; a board tab's
+*All boards* hit on another board opening it in a new tab (`item` and `find` in its address,
+its find bar open on the words), the same hit with that board open bringing its tab to the
+front with `velm:reveal` and no reload, a board the library had not listed opening under the
+asker's title and then being listed, and a malformed `velm:open-board` opening nothing; the
+host's `clock` reaching the library and every tab by `velm:set-theme` and by `velm:init`, a tab
+opened afterwards, and `history.js` formatting by it over the language (16:31 in `en-US` with
+`"24"`, 4:31 pm in `en-GB` with `"12"`), and no clock putting each language back; and a pasted
+address becoming a link card that `links.js` fills in through velmd from a page served on
+127.0.0.1 (title, blurb, picture and icon; asked once; pushed and flushed). Standalone
+(`velmd serve --web`): the library and a board tab on the same origin.
 
 **Not yet verified:**
 

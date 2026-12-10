@@ -84,11 +84,12 @@ fi
 # door and its boot is `shell.js` (the library and the board tabs); `index.html` is one board
 # and its boot is `viewer.js`; `embed.js` is the host-app handshake both of them load, and
 # `theme-early.js` the theme before the first paint. `tokens.css` is every colour, and
-# `status.js` the board's designed loading and error states.
+# `status.js` the board's designed loading and error states. `links.js` fills a board's link
+# cards in from velmd's link-preview route.
 pages=(
   index.html boards.html home.html signin.html tokens.css
   theme-early.js embed.js viewer.js shell.js boards.js filing.js library-ui.js status.js
-  selftest.js chrome.js find.js signin.js tools.js inspect.js pictures.js icons.js
+  selftest.js chrome.js find.js signin.js tools.js inspect.js pictures.js icons.js links.js
 )
 for page in "${pages[@]}"; do
   if [ ! -f "web/$page" ]; then

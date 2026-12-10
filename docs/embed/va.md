@@ -74,9 +74,8 @@ committed: the manager commits. New files are staged by explicit path.
    - **Density changes.** The canvas follows a change of `devicePixelRatio` that fires no
      `resize` (a window dragged to a Retina screen used to stay at 1x and draw soft). Through
      the change, the board keeps its size on the page.
-   - **The readout itself is still VH's.** `chrome.js` must read the 4th field; the one-line
-     change was requested in coordination.md at 17:25. Until it lands, a 2x screen shows
-     "535%" where a person sees 267%.
+   - **The readout.** `chrome.js` (VWEB, after VH) reads the 4th field, so a 2x screen shows
+     267% where it used to show 535%. The e2e fit step asserts the readout at 1x and 2x.
    - **Fit clear of the islands.** Every fit (opening, Zoom to fit / `0`, a search hit) keeps
      the board inside the canvas less the islands' reach on all four sides, plus the desktop's
      2%. `viewer.js` measures the reach from the tokens through a probe element and calls
@@ -86,18 +85,81 @@ committed: the manager commits. New files are staged by explicit path.
      keeps it whole (`words.rs`, used by `text.rs` `resolve_size`). It uses the same break
      rules cosmic-text wraps by (`unicode-linebreak`), so hyphens, spaces and ideographs still
      break. A word too long for its box even at 8px keeps the search's size.
-8. **Tests.**
-   - `web/tests/{embed,filing,shell}.test.mjs`: 37 node:test cases.
+8. **Opening a board from a board, and the host's clock** (VG's two items, 17:28):
+   - **Board-open from a tab.** `find.js`'s *All boards* (a hit on another board) and
+     *Import from Miro…* (the board it made) raise the cancelable `velm:open-board` event
+     through `search.js` `openBoardElsewhere`. In a tab, `embed.js` `installBoardHandoff`
+     (installed by `viewer.js`) takes it and posts `velm:open-board {id, title?, item?, find?}`
+     to the shell. Before, a tab could only say "This tab cannot open another board by itself".
+   - The shell validates it (`embed.js` `readBoardRequest`, `shell.js` `boardOpenTarget`) and
+     opens it as a library hit: a new tab with `item` and `find` in its address, or the open
+     tab in front with `velm:reveal`. A tab still loading gets its reveal when it says ready;
+     `viewer.js` now listens for `velm:reveal` before it posts `velm:ready`. A board the
+     library has not listed (an import's) is named by the request's title and the library is
+     asked again. The host's own `velm:open-board` takes `item` and `find` the same way.
+   - **Clock.** `clock?: "12" | "24"` in `velm:init` and `velm:set-theme` (`embed.js`
+     `parseClock`). It rides with the look: `applyTheme` sets `<html data-velm-clock>` or takes
+     it away, the shell passes it to every tab in `velm:init` and `velm:set-theme`, and
+     `velm:themechange` carries it. Without it, times follow the language: `Intl` with no
+     `hourCycle`, which is "else from the locale". `history.js` `clockFrom(document)` reads it.
+     The library shows no times of day, so nothing there reads it.
+9. **VF2's link cards** (17:39): `viewer.js` mounts `links.js` `mountLinkPreviews` on a board
+   that can be edited (a fill is a write), with the API root and, in a host, no token
+   (`embed.js` authorises the route). Behind another tab it asks nothing, as the board's
+   frames stop: `links.js` waits while `document.hidden`, and `viewer.js` hands it a window
+   whose `document.hidden` is also the tab's own `velm:visibility`. `links.js` is in the
+   build's page list. `velmReports.links()` reports the loop for the e2e.
+10. **QA-VELM's and VWEB's items for VA** (17:50, 17:55):
+   - **QA-1, the Velm side.** `boards.html` allows `frame-src 'self' blob:`. WebKit checks a
+     tab's `<a download href="blob:…">` against the embedding page's `frame-src` and refused
+     it, so an export from a tab saved nothing in WKWebView. QA's
+     `QA_STRICT=1 node --test web/tests/qa_export_csp.test.mjs` passes. `protocol.md` §1 says
+     so for a host that also sends a CSP header. QA-2 (the shell cancelling the download) is
+     the host's: `files: "host"`.
+   - **Settle before a panel edit.** `style_selection` and `transform_selection` close a live
+     caret and an eraser sweep first (`caret::settle`, `tools::settle_sweep`), as clip.rs does,
+     so words typed after a panel change stay in one undo group (VWEB's request).
+   - **QA-3** (claimed in coordination.md, 18:02: `strokes.rs` and `shapes.rs` had no owner).
+     An item's explicit ink — pen and Miro strokes, connectors, a shape's outline — goes
+     through `theme_mode::on_canvas`. On a dark board the pen's `#1A1D1F` used to draw 1.03:1
+     on `#1a1a1a`. Theme defaults are left alone. It is the identity in light mode and in
+     exports.
+   - **QA-6** (low). A tab's `velm:ready` now goes out after the editing interface is mounted.
+     `viewer.js` loads pictures.js, tools.js and inspect.js first and mounts them in one task,
+     so no paste lands between the paste listener and `set_editing(true)`. A failed load is
+     said on the status line and the tab still says ready. pictures.js takes a paste only
+     when `velm_paste_text` made something; otherwise it leaves the event alone and says
+     "Nothing was pasted: this board cannot take an edit right now." QA's
+     `QA_STRICT=1 node --test web/tests/qa_ready_order.test.mjs` checks the order.
+11. **Tests.**
+   - `web/tests/{embed,filing,shell}.test.mjs`: 43 node:test cases. New ones cover the clock
+     (parse, `readInit`, `applyTheme` setting and removing it), `readBoardRequest`,
+     `installBoardHandoff` with VG's `openBoardElsewhere` (taken in a tab, a bad request not
+     taken, once per window, not over somebody else's, off frames navigating), and
+     `boardOpenTarget`.
    - `crates/vellum-web/tests/theme_mode.rs`: 16 native tests.
    - `crates/vellum-web/tests/view.rs`: 7 native tests (zoom conversion, inset, fit geometry).
    - `crates/vellum-web/tests/words.rs`: 6 native tests with the shipped Inter. One sweeps 13
      widths x 3 heights per text and checks the rule wherever the search cuts a word.
    - `web/tests/e2e.mjs`: a real Chrome with a real WebGPU adapter, driven over CDP. It runs
-     against a sidecar velmd on another origin with a token (24 steps, listed in
+     against a sidecar velmd on another origin with a token (27 steps, listed in
      `protocol.md` §8). The fit step clicks the real Zoom to fit button at 1x and at an
      emulated 2x. It checks that the board sits inside the inset and under none of the
-     islands, that the 4th field is device zoom divided by the ratio, and that the density
-     change kept the zoom. Another step fetches `fonts/OFL.txt`.
+     islands, that the 4th field is device zoom divided by the ratio, that the density
+     change kept the zoom, and the readout. Another step fetches `fonts/OFL.txt`.
+   - The board-open step uses the find bar's own controls (⌘F, *All boards*, the words, a
+     press on the hit). It checks the new tab's address, its find bar open on the words, then
+     the same hit with the board open: its tab comes to the front, gets `velm:reveal` with the
+     item, and is not reloaded. Then a board the library has not listed, and malformed requests
+     opening nothing.
+   - The clock step sends `clock` by `velm:set-theme` and by `velm:init`. It checks the
+     attribute on the library, on every tab and on a tab opened afterwards. `history.js`
+     formats by it over the language (16:31 in en-US with "24", 4:31 pm in en-GB with "12"),
+     and a look without it puts each language back.
+   - The link step serves a page on 127.0.0.1 with a title, blurb, `og:image` and icon, and
+     pastes its address on a board. velmd fetches all three. The loop asks once and the card
+     no longer lacks anything; the card reaches velmd and a flush finds nothing unsaved. The
+     loop stands still while its tab is behind another and runs again in front.
    - The e2e serves its own copy of the bundle, so another worker's rebuild cannot change it
      mid-run.
 
@@ -106,21 +168,22 @@ New files: `web/{embed.js, shell.js, viewer.js, theme-early.js, filing.js, libra
 `crates/vellum-web/src/{theme_mode.rs, view.rs, words.rs}`,
 `crates/vellum-web/tests/{theme_mode.rs, view.rs, words.rs}`, `docs/embed/{protocol.md, va.md}`.
 Outside my paths: `crates/vellum-web/Cargo.toml` (vellum-io for VG; `unicode-linebreak`
-0.1.5, already cosmic-text's), two matching lines in `Cargo.lock`, and `resolve_size` in
-`crates/vellum-web/src/text.rs` (a file nobody has claimed).
+0.1.5, already cosmic-text's), two matching lines in `Cargo.lock`, `resolve_size` in
+`crates/vellum-web/src/text.rs` (a file nobody has claimed), and the explicit-colour lines in
+`crates/vellum-web/src/{strokes.rs, shapes.rs}` (QA-3, claimed at 18:02).
 
 ## Next
 
-- VH: read `camera_report`'s 4th field in the `chrome.js` readout (one line, in
-  coordination.md). Then add the readout assertion to the e2e fit step; it already prints the
-  readout.
+- REV-VOBC (with VC and VD): send `clock` in every `velm:init` and `velm:set-theme`, from the
+  system's 12/24-hour switch (`protocol.md` §4 lists sources; unverified). Sending nothing
+  keeps the language's clock.
 - Native (routed through the manager): the desktop has the same two defects, a device-pixel
   zoom % and mid-word cuts. `words.rs` `whole_word_size` is pure and can be called after
   `fit_font_size` in `vellum-app/src/text.rs` `fitted()`.
 - VC and VD: run the host side against `protocol.md` in WKWebView and WebView2. Every check above
   ran in Chrome.
-- Search: re-apply the find words when a hit's board is already open (today the item is only
-  revealed and selected).
+- Search: re-apply the find words when a hit's board is already open, from the library or
+  from a tab. Today the item is only revealed and selected; a new tab gets the words.
 - Copying items between two board tabs: needs a selection-to-bytes export in `clip.rs` (VF2).
   Today only the words cross.
 - Keep undo history across a tab's eviction or a reload. Today the tabs come back, but undo
