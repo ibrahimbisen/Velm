@@ -35,15 +35,19 @@ fn a_measured_label_asks_for_what_inter_lacks_once() {
         let since = shaper.tally().since(latin);
         assert_eq!((since.labels, since.missing), (2, 2));
     }
-    let wanted = asked(&mut fonts);
+    let wants = fonts.take();
+    let wanted: String = wants.iter().map(|want| want.chars.as_str()).collect();
     let mut expected: Vec<char> = world.chars().filter(|ch| *ch != ' ').collect();
     expected.sort_unstable();
     expected.dedup();
-    // The Japanese request carries its cue, `の`, beside the characters it asks for.
-    let mut got: Vec<char> = wanted.chars().filter(|ch| *ch != 'の').collect();
+    // Each character once, and nothing Inter maps. A Japanese request with no kana of its own
+    // would carry the cue `の`; this one has its kana.
+    let mut got: Vec<char> = wanted.chars().collect();
     got.sort_unstable();
     assert_eq!(got, expected, "asked for {wanted:?}");
-    assert!(wanted.contains('の'), "the kana did not mark the request Japanese: {wanted:?}");
+    // The kanji go with the kana, so velmd answers with a Japanese face, not a Chinese one.
+    let kanji = wants.iter().find(|want| want.chars.contains('東')).expect("東 asked for");
+    assert!(kanji.chars.contains('へ'), "東京 went without its kana: {wants:?}");
 
     let mut shaper = Shaper::from((&mut engine, &mut fonts));
     shaper.measure(&StyledText::plain("مرحبا"), &params);
