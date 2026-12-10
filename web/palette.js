@@ -65,15 +65,25 @@ const CSS = `
 .velm-palette-row[aria-disabled="true"] .velm-palette-name { color: var(--velm-text-dim); }
 .velm-palette-check { color: var(--velm-accent-text); margin-left: var(--velm-space-2); }
 .velm-palette-empty { margin: 0; padding: var(--velm-space-4); color: var(--velm-text-muted); text-align: center; }
-.velm-sheet { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--velm-space-4); }
-.velm-sheet table { width: 100%; border-collapse: collapse; }
+/* Newspaper columns, each section kept whole: a section is as tall as its own rows (a grid
+   stretched every table to the tallest one's height and spread its rows over it), and a column
+   is as wide as the sheet allows rather than as wide as its longest unbroken line. */
+.velm-sheet { columns: 250px; column-gap: var(--velm-space-6); }
+.velm-sheet table {
+  width: 100%; border-collapse: collapse; table-layout: auto;
+  break-inside: avoid; margin: 0 0 var(--velm-space-4);
+}
 .velm-sheet caption {
   text-align: left; padding: 0 0 var(--velm-space-1);
   color: var(--velm-text-muted); font-size: var(--velm-size-caption);
   font-weight: var(--velm-weight-semibold); letter-spacing: var(--velm-tracking-caps); text-transform: uppercase;
 }
 .velm-sheet th, .velm-sheet td { padding: 3px 0; vertical-align: top; text-align: left; font-weight: var(--velm-weight-regular); }
+.velm-sheet th { color: var(--velm-text); overflow-wrap: anywhere; }
 .velm-sheet td { padding-left: var(--velm-space-3); color: var(--velm-text-secondary); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* The mouse section's right-hand side is a sentence, not a chord: it wraps inside its column. */
+.velm-sheet table[data-prose] th { width: 45%; }
+.velm-sheet table[data-prose] td { white-space: normal; }
 .velm-about { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
 .velm-docs { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--velm-space-2); }
 .velm-docs a { color: var(--velm-accent-text); text-decoration: none; font-weight: var(--velm-weight-medium); }
@@ -265,6 +275,7 @@ export function openShortcuts(doc, { label }) {
   const grid = el(doc, 'div', 'velm-sheet');
   for (const section of shortcutSections(label)) {
     const table = el(doc, 'table');
+    if (section.prose) table.dataset.prose = '';
     const caption = el(doc, 'caption', '', section.heading);
     table.append(caption);
     const body = el(doc, 'tbody');

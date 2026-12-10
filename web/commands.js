@@ -358,10 +358,11 @@ export const POINTER_ROWS = Object.freeze([
 /**
  * The sheet, as the desktop builds it: *Mouse*, *Tools*, then one section per menu listing
  * every command that has a key — here, a key the browser binds. `label(spec)` spells a chord
- * (`chrome.js` `shortcutLabel`). Sections are `{ heading, rows: [[what, keys]] }`.
+ * (`chrome.js` `shortcutLabel`). Sections are `{ heading, rows: [[what, keys]], prose? }`; `prose`
+ * marks the mouse section, whose right-hand side is a sentence rather than a chord.
  */
 export function shortcutSections(label, { handlerFor = commandHandler } = {}) {
-  const sections = [{ heading: 'Mouse and touch', rows: POINTER_ROWS.map((row) => row.slice()) }];
+  const sections = [{ heading: 'Mouse and touch', rows: POINTER_ROWS.map((row) => row.slice()), prose: true }];
   sections.push({
     heading: 'Tools',
     rows: TOOLS.filter((tool) => tool.key).map((tool) => [

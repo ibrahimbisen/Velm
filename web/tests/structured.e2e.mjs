@@ -902,12 +902,24 @@ try {
   failed += 1;
   console.log(`FAIL setting up\n     ${error && error.stack ? error.stack : error}`);
 } finally {
+  // Every child gone before its folder is: Chrome's helpers write into the profile as they
+  // stop, and a folder emptied under them failed the removal (ENOTEMPTY) after a passing run,
+  // leaving the run red and the temp folder behind (QA-VELM2).
+  const gone = [...children].map((child) => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) resolve();
+    else child.once('exit', resolve);
+  }));
   for (const child of children) child.kill('SIGKILL');
+  await Promise.race([Promise.all(gone), sleep(5000)]);
   if (args.keep) {
     console.log(`# kept: ${temp}`);
     for (const shot of shots) console.log(`# screenshot: ${shot}`);
   } else {
-    fs.rmSync(temp, { recursive: true, force: true });
+    try {
+      fs.rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (error) {
+      console.log(`# could not remove ${temp}: ${error.message}`);
+    }
   }
 }
 console.log(failed ? `# ${passed} passed, ${failed} failed` : `# all ${passed} passed`);

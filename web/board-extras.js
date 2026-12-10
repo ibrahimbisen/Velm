@@ -31,7 +31,7 @@ import { createSettings, openSettingsDialog } from './settings.js';
 import { authHeaders, el, errorText, makeButton, openDialog, resolveApiBase, say } from './export.js';
 import { openBoardElsewhere } from './search.js';
 import { FilingRefusal, filingBody, filingFromLibrary, sameFiling, setStarred, trash } from './filing.js';
-import { answerFor, previewUrl } from './links.js';
+import { answerFor, previewUrl, seenKey } from './links.js';
 
 /** The desktop's toasts for the link-preview switch (`actions.rs`). */
 const LINKS_ON = 'Link previews on — cards will fetch their own titles and pictures';
@@ -692,6 +692,8 @@ export function mountBoardExtras(mod, options = {}) {
     available: () => (doc.querySelector('.velm-inspect-toggle') ? true : NOT_HERE),
     run: () => doc.querySelector('.velm-inspect-toggle').click(),
   });
+  /** The cards *Fill in link cards* has asked for in this tab, by `links.js`'s dedup key. */
+  const askedForLinks = new Set();
   offer('FetchLinkPreviews', {
     available: () => {
       const gate = editGate('FetchLinkPreviews');
@@ -703,18 +705,21 @@ export function mountBoardExtras(mod, options = {}) {
         toast('Link previews are off — turn them on in Settings');
         return;
       }
+      // The desktop's `fetch_link_previews`: every card in the selection (or on the board),
+      // filled or not, each asked once a session — its `links.request` dedup, here `askedForLinks`.
       const text = await untilFree(win, () => mod.velm_link_targets());
-      const found = parseJson(String(text), null);
-      if (!found || !Array.isArray(found.wants)) throw new Error(BUSY);
-      if (!found.cards) {
+      const cards = parseJson(String(text), null);
+      if (!Array.isArray(cards)) throw new Error(BUSY);
+      if (!cards.length) {
         toast('No link cards here to fill in');
         return;
       }
-      if (!found.wants.length) {
-        toast('Every card here is already filled in');
+      const wants = cards.filter((card) => !askedForLinks.has(seenKey(card)));
+      if (!wants.length) {
+        toast('Every card here has already been asked for');
         return;
       }
-      const wants = found.wants;
+      for (const want of wants) askedForLinks.add(seenKey(want));
       toast(`Fetching ${wants.length} link${wants.length === 1 ? '' : 's'}`);
       const root = base.replace(/\/+$/, '');
       const answers = [];

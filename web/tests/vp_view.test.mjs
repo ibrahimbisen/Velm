@@ -161,6 +161,8 @@ test('the shortcut sheet is the desktop’s sections, generated from the table',
   const sections = shortcutSections(label, { handlerFor: () => null });
   const headings = sections.map((section) => section.heading);
   assert.deepEqual(headings, ['Mouse and touch', 'Tools', 'Board', 'Edit', 'View', 'Preferences']);
+  // Only the mouse section's right-hand side is a sentence (it wraps); every other is a chord.
+  assert.deepEqual(sections.map((section) => section.prose === true), [true, false, false, false, false, false]);
   const tools = sections[1].rows;
   assert.deepEqual(tools[0], ['Select', 'V']);
   assert.ok(tools.some(([what, keys]) => what === 'Connector' && keys === 'C or L'));

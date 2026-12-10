@@ -18,8 +18,8 @@
 // - **The keys** are the desktop's (`vellum_ui::Command::shortcut`): ⌘] and ⌘[ (forward,
 //   backward), ⌘G and ⇧⌘U (group, ungroup), ⇧⌘2 (zoom to selection), ⇧⌘S (save as). ⇧⌘] ⇧⌘[,
 //   ⇧⌘L and ⌥⌘L are `tools.js`'s already. As on the desktop, a chord for a greyed command is
-//   taken and does nothing, and none of them is the caret's: with a word half typed, ⌘G
-//   settles the word and groups, as the desktop's `settle()` does before every command.
+//   taken and does nothing, and none of them is the caret's: with a word half typed, ⌘]
+//   settles the word and brings the item forward, as the desktop's `settle()` does first.
 //
 // # Save as…
 //

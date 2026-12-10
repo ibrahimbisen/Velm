@@ -909,7 +909,11 @@ for (const child of children) await endChild(child);
 if (args.keep) {
   console.log(`# kept: ${temp} (screenshots in ${shots})`);
 } else {
-  fs.rmSync(temp, { recursive: true, force: true });
+  try {
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (error) {
+    console.log(`# could not remove ${temp}: ${error.message}`);
+  }
 }
 if (failures) {
   console.log(`# pages loaded:\n${navigations.slice(-8).map((line) => `#   ${line}`).join('\n')}`);

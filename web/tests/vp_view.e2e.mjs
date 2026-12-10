@@ -26,6 +26,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -216,9 +217,38 @@ function apiClient(server) {
 
 // ── a web page for a link card, and the host page ───────────────────────────
 
-/** A page on 127.0.0.1 for velmd's link-preview route to read; `hits` keeps every path asked. */
+/** A solid-colour RGBA PNG, `size` pixels square: a real picture for velmd to fetch and store. */
+function solidPng(size, [r, g, b]) {
+  const chunk = (kind, data) => {
+    const body = Buffer.concat([Buffer.from(kind, 'latin1'), data]);
+    const out = Buffer.alloc(8 + data.length + 4);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(zlib.crc32(body), 8 + data.length);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header.set([8, 6, 0, 0, 0], 8);
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: size }, () => [r, g, b, 255]).flat())]);
+  const pixels = zlib.deflateSync(Buffer.concat(Array.from({ length: size }, () => row)));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', pixels),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/**
+ * A page on 127.0.0.1 for velmd's link-preview route to read — a title, a blurb, a picture and
+ * an icon, so a card it fills lacks nothing — and `hits`, every path asked.
+ */
 async function serveLinkPage() {
   const hits = [];
+  const picture = solidPng(64, [0, 124, 247]);
+  const icon = solidPng(16, [242, 92, 84]);
   let base = '';
   const server = http.createServer((request, response) => {
     const { pathname } = new URL(request.url, 'http://host.invalid');
@@ -228,7 +258,12 @@ async function serveLinkPage() {
       response.end(`<!doctype html><html><head><meta charset="utf-8"><title>VP-VIEW link check</title>
 <meta property="og:title" content="VP-VIEW link check">
 <meta property="og:description" content="A page the VP-VIEW e2e test serves for velmd to read.">
+<meta property="og:image" content="${base}picture.png">
+<link rel="icon" sizes="16x16" href="${base}icon.png">
 </head><body>VP-VIEW</body></html>`);
+    } else if (pathname === '/picture.png' || pathname === '/icon.png') {
+      response.writeHead(200, { 'content-type': 'image/png' });
+      response.end(pathname === '/icon.png' ? icon : picture);
     } else {
       response.writeHead(404, { 'content-type': 'text/plain' });
       response.end('not here\n');
@@ -723,6 +758,16 @@ async function standaloneRun(cdp) {
     check(near(now.cx, was.cx, 1e-3) && near(now.cy, was.cy, 1e-3), 'the centre moved');
   });
 
+  await step('palette: Import from Miro… runs on a board this page can edit — the import panel opens', async () => {
+    const ran = await viaPalette(page, 'import from miro');
+    check(ran === 'ImportFromMiro', `ran ${ran}`);
+    const title = await until('the import panel', () => ask(`const d = q('dialog.velm-io-dialog[open]');
+      return d && q('.velm-io-title', d) ? q('.velm-io-title', d).textContent : false;`), { timeout: 5000 });
+    check(title === 'Import from Miro', `opened ${title}`);
+    await key(page, 'Escape');
+    await until('closed', () => ask(`return !q('dialog.velm-io-dialog[open]');`));
+  });
+
   // ── Presentation mode ────────────────────────────────────────────────────
   await step('presentation: a board with no frames says how to make one, and does not present', async () => {
     await key(page, 'p', COMMAND | MOD.shift);
@@ -749,6 +794,17 @@ async function standaloneRun(cdp) {
 
   await step('presentation: ⇧⌘P presents slide 1 fitted, the islands hidden; → ← Home End step without wrapping; Esc leaves', async () => {
     check(frames, 'no frames');
+    // A page with no host asks for full screen from the key press. Whether headless Chrome grants
+    // it is the browser's business; that the page asks, once, is checked.
+    await ask(`const root = document.documentElement; const real = root.requestFullscreen.bind(root);
+      window.__fullscreen = { enabled: document.fullscreenEnabled, calls: 0, outcome: null };
+      root.requestFullscreen = (...args) => {
+        window.__fullscreen.calls += 1;
+        window.__fullscreen.activation = navigator.userActivation ? navigator.userActivation.isActive : null;
+        return real(...args).then((value) => { window.__fullscreen.outcome = 'granted'; return value; },
+          (error) => { window.__fullscreen.outcome = 'refused: ' + (error && error.message); throw error; });
+      };
+      return true;`);
     await key(page, 'p', COMMAND | MOD.shift);
     await until('presenting', () => ask(`return document.documentElement.hasAttribute('data-velm-presenting') && shown(q('dialog.velm-present'));`));
     const counter = () => ask(`return q('.velm-present-count').textContent;`);
@@ -767,8 +823,11 @@ async function standaloneRun(cdp) {
     check(fill > 0.85 && fill <= 1.0001, `slide 1 fills ${fill.toFixed(3)} of the view`);
     const hidden = await ask(`return { tools: q('.velm-tools') ? getComputedStyle(q('.velm-tools')).visibility : 'none', canvas: getComputedStyle(q('#canvas')).visibility };`);
     check(hidden.tools !== 'visible' && hidden.canvas === 'visible', `while presenting: ${J(hidden)}`);
+    const asked = await until('the full-screen request settled', () => ask(`const f = window.__fullscreen; return f.calls === 0 || f.outcome ? f : false;`), { timeout: 3000 });
+    check(asked.enabled ? asked.calls === 1 : asked.calls === 0, `full screen asked for ${J(asked)}`);
     const fullscreen = await ask(`return Boolean(document.fullscreenElement);`);
-    console.log(`     full screen while presenting (a page with no host asks for it): ${fullscreen}`);
+    check(fullscreen === (asked.outcome === 'granted'), `full screen ${fullscreen} after ${J(asked)}`);
+    console.log(`     full screen while presenting: ${J(asked)}, in full screen: ${fullscreen}`);
     await screenshot(page, 'presenting-slide-1');
     await key(page, 'ArrowRight');
     await until('2 / 2', async () => (await counter()) === '2 / 2');
@@ -930,6 +989,31 @@ async function standaloneRun(cdp) {
     check(sheet.rows.Select === 'V' && sheet.rows['Sticky note'] === 'N' && sheet.rows.Connector === 'C or L', `tools ${J(sheet.rows)}`);
     check(sheet.rows['Zoom in'] === '+' && sheet.rows.Delete === (COMMAND === MOD.meta ? '⌫' : 'Del or Backspace'), `zoom in ${J(sheet.rows['Zoom in'])}, delete ${J(sheet.rows.Delete)}`);
     check(mod && !('Zoom to 100%' in sheet.rows), 'a row for a key the browser keeps');
+    // Laid out, not just listed: no section overlaps another, no cell runs out of its section,
+    // and a section's rows are their own height (a stretched table spreads its rows apart).
+    const layout = await ask(`const d = q('dialog.velm-io-dialog[open]');
+      const tables = qa('.velm-sheet table', d).map((t) => ({ t, b: t.getBoundingClientRect() }));
+      const problems = [];
+      for (let i = 0; i < tables.length; i += 1) {
+        for (let j = i + 1; j < tables.length; j += 1) {
+          const [a, c] = [tables[i].b, tables[j].b];
+          if (a.left < c.right - 1 && c.left < a.right - 1 && a.top < c.bottom - 1 && c.top < a.bottom - 1) problems.push('overlap ' + i + '/' + j);
+        }
+        const { t, b } = tables[i];
+        const line = parseFloat(getComputedStyle(t.querySelector('th')).lineHeight) || 20;
+        for (const cell of t.querySelectorAll('th, td')) {
+          const r = cell.getBoundingClientRect();
+          if (r.left < b.left - 1 || r.right > b.right + 1) problems.push('spills ' + cell.textContent);
+          if (cell.scrollWidth > cell.clientWidth + 1) problems.push('clipped ' + cell.textContent);
+        }
+        if (!t.hasAttribute('data-prose')) {
+          for (const tr of t.querySelectorAll('tr')) {
+            if (tr.getBoundingClientRect().height > line * 2 + 8) problems.push('tall row ' + tr.textContent);
+          }
+        }
+      }
+      return { problems, prose: tables.filter(({ t }) => t.hasAttribute('data-prose')).length };`);
+    check(layout.problems.length === 0 && layout.prose === 1, `sheet layout ${J(layout)}`);
     await screenshot(page, 'shortcuts');
     await key(page, 'Escape');
     await until('closed', () => ask(`return !q('dialog.velm-io-dialog[open]');`));
@@ -1060,45 +1144,57 @@ async function hostedRun(cdp) {
     check(/not a setting/.test(refused.error), `refusal ${J(refused)}`);
   });
 
+  let farCard = null;
   await step('hosted: with previews off, a pasted link is not fetched — not by the loop, not by velmd — and the command says so', async () => {
     await openTab(alpha);
     check((await inTab(alpha.id, `return velmReports.links().mounted;`)) === false, 'the loop runs with previews off');
     const address = `${site.base}page-off.html`;
-    await inTab(alpha.id, `const m = await mod(); return m.velm_paste_text(${J(address)});`);
+    const home = await inTab(alpha.id, CAMERA);
+    check((await inTab(alpha.id, `const m = await mod(); return m.velm_paste_text(${J(address)});`)) === 1, 'no card made');
+    // A second card, far off screen: only *Fill in link cards* asks for one nobody can see.
+    await inTab(alpha.id, `const m = await mod(); m.velm_clear_selection(); return m.velm_camera_set(${home.cx} + 50000, ${home.cy} + 50000, ${home.zoom});`);
+    check((await inTab(alpha.id, `const m = await mod(); return m.velm_paste_text(${J(`${site.base}page-far.html`)});`)) === 1, 'no far card made');
+    farCard = await inTab(alpha.id, `const m = await mod(); const b = JSON.parse(m.selection_summary()).bounds; m.velm_clear_selection(); return b;`);
+    check(farCard && Math.abs(farCard.x - home.cx) > 20000, `the far card landed at ${J(farCard)}`);
+    await inTab(alpha.id, `const m = await mod(); return m.velm_camera_set(${home.cx}, ${home.cy}, ${home.zoom});`);
     await sleep(2500);
-    check(!site.hits.includes('/page-off.html'), `fetched: ${J(site.hits)}`);
+    check(!site.hits.some((hit) => hit.startsWith('/page')), `fetched: ${J(site.hits)}`);
     // velmd itself answers the offline card and asks nobody, even when a tab asks it straight.
     const answer = await api('GET', `/api/v1/link-preview?url=${encodeURIComponent(address)}`);
     await sleep(300);
-    check(!site.hits.includes('/page-off.html'), `velmd fetched with previews off: ${J(answer)}`);
+    check(!site.hits.some((hit) => hit.startsWith('/page')), `velmd fetched with previews off: ${J(answer)}`);
     await top(`hostSend('velm:run-command', { id: 'FetchLinkPreviews' }); return true;`);
     await until('the sentence', () => inTab(alpha.id, `return said().some((s) => /Link previews are off/.test(s));`), { timeout: 5000 });
   });
 
-  await step('hosted: previews on again — the loop comes back and the card fills in; the command fetches a card off screen', async () => {
+  await step('hosted: previews on again — the loop fills the card on screen; Fill in link cards asks for every card, the far one too, once', async () => {
+    const count = (path) => site.hits.filter((hit) => hit === path).length;
     await top(`hostSend('velm:set-setting', { key: 'link_previews', value: true }); return true;`);
     await until('the loop back', () => inTab(alpha.id, `return velmReports.links().mounted === true;`), { timeout: 5000 });
-    await until('the card fetched', () => site.hits.includes('/page-off.html'), { timeout: 20000 });
-    // A second card, then the camera far away: only the command asks for what is not on screen.
-    const far = `${site.base}page-far.html`;
-    await inTab(alpha.id, `const m = await mod(); m.velm_clear_selection(); m.velm_paste_text(${J(far)}); m.velm_clear_selection(); return m.velm_camera_set(1e6, 1e6, 1);`);
-    await sleep(1500);
-    const pendingFar = await inTab(alpha.id, `const m = await mod(); return JSON.parse(m.velm_link_targets());`);
-    check(pendingFar.cards === 2, `cards ${J(pendingFar)}`);
-    const farHits = site.hits.filter((h) => h === '/page-far.html').length;
+    await until('the card on screen fetched and filled', async () =>
+      count('/page-off.html') > 0 && (await inTab(alpha.id, `return velmReports.links().wanting;`)) === 0, { timeout: 20000 });
+    check(count('/page-far.html') === 0, 'the loop asked for a card off screen');
+    const targets = await inTab(alpha.id, `const m = await mod(); return JSON.parse(m.velm_link_targets());`);
+    check(targets.length === 2 && targets.every((t) => t.doc && t.url.startsWith(site.base)), `targets ${J(targets)}`);
     await top(`hostSend('velm:run-command', { id: 'FetchLinkPreviews' }); return true;`);
-    if (pendingFar.wants.length) {
-      const n = pendingFar.wants.length;
-      const sentence = `Fetching ${n} link${n === 1 ? '' : 's'}`;
-      await until(J(sentence), () => inTab(alpha.id, `return said().includes(${J(sentence)});`), { timeout: 5000 })
-        .catch(async (error) => {
-          throw new Error(`${error.message}; wants ${J(pendingFar.wants)}; said ${J(await inTab(alpha.id, 'return said();'))}`);
-        });
-      await until('the far card fetched', () => site.hits.filter((h) => h === '/page-far.html').length > farHits, { timeout: 20000 });
-    }
-    await until('every card filled', async () => (await inTab(alpha.id, `const m = await mod(); return JSON.parse(m.velm_link_targets()).wants.length;`)) === 0, { timeout: 10000 });
+    await until('"Fetching 2 links"', () => inTab(alpha.id, `return said().includes('Fetching 2 links');`), { timeout: 5000 })
+      .catch(async (error) => {
+        throw new Error(`${error.message}; said ${J(await inTab(alpha.id, 'return said();'))}`);
+      });
+    await until('the far card fetched', () => count('/page-far.html') === 1, { timeout: 20000 });
+    // Asked once a session: a second run asks nobody.
+    await sleep(500);
     await top(`hostSend('velm:run-command', { id: 'FetchLinkPreviews' }); return true;`);
-    await until('nothing left to fill', () => inTab(alpha.id, `return said().includes('Every card here is already filled in');`), { timeout: 5000 });
+    await until('the desktop\'s sentence', () => inTab(alpha.id, `return said().includes('Every card here has already been asked for');`), { timeout: 5000 });
+    // The far card was filled by the command: on screen, it lacks nothing, and the loop has no reason to ask.
+    const far = farCard;
+    await inTab(alpha.id, `const m = await mod(); const [zoom] = m.velm_camera_now().split(' ').map(Number); return m.velm_camera_set(${far.x + far.w / 2}, ${far.y + far.h / 2}, zoom);`);
+    await until('the far card filled', async () => {
+      const wants = await inTab(alpha.id, `const m = await mod(); return JSON.parse(m.velm_link_wants()).length;`);
+      return wants === 0;
+    }, { timeout: 10000 });
+    await sleep(1000);
+    check(count('/page-far.html') === 1, `the far page was asked for ${count('/page-far.html')} times`);
   });
 
   await step('hosted: Settings… goes to the host when it shows them (velm:open-settings), and opens Velm’s own when it does not', async () => {
@@ -1234,13 +1330,18 @@ async function main() {
       for (const line of page.console) console.log(`# console: ${line}`);
       if (page.exceptions.length) failed += 1;
     }
-    chrome.cdp.close();
+    // `Browser.close` first: Chrome then stops its helpers and lets go of the profile before it
+    // exits, where a signal can leave a helper still writing into it while it is removed.
     const gone = new Promise((resolve) => {
       if (chrome.child.exitCode !== null) resolve();
       else chrome.child.once('exit', resolve);
     });
-    chrome.child.kill();
-    await Promise.race([gone, sleep(5000)]);
+    await Promise.race([chrome.cdp.send('Browser.close').catch(() => {}), sleep(2000)]);
+    chrome.cdp.close();
+    if (!(await Promise.race([gone.then(() => true), sleep(5000).then(() => false)]))) {
+      chrome.child.kill();
+      await Promise.race([gone, sleep(5000)]);
+    }
   }
 }
 
@@ -1259,7 +1360,23 @@ try {
     console.log(`# kept: ${temp}`);
     for (const shot of shots) console.log(`# screenshot: ${shot}`);
   } else {
-    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    await removeTemp(temp);
+  }
+}
+
+/** Removes the throwaway folder; a straggling Chrome helper gets a few seconds, then a note. */
+async function removeTemp(dir) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      return;
+    } catch (error) {
+      if (attempt >= 5) {
+        console.log(`# left ${dir} behind: ${error.code || error}`);
+        return;
+      }
+      await sleep(1000);
+    }
   }
 }
 console.log(failed ? `# ${passed} passed, ${failed} failed` : `# all ${passed} passed`);
