@@ -142,7 +142,7 @@ same-origin tab draws at the display's rate.
 | QA-1 | High | **fixed 18:04**, confirmed in WKWebView | VA | `web/tests/qa_export_csp.test.mjs` (now a regression test); `qa_wkwebview.mjs` runs `tauri`, `vd` |
 | QA-2 | High | open | REV-VOBC + CORE3 (host save); VG (the sentence) | `qa_wkwebview.mjs` runs `tauri`, `vd`, `export` |
 | QA-3 | High (OBC is dark by default) | **fixed 18:04**, confirmed (13.5:1) | VA (took strokes.rs, shapes.rs 18:02) | `qa_wkwebview.mjs` run `tauri` (pixels) |
-| QA-4 | Medium | **fixed** (VA 19:00); confirmed in Chrome by QA-VELM2 21:10 (`e2e.mjs`: 8 scripts drawn); export follow-up is QA-12 | VA; VNATIVE; VB2 | `crates/vellum-text/tests/qa_web_glyph_coverage.rs`; `web/tests/e2e.mjs` |
+| QA-4 | Medium | **fixed** (VA 19:00); confirmed in Chrome by QA-VELM2 21:10 (`e2e.mjs`: 8 scripts drawn); export follow-up QA-12 fixed (VA 22:00) | VA; VNATIVE; VB2 | `crates/vellum-text/tests/qa_web_glyph_coverage.rs`; `web/tests/e2e.mjs` |
 | QA-5 | Low | **fixed** in OBC (`emit_to_main_window`, the shim listens on its own label); confirmed by QA-VELM2 21:00 | CORE2/CORE3 (tauri-shell) | `web/tests/qa_obc_tauri_events.test.mjs` (now a regression test) |
 | QA-6 | Low | **fixed** (VA 19:00); `qa_ready_order.test.mjs` passes with `QA_STRICT=1` (QA-VELM2 21:00); `qa_wkwebview.mjs` run `ready` not re-run | VA (viewer.js, pictures.js) | `qa_wkwebview.mjs` run `ready`; `web/tests/qa_ready_order.test.mjs` |
 | QA-7 | Cosmetic | **fixed** (VB2 18:44); confirmed by QA-VELM2 21:00 against Node's WHATWG `URL` on 62 spellings; the gaps found are QA-8 | VB2 (vellum-link) | `crates/vellum-link/tests/qa_provider_ip_host.rs`, `qa_velm2_provider_whatwg.rs` |
@@ -150,7 +150,7 @@ same-origin tab draws at the display's rate.
 | QA-9 | Low | **fixed** by QA-VELM2 21:00 | QA-VELM2 (`web/board-extras.js`; VP-VIEW inactive) | `web/tests/qa_velm2.e2e.mjs` step "⌥⌘M … B follows" |
 | QA-10 | Medium (a test that measured nothing) | **fixed** by QA-VELM2 20:50 | QA-VELM2 (`vellum-render/tests/glass_budget.rs`, no owner) | `cargo test -p vellum-render --test glass_budget` |
 | QA-11 | Low (harness) | **fixed** by QA-VELM2 20:50 | QA-VELM2 (VWEB's and VG's e2e harnesses; both inactive) | `tools.e2e.mjs`, `structured.e2e.mjs`, `io.e2e.mjs` exit 0 and remove their folders |
-| QA-12 | Medium | open (reported by VA 20:57, not found here) | manager to route: VA, if given VG's `download/raster.rs`, `download/vector.rs`, `web/export.js` | VA's e2e export run |
+| QA-12 | Medium | **fixed** (VA 2026-12-09 22:00); verified in Chrome by VA's e2e, which fails against the bundle from before the fix; not re-checked by QA | VA (given VG's `download/raster.rs`, `download/vector.rs`, `web/export.js`) | `web/tests/e2e.mjs --only export` (`--dist` an older bundle to see it fail); `crates/vellum-web/tests/export_glyphs.rs`; `web/tests/fonts_settle.test.mjs` |
 
 ### QA-1 (fixed 18:04): an export from a board tab saved nothing in WKWebView, and said it did
 
@@ -236,6 +236,34 @@ same-origin tab draws at the display's rate.
 - **Actual**: `vellum_link::provider_for` falls back to the label before the last dot: "0", "1".
   The card shows "0" above its title. Shared with the desktop (vellum-link).
 
+### QA-12 (fixed 22:00): the first export of words the tab has not shown draws NO GLYPH boxes
+
+- **Steps**: in a new board tab, with Arabic, Japanese, Thai or emoji in widgets or stickies that
+  are not on screen, export a PNG, an SVG or a PDF.
+- **Expected**: the words, as the tab draws them on screen.
+- **Actual (before)**: the export asked for the faces its words needed but drew in the same task,
+  so the first PNG drew NO GLYPH boxes and fitted lines around them; a second export was right.
+  SVG and PDF asked for no face, and the PDF writer set those words in Helvetica (`?`) or Inter.
+- **Fix (VA)**: before drawing, the export walks its whole scope (`velm_export_glyphs`), asks for
+  every face, waits for the font loop (`fonts.js` `settle()`, 30 s, "Fetching fonts…" in the
+  dialog), then counts what would still be a box. A PDF line its writer cannot set is drawn by the
+  tab's engine as a 400 dpi picture where the line goes. If boxes remain (offline, a failed fetch,
+  the time limit, no face on the computer), the file is written and the board says which
+  characters and why, in the error tone. Details: `va.md` item 14.
+- **Verified (VA, Chrome 158, a sidecar velmd)**: `e2e.mjs --only export`, 4/4. The first PNG of
+  a tab that never showed the words has 0 NO GLYPHs in every widget and block of its 10 tiles,
+  and is pixel for pixel the second (0 of 4490x1310 differ). The first SVG and PDF are byte for
+  byte those of a tab that showed the words; the PDF draws 7 lines as pictures with 0 boxes and
+  sets none as text. With every font request failed as offline, the PNG is saved and the board
+  says, in the error tone, "Exported Export scripts.png. 49 characters in Export scripts.png show
+  as empty boxes, because their fonts could not be fetched from the Velm server: ا ب ت … and 37
+  more." Against the bundle from before the fix, the same run fails all three checks: 41 NO
+  GLYPHs in the widgets and 19 in the blocks of the first PNG (25,638 pixels of the second
+  differ by more than 40 of 255), 6 PDF lines set as text its fonts cannot draw, and offline no
+  wait and a plain "Exported …".
+- **Left**: a pictured PDF line cannot be selected or searched; widgets in SVG and PDF are
+  outlines (as on the desktop); not run in WKWebView or WebView2.
+
 ## Not bugs, noted
 
 - A pen stroke from native drags sent back to back keeps two points: WebKit coalesces the drags of
@@ -311,7 +339,7 @@ deliberately leaves to the host (boards.js, `SettingsTab::General`).
 | Table, Kanban, Mind map, Chart | yes | VF2 |
 | Link cards from a pasted address | yes | WK `links`; VF2 |
 | Text: caret, typing, bold, italic | yes | WK: native double-click and typing; bold, italic and bold italic drawn (snapshot). IME composition is handled in tools.js but was not driven here |
-| Words in non-Latin scripts and emoji | yes | QA-4 fixed (VA 19:00, VNATIVE, VB2's font routes). **Re-checked QA-VELM2 2026-12-09 21:10** in Chrome against a sidecar (`e2e.mjs` re-run, 31/31): Arabic, Hebrew, Japanese, Korean, Chinese, Thai, Devanagari and emoji drawn, none missing, faces from velmd; Han follows the host's language. Not re-run in WKWebView. Open: a first PNG export of words not yet on screen still draws boxes (VA 20:57, QA-12) |
+| Words in non-Latin scripts and emoji | yes | QA-4 fixed (VA 19:00, VNATIVE, VB2's font routes). **Re-checked QA-VELM2 2026-12-09 21:10** in Chrome against a sidecar (`e2e.mjs` re-run, 31/31): Arabic, Hebrew, Japanese, Korean, Chinese, Thai, Devanagari and emoji drawn, none missing, faces from velmd; Han follows the host's language. Not re-run in WKWebView. QA-12 (the first export of words not yet on screen drew boxes) fixed by VA 22:00; verified by VA's e2e, not re-checked here |
 | Library: folders, stars, trash, search inside boards, rename, duplicate | yes | WK |
 | Live sync, reload, velmd restart | yes | WK |
 | Pictures in exports, large PNG tiling | yes | WK (`io`), VG |

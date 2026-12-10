@@ -168,8 +168,8 @@ committed: the manager commits. New files are staged by explicit path.
      the screen's does. A widget no screen frame has laid out (off screen, or never shown in
      the tab) is first measured by its export, and a chart's words, which nothing draws, can
      ask for their faces nowhere else. Every widget measurement in the tab now asks (lib.rs,
-     paint.rs, caret.rs), so VWEB can drop `widgets/shaper.rs`' bare-engine `From`. Verified
-     by the e2e's export run (item 13); see *Open problems* for the first export.
+     paint.rs, caret.rs), so VWEB can drop `widgets/shaper.rs`' bare-engine `From`. That
+     export still drew before the faces arrived; the wait is QA-12 (item 14).
 12. **Hooks for VP-VIEW, VP-ARRANGE and VWEB** (18:30 to 18:50): `mod navigate;` and
    `mod arrange;` in lib.rs (the latter after VNATIVE's `pub mod arrange;`); `viewer.js`
    mounts `arrange.js` and `board-extras.js`; `shell.js` raises `velm:tab-message` for
@@ -205,8 +205,9 @@ committed: the manager commits. New files are staged by explicit path.
    - `crates/vellum-web/tests/words.rs`: 6 native tests with the shipped Inter. One sweeps 13
      widths x 3 heights per text and checks the rule wherever the search cuts a word.
    - `web/tests/e2e.mjs`: a real Chrome with a real WebGPU adapter, driven over CDP. It runs
-     against a sidecar velmd on another origin with a token (31 steps, listed in
-     `protocol.md` §8). Four are new: QA-3's ink (above); QA-6, where the test server answers
+     against a sidecar velmd on another origin with a token (35 steps: 31 in the hosted and
+     standalone runs, listed in `protocol.md` §8, and the export run's 4; all passed, 22:02).
+     Four are new: QA-3's ink (above); QA-6, where the test server answers
      `tools.js` 3 s late and a paste made in that gap is claimed, held, and becomes a sticky
      after ready, found by velmd's search; QA-4's scripts (above); and the locale: a
      kanji-only sticky drawn as the browser's `en-US` reads it (Chinese, Hiragino Sans GB),
@@ -232,33 +233,95 @@ committed: the manager commits. New files are staged by explicit path.
      pastes its address on a board. velmd fetches all three. The loop asks once and the card
      no longer lacks anything; the card reaches velmd and a flush finds nothing unsaved. The
      loop stands still while its tab is behind another and runs again in front.
-   - The export run (`--only export`, one step; with the hosted and standalone runs, 32 steps
-     pass): a sidecar velmd serves the bundle and the machine's faces. One page load places a
-     table with Arabic in a cell and a chart whose four categories are Japanese kana. A
-     second load opens the board at `zoom=1&cx=-60000&cy=-60000`, so neither is ever on its
-     screen, and it asks for no face (checked). Then `export.js`'s own `exportPng` (1x on
-     white, 1520x320, two tiles), with the widget and block reports read in each tile's draw
-     task. The first export measures both widgets' words with NO GLYPHs (12 of the chart's
-     labels), and its requests fetch Geeza Pro and Hiragino Sans in two list requests. The
-     second measures both and draws every block with no glyph missing; 874 pixels change.
-     The pictures were checked by eye too: boxes in the table first, Arabic second. Against a
-     build with `paint.rs` put back to the bare engine, the step fails as it should: only
-     Geeza Pro is fetched (one list request), as the drawn Arabic asks for it, and the
-     chart's Japanese is never asked for.
+   - The export run (`--only export`, 4 steps; QA-12, item 14): a sidecar velmd serves the
+     bundle and the machine's faces. The first step writes the board from one page: a frame
+     with two stickies, through velmd's Miro import (Arabic and emoji; kanji, kana, Thai and
+     emoji), then a table, a chart, a mind map and a kanban board with Arabic, Japanese, Thai
+     and emoji in cells, categories, nodes, a column and a card. Every later page is a new
+     tab at `zoom=1&cx=-60000&cy=-60000`: it has shown none of it and asks for no face
+     (checked). Each export is `export.js`'s own `exportPng` or `exportVector`.
+     - The first PNG (whole board, 1x on white, 4490x1310, 10 tiles): every widget label and
+       every block drawn with no NO GLYPH, read in each tile's draw task. The export says it
+       waited and found no box, and a face for each of the four scripts was fetched before it
+       drew. The second PNG is the same picture: 0 of its 4490x1310 pixels differ at all.
+     - The first SVG and the first PDF, each from a fresh tab, are byte for byte those of a tab
+       that showed every word with all its faces (SVG 3,283 bytes; PDF 735,606 bytes). The PDF
+       sets no line as text (no `Tj`) and draws 7 lines as pictures, with 0 boxes in them.
+     - With every font request failed as offline (CDP `Fetch.failRequest`), the dialog says
+       "Fetching fonts: 0 of 2", the PNG is still saved, and the board says, in the error
+       tone: "Exported Export scripts.png. 49 characters in Export scripts.png show as empty
+       boxes, because their fonts could not be fetched from the Velm server: ا ب ت ح د ذ ر ع
+       ف ق ل م and 37 more."
+     - The PNG and the PDF were also checked by eye (the PDF rendered with `sips`).
+     - Against the bundle from before the fix (`--dist`, a copy of `web/dist` taken before
+       QA-12), the run fails as it should, on what the files show. The first PNG has NO GLYPHs
+       in every widget (table 3, chart 24, mind map 6, kanban 8) and 19 in its blocks, and
+       in the second 25,638 pixels differ by more than 40 of 255 (30,923 at all). The first PDF sets 6 lines as text its fonts
+       cannot draw, and the first SVG's lines are fitted around boxes (it differs from the
+       tab's with the faces). Offline, the dialog never says it is fetching fonts, and the
+       board says only "Exported Export scripts.png." in the plain tone.
+     - `place` waits for `tools.js` to switch editing on before it arms a tool. One run failed
+       without that: the board says ready when it has drawn, and a click before editing is on
+       places nothing.
    - The e2e serves its own copy of the bundle, so another worker's rebuild cannot change it
      mid-run.
+   - At the end it asks Chrome to close (`Browser.close`) before it ends the process, and removes
+     its folder with a whole `rmSync` per try (up to 10 s). Chrome's network service wrote into
+     the profile after the browser had gone, and four runs left their folders (`ENOTEMPTY`).
+     The last full run left none.
+
+14. **QA-12: the first export waits for its faces** (after VA's 20:57 report, the
+   coordinator gave VA VG's `download/raster.rs`, `download/vector.rs` and `web/export.js`, VG
+   being inactive). Before, an export asked for the faces its words needed but drew in the same task:
+   the first PNG of words the tab had not shown drew NO GLYPH boxes, and SVG and PDF asked for
+   nothing.
+   - `export.js` `prepareGlyphs`, before anything is drawn: the wasm export
+     `velm_export_glyphs({scope, format, ask})` (raster.rs) walks the whole scope, every member
+     and not only what a tile shows: stickies, shapes, cards, tables, chart categories, mind
+     maps, kanban boards. Every character no face in the tab has is asked for at once. Then
+     `fonts.js` `settle()` waits until nothing is out, queued or waiting for a retry, at most
+     30 s, while the dialog says "Fetching fonts…" or "Fetching fonts: 3 of 7". A face that
+     changed under velmd (a 404) is asked for once more within the same 30 s. A second pass,
+     which asks nothing, counts what would still be a box (a glyph with id 0 after the tab's
+     fallback).
+   - PNG: the pass measures widgets as the paint does (`text.shaper()`). A chart's category
+     words are asked for and waited on but not counted, because a chart draws no labels.
+   - SVG and PDF: the text of every item except frames. Widgets are written there as card
+     outlines, as the desktop writes them.
+   - PDF (`glyphs.rs` `Pictured`, used by vector.rs): the writer sets Latin-1 in Helvetica, or
+     Inter's own glyphs without shaping or bidi when it embeds Inter. A line it cannot set is
+     drawn by the tab's engine as a picture at 400 dpi (at most 256 pixels per em and 2
+     megapixels), turned with its item and placed where the writer would set the line.
+     `line_origin` is the writer's alignment and `valign_offset`; a test pins it to the SVG
+     writer for every align and valign. The line's spans are blanked in place, so nothing else
+     moves. `velm_export_report()` says how many lines were pictured and how many boxes they
+     hold.
+   - If boxes remain, the file is still written, and the board says so in the error tone: how
+     many characters, the first 12 of them, and why. The reasons: no font on this computer has
+     them, they could not be fetched, they took too long, the server does not hand out fonts
+     or refused to, the board stopped loading fonts. An SVG keeps its characters, so its
+     sentence says that lines with them may break or fit differently.
+   - `viewer.js` hands the font loop to `mountExport` and sets `window.velmFonts = { settle }`.
+   - Tests: `crates/vellum-web/tests/export_glyphs.rs` (11 native: what is asked once and
+     counted, settable lines, the picture's scale, colour and turn, `line_origin` against the
+     SVG writer, a PDF whose shown strings are only the Latin line, a selection, a tab with no
+     face at all), `web/tests/fonts_settle.test.mjs` (23: `settle`'s reasons, a cancel,
+     `prepareGlyphs`, the order in `exportPng` and `exportVector`, the sentences), and the
+     e2e's export run (item 13), which fails against the bundle from before the fix.
 
 New files: `web/{embed.js, shell.js, viewer.js, theme-early.js, filing.js, library-ui.js,
-fonts.js}`, `web/tests/{embed,filing,shell,fonts,hold}.test.mjs`, `web/tests/e2e.mjs`,
-`crates/vellum-web/src/{theme_mode.rs, view.rs, words.rs}`,
-`crates/vellum-web/tests/{theme_mode.rs, view.rs, words.rs}`, `docs/embed/{protocol.md, va.md}`.
+fonts.js}`, `web/tests/{embed,filing,shell,fonts,hold,fonts_settle}.test.mjs`, `web/tests/e2e.mjs`,
+`crates/vellum-web/src/{theme_mode.rs, view.rs, words.rs, glyphs.rs}`,
+`crates/vellum-web/tests/{theme_mode.rs, view.rs, words.rs, export_glyphs.rs}`,
+`docs/embed/{protocol.md, va.md}`.
 Outside my paths: `crates/vellum-web/Cargo.toml` (vellum-io for VG; `unicode-linebreak`
 0.1.5, already cosmic-text's), two matching lines in `Cargo.lock`, `resolve_size` and the QA-4
 glue in `crates/vellum-web/src/text.rs` (claimed at 18:34), web-sys's
 `CanvasRenderingContext2d` and `TextMetrics` features, and the explicit-colour lines in
 `crates/vellum-web/src/{strokes.rs, shapes.rs}` (QA-3, claimed at 18:02).
 And one line of VG's `crates/vellum-web/src/download/paint.rs` (`text.shaper()`), given to VA
-for that change by the coordinator because VG is inactive.
+for that change by the coordinator because VG is inactive. For QA-12 the coordinator gave VA
+VG's `crates/vellum-web/src/download/{raster.rs, vector.rs}` and `web/export.js`.
 
 ## Next
 
@@ -276,27 +339,24 @@ for that change by the coordinator because VG is inactive.
   from a tab. Today the item is only revealed and selected; a new tab gets the words.
 - Copying items between two board tabs is VP-ARRANGE's (`arrange.rs` is compiled in;
   `web/arrange.js` was not in the tree at the last build, and the build skips it until it is).
-- An export that waits for its faces (the first open problem below). The fix is in VG's
-  files, `download/raster.rs`, `download/vector.rs` and `web/export.js`: lay the scope out
-  once without drawing (widgets through `text.shaper()`, every block noted), then let
-  `exportPng` and the vector path wait, with a time limit, until `fonts.js` has nothing out
-  or queued (a `settle()` there, mine). Asked of the manager in `coordination.md`; VA can
-  do it if given the files.
 - Keep undo history across a tab's eviction or a reload. Today the tabs come back, but undo
   history does not.
 
 ## Open problems
 
-- **The first export of words the tab has no face for draws NO GLYPH boxes.** An export now
-  asks for every face its words need, but it draws in the same task and the faces land
-  after. Seen in the e2e's export run: the first PNG drew the table's Arabic as boxes, and its
-  column was measured to them; the second, after the faces arrived, drew it whole. This
-  holds for any words not yet on screen in that tab, a sticky's as much as a widget's. On
-  screen it heals within a frame of the face; in a file it does not. Fix: *Next*.
-- SVG and PDF shape their words with the bare engine (`download.rs:77`,
-  `download/points.rs:168`, `download/vector.rs:318`, all VG's), so they ask for no face. What
-  that changes in the file (SVG writes `<text>` that the viewer's fonts draw; the PDF embeds
-  Inter) is not checked.
+- **A PDF line the writer cannot set is a picture** (QA-12). It is sharp (400 dpi) but cannot
+  be selected, searched or copied. Selectable text in every script needs the PDF writer
+  (`vellum-export`) to embed the fallback faces and write shaped glyph ids, and `vellum-text`
+  to say which face each glyph came from. Owner not known; asked in `coordination.md` (22:03).
+- **Widgets in an SVG or a PDF are outlines**, as the desktop writes them, so their words are
+  not in those files.
+- **Words too small to draw** (under 5 device pixels, drawn as grey bars) are still counted, so
+  a PNG at a small scale can name boxes that no picture shows.
+- **A face that arrives after the 30 s limit**, while a PNG's tiles are drawn, changes only the
+  tiles drawn after it. The toast has already named those characters as boxes.
+- The old *Download as SVG* and *Download as spreadsheet* rows (`export_board`, `download.rs`)
+  do not wait for faces. They are offered only when `export.js` is not on the page. Restore-point
+  previews (`download/points.rs`) still shape with Inter alone.
 - **Not verified in WKWebView or WebView2.** That includes the `tauri://localhost` origin (Velm
   refuses `"null"`), and a `keepalive` fetch with a token on `pagehide`. `velm:flush` is the
   reliable path. QA-4's emoji drawn by a 2D canvas (`measureText`'s bounding box and
@@ -326,11 +386,13 @@ for that change by the coordinator because VG is inactive.
 cargo install --locked wasm-bindgen-cli --version 0.2.126   # once; must match Cargo.lock
 ~/Developer/velm-lock.sh scripts/build-web.sh                # → web/dist
 ~/Developer/velm-lock.sh node --test web/tests/*.test.mjs    # a directory argument fails in Node 22
-~/Developer/velm-lock.sh cargo test --locked -p vellum-web       # theme_mode, view, words and the others' suites
+~/Developer/velm-lock.sh cargo test --locked -p vellum-web       # theme_mode, view, words, export_glyphs and the others' suites
 ~/Developer/velm-lock.sh cargo clippy --locked --target wasm32-unknown-unknown -p vellum-web -- -D warnings
 ~/Developer/velm-lock.sh cargo clippy --locked -p vellum-web --all-targets   # the native tests; RULES.md wants zero
 ~/Developer/velm-lock.sh cargo build --locked -p velmd       # a velmd from this tree (needs --sidecar)
 ~/Developer/velm-lock.sh node web/tests/e2e.mjs --velmd <path to velmd> [--keep] [--headed] [--only hosted|standalone|export]
+# QA-12's proof: the same export run against a copy of web/dist from before a change must fail.
+~/Developer/velm-lock.sh node web/tests/e2e.mjs --velmd <path to velmd> --only export --dist <copy of an older web/dist>
 ```
 
 The e2e needs Chrome (it is found at its usual install path, or pass `--chrome`) and Node 22 or

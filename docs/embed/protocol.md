@@ -338,11 +338,14 @@ and emoji drawn with no missing glyph from the faces velmd sent, the emoji in co
 canvas; and a kanji-only note drawn as the browser's language reads it (Chinese for `en-US`),
 redrawn in the Japanese face when the host's `velm:set-theme` names `locale: "ja-JP"`, and
 drawn as at first again when a look names none. Standalone (`velmd serve --web`): the library and a board tab on the same origin.
-Export (`--only export`, a sidecar serving the bundle): a page that never had them on screen
-exports a board whose only Arabic is in a table and whose only Japanese is in a chart's
-categories; that export asks for both faces (Geeza Pro, Hiragino Sans), and the next export
-measures and draws every word with them, no glyph missing. ⚠ The first export itself still
-draws the Arabic as NO GLYPH boxes: it asks, but draws before the face arrives (`va.md`).
+Export (`--only export`, a sidecar serving the bundle; QA-12): tabs that never had them on
+screen export a board with Arabic, Japanese, Thai and emoji in a table, a chart's categories,
+a mind map, a kanban board and two stickies on a frame. The FIRST PNG fetches every face its
+words need before it draws (the dialog says "Fetching fonts…"), measures and draws every word
+with no glyph missing, and is pixel for pixel the second; the first SVG and the first PDF are
+byte for byte those of a tab that showed the words, and the PDF draws its lines no font it
+embeds can set as pictures (no box, no `?`). With every font request failing as offline, the
+PNG is still written and the toast names the boxed characters and why, in the error tone.
 
 **Not yet verified:**
 
