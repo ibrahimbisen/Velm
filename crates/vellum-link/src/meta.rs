@@ -3,7 +3,8 @@
 //! Pure and offline: HTML in, [`LinkMeta`] out. That split is deliberate and it is where the
 //! logic lives — every rule about which tag wins, which fallback applies and how a relative
 //! image URL resolves is testable against a string literal, with no network and no fixtures
-//! to keep fresh. [`crate::fetch`] is the thin part that goes and gets the string.
+//! to keep fresh. [`crate::fetch`](mod@crate::fetch) is the thin part that goes and gets the
+//! string.
 //!
 //! # Which tags, and in what order
 //!

@@ -28,7 +28,7 @@
 //!
 //! Dragging a sticky emits a mutation per mouse move: hundreds per second. Writing
 //! each one would be absurd, so the writer coalesces on two deadlines at once
-//! ([`Coalescer`]):
+//! (`Coalescer`):
 //!
 //! - **quiet period** — write [`AutosaveConfig::coalesce`] after the last change, so
 //!   a burst becomes one write once the user's hand stops;

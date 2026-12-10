@@ -96,7 +96,7 @@ const PATH_PREFIX: &str = "/api/v1/boards/";
 const PATH_SUFFIX: &str = "/rename";
 const DUPLICATE_SUFFIX: &str = "/duplicate";
 
-/// What a copy is called: the desktop's `Library::duplicate` rule, "<title> copy", kept inside
+/// What a copy is called: the desktop's `Library::duplicate` rule, `"<title> copy"`, kept inside
 /// [`MAX_NAME`] like any other name.
 fn copy_title(title: &str) -> String {
     const SUFFIX: &str = " copy";
@@ -116,7 +116,7 @@ pub fn duplicate_target(path: &str) -> Option<&str> {
 /// `POST /api/v1/boards/{id}/duplicate` → `{"id","title"}`.
 ///
 /// The desktop's duplicate, on the server: a complete copy of the board — its document with
-/// its whole edit history, and its restore points — titled "<title> copy", filed in the same
+/// its whole edit history, and its restore points — titled `"<title> copy"`, filed in the same
 /// folder as the original and not starred. The copy is a new file at a name nothing was using,
 /// claimed with `create_new`; the original is only read.
 pub fn duplicate(

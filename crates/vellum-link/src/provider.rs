@@ -175,9 +175,24 @@ pub fn provider_for(url: &str) -> Option<String> {
         return address;
     }
     let host = host_of(url)?;
+    // `address_name` reads every host a browser opens as an IP address. One that reaches here
+    // and still ends in a number is one it could not read (`%31%32%37.0.0.1`, full-width
+    // digits, a bad port): a browser reads it as an address or refuses it, never as a site, so
+    // the label before its last dot ("0") is no name (QA-VELM2).
+    if ends_in_a_number(&host) {
+        return None;
+    }
+    // A fully qualified name's one trailing dot names the same site: `example.com.` is
+    // Example, not "Com".
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    // A name with an empty label (`example..com`, `1.2.3.4..`) is malformed: naming it after
+    // whichever label lands before the last dot would show "" or an octet.
+    if host.split('.').any(str::is_empty) {
+        return None;
+    }
     // Exact host, then each parent domain, so `m.youtube.com` finds `youtube.com` while
     // `docs.google.com` is matched before it can fall through to `google.com`.
-    let mut candidate = host.as_str();
+    let mut candidate = host;
     loop {
         if let Some((_, name)) = NAMED.iter().find(|(domain, _)| *domain == candidate) {
             return Some((*name).to_owned());
@@ -188,7 +203,7 @@ pub fn provider_for(url: &str) -> Option<String> {
             _ => break,
         }
     }
-    Some(capitalise(registrable_label(&host)?))
+    Some(capitalise(registrable_label(host)?))
 }
 
 /// The name of an address whose host is an IP address. See [`provider_for`].

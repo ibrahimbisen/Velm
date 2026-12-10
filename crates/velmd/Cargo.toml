@@ -97,6 +97,12 @@ zip.workspace = true
 # checks: that the server's version covers every change the tab has made. The same pinned
 # version `vellum-doc` already builds, so nothing new is compiled.
 loro.workspace = true
-# `tests/sidecar.rs`'s export tests: the desktop's own export pieces (`BlobAssets`, its text
-# engine), so the route is compared with what the desktop writes rather than with a copy of it.
+
+# `tests/sidecar.rs`'s tests against the desktop app: its own export pieces (`BlobAssets`, its
+# text engine) and its filing push, so velmd is held to what the desktop does rather than to a
+# copy of it. Only where the desktop app builds: macOS, and Windows, which it compiles for.
+# Velm's desktop does not support Linux (README), and there the workspace's `rfd` has no
+# backend, so `vellum-app` does not build. The tests that use it carry the same `cfg`; every
+# other velmd test runs on Linux too.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dev-dependencies]
 vellum-app = { path = "../vellum-app" }

@@ -57,7 +57,7 @@ pub struct FetchOptions {
     pub timeout: Duration,
     /// How much of the body to read before giving up.
     ///
-    /// The **safety net**, not the normal case: [`get_head`] stops at `</head>`, so an ordinary
+    /// The **safety net**, not the normal case: `get_head` stops at `</head>`, so an ordinary
     /// page costs a few kilobytes however this is set. The number only matters for a page whose
     /// head is enormous, and one of those is on the reference board — **YouTube's watch page
     /// puts `og:title` at byte 684,912 and closes its head at 692,232**, measured. A 512KB cap

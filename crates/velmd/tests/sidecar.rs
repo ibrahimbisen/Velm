@@ -1039,6 +1039,9 @@ fn filed_rows(sidecar: &Sidecar) -> std::collections::BTreeMap<String, (Value, b
 /// other did not, and after the next round both changes are on both sides. A desktop write
 /// that a tab write overtook is refused (409) with nothing written, and the round after it
 /// merges. Nothing either writer did is undone.
+// The desktop's side is `vellum-app`, a dev-dependency only where the desktop app builds (see
+// `Cargo.toml`).
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[test]
 fn the_desktop_and_a_tab_file_boards_without_undoing_each_other() {
     use vellum_app::library::Library;
@@ -1990,83 +1993,6 @@ fn export_fixture(dir: &Path, id: &str, words: &str) -> Fixture {
     Fixture { frame: frame.to_string(), sticky: sticky.to_string() }
 }
 
-/// The desktop's own font answer for a PDF — none — or the tab's for a wide one: the bundled
-/// Inter. Pictures always through the desktop's `BlobAssets`.
-struct DesktopPictures<'a> {
-    blobs: vellum_app::export::BlobAssets<'a>,
-    inter: bool,
-}
-
-static INTER: vellum_app::export::BundledFonts = vellum_app::export::BundledFonts;
-
-impl vellum_app::export::ExportAssets for DesktopPictures<'_> {
-    fn image(&self, asset_id: &str) -> Option<vellum_export::ImageData> {
-        self.blobs.image(asset_id)
-    }
-
-    fn font(&self, font: &vellum_export::FontSpec) -> Option<&[u8]> {
-        if self.inter { INTER.font(font) } else { None }
-    }
-}
-
-/// The scene the desktop's `export_vector` collects for this board — its `BlobAssets` over the
-/// blob store and its own text engine (`TextCache::new`, the painter's), step for step — with
-/// the bundled Inter offered as fonts when `inter`.
-fn desktop_scene(dir: &Path, id: &str, inter: bool) -> vellum_export::Scene {
-    let board = BoardDb::open(dir.join("boards").join(format!("{id}.vellum")))
-        .unwrap()
-        .load()
-        .unwrap()
-        .unwrap();
-    let store = vellum_store::BlobStore::open(dir.join("blobs")).unwrap();
-    let mut projection = vellum_app::project::Projection::new();
-    projection.rebuild(&board).unwrap();
-    let title = {
-        let name = board.title();
-        (!name.trim().is_empty()).then(|| name.trim().to_owned())
-    };
-    let assets = DesktopPictures { blobs: vellum_app::export::BlobAssets(&store), inter };
-    let mut source =
-        vellum_project::export::BoardExport::<DesktopPictures<'_>>::new(&projection, assets, title);
-    source.load_images();
-    let mut text = vellum_app::text::TextCache::new().unwrap();
-    source.shape_text(text.engine_mut());
-    vellum_export::Scene::collect(&source, &vellum_export::Scope::Board).unwrap()
-}
-
-/// What the desktop writes for this board: its SVG, or its PDF.
-fn desktop_file(dir: &Path, id: &str, pdf: bool) -> Vec<u8> {
-    let scene = desktop_scene(dir, id, false);
-    if pdf {
-        vellum_export::pdf::write(&scene, &vellum_export::pdf::PdfOptions::new()).unwrap()
-    } else {
-        vellum_export::svg::write(&scene, &vellum_export::svg::SvgOptions::default())
-            .unwrap()
-            .into_bytes()
-    }
-}
-
-/// `actual == expected`, and on a failure where the two first part, rather than two
-/// hundred-kilobyte dumps.
-fn assert_same_bytes(actual: &[u8], expected: &[u8], what: &str) {
-    if actual == expected {
-        return;
-    }
-    let at = actual.iter().zip(expected).position(|(a, b)| a != b).unwrap_or(actual.len().min(expected.len()));
-    let around = |bytes: &[u8]| String::from_utf8_lossy(&bytes[at.saturating_sub(80)..(at + 80).min(bytes.len())]).into_owned();
-    panic!(
-        "{what}: {} bytes against the desktop's {}, first apart at byte {at}\n velmd:   …{}…\n desktop: …{}…",
-        actual.len(),
-        expected.len(),
-        around(actual),
-        around(expected)
-    );
-}
-
-fn holds(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
-}
-
 /// Every word an SVG sets, run together with the spaces taken out, so a sticky's words are
 /// found whichever lines the shaper broke them across.
 fn words_in(svg: &str) -> String {
@@ -2094,207 +2020,6 @@ fn pages(pdf: &[u8]) -> usize {
 /// Decodes a PNG answer.
 fn decoded(png: &[u8]) -> resvg::tiny_skia::Pixmap {
     resvg::tiny_skia::Pixmap::decode_png(png).expect("the answer is a PNG")
-}
-
-/// The straight RGB of one pixel. The exports here are opaque, so premultiplied is straight.
-fn rgb(pixmap: &resvg::tiny_skia::Pixmap, x: f64, y: f64) -> [u8; 3] {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let pixel = pixmap.pixel(x as u32, y as u32).expect("inside the picture");
-    assert_eq!(pixel.alpha(), 255, "the ground is opaque");
-    [pixel.red(), pixel.green(), pixel.blue()]
-}
-
-fn near(actual: [u8; 3], expected: [u8; 3], slack: u8, what: &str) {
-    let close = actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= slack);
-    assert!(close, "{what}: {actual:?}, expected {expected:?} within {slack}");
-}
-
-/// The desktop's `export_vector`, held to its own bytes: the SVG and the PDF this route writes
-/// for a board are the files the desktop writes for it — the same pictures named the same way,
-/// the same line breaks from the same shaper, the same writers — byte for byte.
-#[test]
-fn an_exported_svg_or_pdf_is_the_desktops_own_file_byte_for_byte() {
-    let dir = scratch("export-parity");
-    export_fixture(&dir, "parity", "Engine bay");
-    // Made before velmd starts, so the two never hold the file at once.
-    let svg = desktop_file(&dir, "parity", false);
-    let pdf = desktop_file(&dir, "parity", true);
-    let sidecar = Sidecar::start(&dir);
-
-    // The token gate is the snapshot's: nothing without it.
-    let path = "/api/v1/boards/parity/export?format=svg";
-    assert_eq!(request(sidecar.port, "GET", path, &[], b"").status, 401);
-
-    let got = sidecar.get(path);
-    assert_eq!(got.status, 200, "{}", got.text());
-    assert_eq!(got.header("content-type").as_deref(), Some("image/svg+xml"));
-    let policy = got.header("content-security-policy").unwrap_or_default();
-    assert!(policy.starts_with("sandbox;") && policy.contains("default-src 'none'"), "{policy}");
-    assert_eq!(
-        got.header("content-disposition").as_deref(),
-        Some("attachment; filename=\"Export fixture.svg\"; filename*=UTF-8''Export%20fixture.svg")
-    );
-    assert_same_bytes(&got.body, &svg, "the SVG");
-    // And the parity is over a board that exercises it: the picture went in as the PNG it is,
-    // the unnamed bytes as the desktop's fallback type, and the paragraph broke into lines.
-    let text = got.text();
-    assert!(text.contains("href=\"data:image/png;base64,"), "no PNG picture in the SVG");
-    assert!(text.contains("href=\"data:application/octet-stream;base64,"), "no fallback picture");
-    assert!(text.matches("data-frame=\"true\"").count() == 1, "the frame is missing");
-    let words = words_in(&text);
-    assert!(words.contains("Enginebay") && words.contains("Insidetheframe"), "{words}");
-    let wrapped = text.lines().filter(|line| line.contains("<text") && !line.contains("frame-title")).count();
-    assert!(wrapped >= 6, "the paragraph did not break into lines ({wrapped} text lines)");
-
-    let got = sidecar.get("/api/v1/boards/parity/export?format=pdf");
-    assert_eq!(got.status, 200, "{}", got.text());
-    assert_eq!(got.header("content-type").as_deref(), Some("application/pdf"));
-    assert!(got.body.starts_with(b"%PDF-"), "not a PDF");
-    assert_same_bytes(&got.body, &pdf, "the PDF");
-    // Latin-1 words: no font embedded, as on the desktop.
-    assert!(!holds(&got.body, b"/FontFile2"), "a Latin-1 PDF embedded a font");
-}
-
-/// The one place this route parts from the desktop, on purpose and as the tab's export does:
-/// a PDF whose words go past Latin-1 embeds the bundled Inter, where the desktop's sets them
-/// in Helvetica and they come out as question marks. Its SVG is still the desktop's.
-#[test]
-fn a_pdf_with_words_past_latin1_embeds_inter_where_the_desktop_writes_question_marks() {
-    let dir = scratch("export-wide");
-    export_fixture(&dir, "wide", "Çalışma planı");
-    let desktop = desktop_file(&dir, "wide", true);
-    let with_inter =
-        vellum_export::pdf::write(&desktop_scene(&dir, "wide", true), &vellum_export::pdf::PdfOptions::new())
-            .unwrap();
-    let svg = desktop_file(&dir, "wide", false);
-    let sidecar = Sidecar::start(&dir);
-
-    let got = sidecar.get("/api/v1/boards/wide/export?format=pdf");
-    assert_eq!(got.status, 200, "{}", got.text());
-    assert_same_bytes(&got.body, &with_inter, "the wide PDF");
-    assert!(holds(&got.body, b"/FontFile2"), "Inter was not embedded");
-    assert!(!holds(&desktop, b"/FontFile2") && got.body != desktop);
-
-    let got = sidecar.get("/api/v1/boards/wide/export?format=svg");
-    assert_same_bytes(&got.body, &svg, "the wide SVG");
-    assert!(words_in(&got.text()).contains("Çalışmaplanı"), "{}", words_in(&got.text()));
-}
-
-/// The PNG is the SVG drawn on the CPU over the board's ground: the board's colour where it
-/// has one, pictures and words drawn, the size its scale asks for — and close, pixel for
-/// pixel, to what `vellum-export`'s own CPU rasteriser makes of the same scene, which is a
-/// second renderer written separately.
-#[test]
-fn an_exported_png_is_the_board_drawn_on_the_cpu_over_its_own_ground() {
-    let dir = scratch("export-png");
-    std::fs::create_dir_all(dir.join("boards")).unwrap();
-    let blobs = vellum_store::BlobStore::open(dir.join("blobs")).unwrap();
-    let red = blobs.put(&solid_png(16, 12, RED)).unwrap().to_string();
-    let ground = vellum_doc::Color::rgb(0xF0, 0xE6, 0xD2);
-    let mut board = Board::new();
-    board.set_title("Pixels").unwrap();
-    board.set_background(vellum_doc::Background { color: Some(ground), ..board.background() }).unwrap();
-    // No frame, so the picture is the scene's bounds exactly: (-300, -150) to (300, 150).
-    board.add(NewItem::new(sticky_kind("", Some(BLUE)), Placement::new(-200.0, -50.0, 200.0, 200.0))).unwrap();
-    board.add(NewItem::new(ItemKind::Image { asset_id: red, crop: None }, Placement::new(200.0, -50.0, 200.0, 200.0))).unwrap();
-    board
-        .add(NewItem::new(
-            ItemKind::Text { text: StyledText::plain("Torque figures") },
-            Placement::new(0.0, 100.0, 600.0, 100.0),
-        ))
-        .unwrap();
-    let mut db = BoardDb::open(dir.join("boards").join("pixels.vellum")).unwrap();
-    db.save(&board).unwrap();
-    db.close().unwrap();
-
-    // The independent renderer's picture, with the bundled font so it can draw the words too.
-    let scene = desktop_scene(&dir, "pixels", true);
-    let request = vellum_export::RasterRequest::scene(&scene, 1.0)
-        .with_background(vellum_export::Color::rgba(ground.r, ground.g, ground.b, 255));
-    use vellum_export::Rasteriser as _;
-    let reference = vellum_export::CpuRasteriser.rasterise(&scene, &request).unwrap();
-
-    let sidecar = Sidecar::start(&dir);
-    let got = sidecar.get("/api/v1/boards/pixels/export?format=png&scale=1");
-    assert_eq!(got.status, 200, "{}", got.text());
-    assert_eq!(got.header("content-type").as_deref(), Some("image/png"));
-    let png = decoded(&got.body);
-    assert_eq!((png.width(), png.height()), (reference.width, reference.height));
-    let (left, top) = (scene.bounds.x, scene.bounds.y);
-    let at = |x: f64, y: f64| rgb(&png, x - left, y - top);
-
-    near(at(-290.0, 140.0), [ground.r, ground.g, ground.b], 0, "the ground");
-    near(at(-280.0, -140.0), [BLUE.r, BLUE.g, BLUE.b], 1, "the sticky");
-    near(at(200.0, -50.0), [RED[0], RED[1], RED[2]], 1, "the picture");
-    // The words were drawn: dark pixels where the text item is, none above it.
-    let dark = |x0: f64, x1: f64, y0: f64, y1: f64| {
-        let mut count = 0;
-        let mut y = y0;
-        while y < y1 {
-            let mut x = x0;
-            while x < x1 {
-                if at(x, y).iter().all(|channel| *channel < 110) {
-                    count += 1;
-                }
-                x += 1.0;
-            }
-            y += 1.0;
-        }
-        count
-    };
-    assert!(dark(-290.0, 290.0, 55.0, 145.0) > 150, "no words were drawn");
-
-    // Against the second renderer. Above the words — the ground, the sticky's rounded box,
-    // the picture stretched into its box — the two agree to within a level.
-    let width = png.width() as usize;
-    let theirs = |x: usize, y: usize| {
-        let index = (y * width + x) * 4;
-        [reference.rgba[index], reference.rgba[index + 1], reference.rgba[index + 2]]
-    };
-    let ours = |x: usize, y: usize| {
-        let pixel = png.pixels()[y * width + x];
-        [pixel.red(), pixel.green(), pixel.blue()]
-    };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let words_from = (50.0 - top) as usize;
-    let (mut total, mut count) = (0u64, 0u64);
-    for y in 0..words_from {
-        for x in 0..width {
-            let (a, b) = (ours(x, y), theirs(x, y));
-            total += a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(b))).sum::<u64>();
-            count += 3;
-        }
-    }
-    let mean = total as f64 / count as f64;
-    assert!(mean < 0.5, "above the words the PNG is {mean:.2} levels a channel from vellum-export's");
-    // The words: the same ink in the same place. Not the same pixels — that renderer sets each
-    // glyph at its own advance with no kerning, and says so — so the ink's extent, top to
-    // bottom exactly and left to right within what kerning moves.
-    let ink = |pixel: &dyn Fn(usize, usize) -> [u8; 3]| {
-        let mut extent: Option<(usize, usize, usize, usize)> = None;
-        for y in words_from..png.height() as usize {
-            for x in 0..width {
-                if pixel(x, y).iter().all(|channel| *channel < 110) {
-                    let (l, t, r, b) = extent.unwrap_or((x, y, x, y));
-                    extent = Some((l.min(x), t.min(y), r.max(x), b.max(y)));
-                }
-            }
-        }
-        extent.expect("ink in the words' box")
-    };
-    let (mine, second) = (ink(&ours), ink(&theirs));
-    let close = |a: usize, b: usize, slack: usize| a.abs_diff(b) <= slack;
-    assert!(
-        close(mine.0, second.0, 1) && close(mine.1, second.1, 1) && close(mine.3, second.3, 1)
-            && close(mine.2, second.2, 12),
-        "the words' ink (left, top, right, bottom): resvg {mine:?}, vellum-export {second:?}"
-    );
-
-    // The scale is pixels a board unit, and the default is two.
-    let twice = decoded(&sidecar.get("/api/v1/boards/pixels/export?format=png").body);
-    assert_eq!((twice.width(), twice.height()), (reference.width * 2, reference.height * 2));
-    let half = decoded(&sidecar.get("/api/v1/boards/pixels/export?format=png&scale=0.5").body);
-    assert_eq!((half.width(), half.height()), (reference.width / 2, reference.height / 2));
 }
 
 /// Everything the route will not write, each with its status and its one line; and a frame on
@@ -2357,4 +2082,293 @@ fn the_export_route_says_what_it_will_not_write_and_exports_one_frame() {
     // The frame is 500 × 320; its title is drawn above it, inside the picture.
     assert_eq!(png.width(), 500);
     assert!(png.height() > 320 && png.height() < 360, "{}", png.height());
+}
+
+// ----- export, held to the desktop's own files ------------------------------------------
+
+/// The export tests that hold the route to the desktop app's own code: the same scene, the
+/// same writers, the same bytes. `vellum-app` is a dev-dependency only where the desktop app
+/// builds (see `Cargo.toml`), so these are left out on Linux, where Velm's desktop is not
+/// supported; the route's other tests, above, run everywhere.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod against_the_desktop {
+    use super::*;
+
+    /// The desktop's own font answer for a PDF — none — or the tab's for a wide one: the bundled
+    /// Inter. Pictures always through the desktop's `BlobAssets`.
+    struct DesktopPictures<'a> {
+        blobs: vellum_app::export::BlobAssets<'a>,
+        inter: bool,
+    }
+
+    static INTER: vellum_app::export::BundledFonts = vellum_app::export::BundledFonts;
+
+    impl vellum_app::export::ExportAssets for DesktopPictures<'_> {
+        fn image(&self, asset_id: &str) -> Option<vellum_export::ImageData> {
+            self.blobs.image(asset_id)
+        }
+
+        fn font(&self, font: &vellum_export::FontSpec) -> Option<&[u8]> {
+            if self.inter { INTER.font(font) } else { None }
+        }
+    }
+
+    /// The scene the desktop's `export_vector` collects for this board — its `BlobAssets` over the
+    /// blob store and its own text engine (`TextCache::new`, the painter's), step for step — with
+    /// the bundled Inter offered as fonts when `inter`.
+    fn desktop_scene(dir: &Path, id: &str, inter: bool) -> vellum_export::Scene {
+        let board = BoardDb::open(dir.join("boards").join(format!("{id}.vellum")))
+            .unwrap()
+            .load()
+            .unwrap()
+            .unwrap();
+        let store = vellum_store::BlobStore::open(dir.join("blobs")).unwrap();
+        let mut projection = vellum_app::project::Projection::new();
+        projection.rebuild(&board).unwrap();
+        let title = {
+            let name = board.title();
+            (!name.trim().is_empty()).then(|| name.trim().to_owned())
+        };
+        let assets = DesktopPictures { blobs: vellum_app::export::BlobAssets(&store), inter };
+        let mut source =
+            vellum_project::export::BoardExport::<DesktopPictures<'_>>::new(&projection, assets, title);
+        source.load_images();
+        let mut text = vellum_app::text::TextCache::new().unwrap();
+        source.shape_text(text.engine_mut());
+        vellum_export::Scene::collect(&source, &vellum_export::Scope::Board).unwrap()
+    }
+
+    /// What the desktop writes for this board: its SVG, or its PDF.
+    fn desktop_file(dir: &Path, id: &str, pdf: bool) -> Vec<u8> {
+        let scene = desktop_scene(dir, id, false);
+        if pdf {
+            vellum_export::pdf::write(&scene, &vellum_export::pdf::PdfOptions::new()).unwrap()
+        } else {
+            vellum_export::svg::write(&scene, &vellum_export::svg::SvgOptions::default())
+                .unwrap()
+                .into_bytes()
+        }
+    }
+
+    /// `actual == expected`, and on a failure where the two first part, rather than two
+    /// hundred-kilobyte dumps.
+    fn assert_same_bytes(actual: &[u8], expected: &[u8], what: &str) {
+        if actual == expected {
+            return;
+        }
+        let at = actual.iter().zip(expected).position(|(a, b)| a != b).unwrap_or(actual.len().min(expected.len()));
+        let around = |bytes: &[u8]| String::from_utf8_lossy(&bytes[at.saturating_sub(80)..(at + 80).min(bytes.len())]).into_owned();
+        panic!(
+            "{what}: {} bytes against the desktop's {}, first apart at byte {at}\n velmd:   …{}…\n desktop: …{}…",
+            actual.len(),
+            expected.len(),
+            around(actual),
+            around(expected)
+        );
+    }
+
+    fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// The straight RGB of one pixel. The exports here are opaque, so premultiplied is straight.
+    fn rgb(pixmap: &resvg::tiny_skia::Pixmap, x: f64, y: f64) -> [u8; 3] {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pixel = pixmap.pixel(x as u32, y as u32).expect("inside the picture");
+        assert_eq!(pixel.alpha(), 255, "the ground is opaque");
+        [pixel.red(), pixel.green(), pixel.blue()]
+    }
+
+    fn near(actual: [u8; 3], expected: [u8; 3], slack: u8, what: &str) {
+        let close = actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= slack);
+        assert!(close, "{what}: {actual:?}, expected {expected:?} within {slack}");
+    }
+
+    /// The desktop's `export_vector`, held to its own bytes: the SVG and the PDF this route writes
+    /// for a board are the files the desktop writes for it — the same pictures named the same way,
+    /// the same line breaks from the same shaper, the same writers — byte for byte.
+    #[test]
+    fn an_exported_svg_or_pdf_is_the_desktops_own_file_byte_for_byte() {
+        let dir = scratch("export-parity");
+        export_fixture(&dir, "parity", "Engine bay");
+        // Made before velmd starts, so the two never hold the file at once.
+        let svg = desktop_file(&dir, "parity", false);
+        let pdf = desktop_file(&dir, "parity", true);
+        let sidecar = Sidecar::start(&dir);
+
+        // The token gate is the snapshot's: nothing without it.
+        let path = "/api/v1/boards/parity/export?format=svg";
+        assert_eq!(request(sidecar.port, "GET", path, &[], b"").status, 401);
+
+        let got = sidecar.get(path);
+        assert_eq!(got.status, 200, "{}", got.text());
+        assert_eq!(got.header("content-type").as_deref(), Some("image/svg+xml"));
+        let policy = got.header("content-security-policy").unwrap_or_default();
+        assert!(policy.starts_with("sandbox;") && policy.contains("default-src 'none'"), "{policy}");
+        assert_eq!(
+            got.header("content-disposition").as_deref(),
+            Some("attachment; filename=\"Export fixture.svg\"; filename*=UTF-8''Export%20fixture.svg")
+        );
+        assert_same_bytes(&got.body, &svg, "the SVG");
+        // And the parity is over a board that exercises it: the picture went in as the PNG it is,
+        // the unnamed bytes as the desktop's fallback type, and the paragraph broke into lines.
+        let text = got.text();
+        assert!(text.contains("href=\"data:image/png;base64,"), "no PNG picture in the SVG");
+        assert!(text.contains("href=\"data:application/octet-stream;base64,"), "no fallback picture");
+        assert!(text.matches("data-frame=\"true\"").count() == 1, "the frame is missing");
+        let words = words_in(&text);
+        assert!(words.contains("Enginebay") && words.contains("Insidetheframe"), "{words}");
+        let wrapped = text.lines().filter(|line| line.contains("<text") && !line.contains("frame-title")).count();
+        assert!(wrapped >= 6, "the paragraph did not break into lines ({wrapped} text lines)");
+
+        let got = sidecar.get("/api/v1/boards/parity/export?format=pdf");
+        assert_eq!(got.status, 200, "{}", got.text());
+        assert_eq!(got.header("content-type").as_deref(), Some("application/pdf"));
+        assert!(got.body.starts_with(b"%PDF-"), "not a PDF");
+        assert_same_bytes(&got.body, &pdf, "the PDF");
+        // Latin-1 words: no font embedded, as on the desktop.
+        assert!(!holds(&got.body, b"/FontFile2"), "a Latin-1 PDF embedded a font");
+    }
+
+    /// The one place this route parts from the desktop, on purpose and as the tab's export does:
+    /// a PDF whose words go past Latin-1 embeds the bundled Inter, where the desktop's sets them
+    /// in Helvetica and they come out as question marks. Its SVG is still the desktop's.
+    #[test]
+    fn a_pdf_with_words_past_latin1_embeds_inter_where_the_desktop_writes_question_marks() {
+        let dir = scratch("export-wide");
+        export_fixture(&dir, "wide", "Çalışma planı");
+        let desktop = desktop_file(&dir, "wide", true);
+        let with_inter =
+            vellum_export::pdf::write(&desktop_scene(&dir, "wide", true), &vellum_export::pdf::PdfOptions::new())
+                .unwrap();
+        let svg = desktop_file(&dir, "wide", false);
+        let sidecar = Sidecar::start(&dir);
+
+        let got = sidecar.get("/api/v1/boards/wide/export?format=pdf");
+        assert_eq!(got.status, 200, "{}", got.text());
+        assert_same_bytes(&got.body, &with_inter, "the wide PDF");
+        assert!(holds(&got.body, b"/FontFile2"), "Inter was not embedded");
+        assert!(!holds(&desktop, b"/FontFile2") && got.body != desktop);
+
+        let got = sidecar.get("/api/v1/boards/wide/export?format=svg");
+        assert_same_bytes(&got.body, &svg, "the wide SVG");
+        assert!(words_in(&got.text()).contains("Çalışmaplanı"), "{}", words_in(&got.text()));
+    }
+
+    /// The PNG is the SVG drawn on the CPU over the board's ground: the board's colour where it
+    /// has one, pictures and words drawn, the size its scale asks for — and close, pixel for
+    /// pixel, to what `vellum-export`'s own CPU rasteriser makes of the same scene, which is a
+    /// second renderer written separately.
+    #[test]
+    fn an_exported_png_is_the_board_drawn_on_the_cpu_over_its_own_ground() {
+        let dir = scratch("export-png");
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        let blobs = vellum_store::BlobStore::open(dir.join("blobs")).unwrap();
+        let red = blobs.put(&solid_png(16, 12, RED)).unwrap().to_string();
+        let ground = vellum_doc::Color::rgb(0xF0, 0xE6, 0xD2);
+        let mut board = Board::new();
+        board.set_title("Pixels").unwrap();
+        board.set_background(vellum_doc::Background { color: Some(ground), ..board.background() }).unwrap();
+        // No frame, so the picture is the scene's bounds exactly: (-300, -150) to (300, 150).
+        board.add(NewItem::new(sticky_kind("", Some(BLUE)), Placement::new(-200.0, -50.0, 200.0, 200.0))).unwrap();
+        board.add(NewItem::new(ItemKind::Image { asset_id: red, crop: None }, Placement::new(200.0, -50.0, 200.0, 200.0))).unwrap();
+        board
+            .add(NewItem::new(
+                ItemKind::Text { text: StyledText::plain("Torque figures") },
+                Placement::new(0.0, 100.0, 600.0, 100.0),
+            ))
+            .unwrap();
+        let mut db = BoardDb::open(dir.join("boards").join("pixels.vellum")).unwrap();
+        db.save(&board).unwrap();
+        db.close().unwrap();
+
+        // The independent renderer's picture, with the bundled font so it can draw the words too.
+        let scene = desktop_scene(&dir, "pixels", true);
+        let request = vellum_export::RasterRequest::scene(&scene, 1.0)
+            .with_background(vellum_export::Color::rgba(ground.r, ground.g, ground.b, 255));
+        use vellum_export::Rasteriser as _;
+        let reference = vellum_export::CpuRasteriser.rasterise(&scene, &request).unwrap();
+
+        let sidecar = Sidecar::start(&dir);
+        let got = sidecar.get("/api/v1/boards/pixels/export?format=png&scale=1");
+        assert_eq!(got.status, 200, "{}", got.text());
+        assert_eq!(got.header("content-type").as_deref(), Some("image/png"));
+        let png = decoded(&got.body);
+        assert_eq!((png.width(), png.height()), (reference.width, reference.height));
+        let (left, top) = (scene.bounds.x, scene.bounds.y);
+        let at = |x: f64, y: f64| rgb(&png, x - left, y - top);
+
+        near(at(-290.0, 140.0), [ground.r, ground.g, ground.b], 0, "the ground");
+        near(at(-280.0, -140.0), [BLUE.r, BLUE.g, BLUE.b], 1, "the sticky");
+        near(at(200.0, -50.0), [RED[0], RED[1], RED[2]], 1, "the picture");
+        // The words were drawn: dark pixels where the text item is, none above it.
+        let dark = |x0: f64, x1: f64, y0: f64, y1: f64| {
+            let mut count = 0;
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    if at(x, y).iter().all(|channel| *channel < 110) {
+                        count += 1;
+                    }
+                    x += 1.0;
+                }
+                y += 1.0;
+            }
+            count
+        };
+        assert!(dark(-290.0, 290.0, 55.0, 145.0) > 150, "no words were drawn");
+
+        // Against the second renderer. Above the words — the ground, the sticky's rounded box,
+        // the picture stretched into its box — the two agree to within a level.
+        let width = png.width() as usize;
+        let theirs = |x: usize, y: usize| {
+            let index = (y * width + x) * 4;
+            [reference.rgba[index], reference.rgba[index + 1], reference.rgba[index + 2]]
+        };
+        let ours = |x: usize, y: usize| {
+            let pixel = png.pixels()[y * width + x];
+            [pixel.red(), pixel.green(), pixel.blue()]
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let words_from = (50.0 - top) as usize;
+        let (mut total, mut count) = (0u64, 0u64);
+        for y in 0..words_from {
+            for x in 0..width {
+                let (a, b) = (ours(x, y), theirs(x, y));
+                total += a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(b))).sum::<u64>();
+                count += 3;
+            }
+        }
+        let mean = total as f64 / count as f64;
+        assert!(mean < 0.5, "above the words the PNG is {mean:.2} levels a channel from vellum-export's");
+        // The words: the same ink in the same place. Not the same pixels — that renderer sets each
+        // glyph at its own advance with no kerning, and says so — so the ink's extent, top to
+        // bottom exactly and left to right within what kerning moves.
+        let ink = |pixel: &dyn Fn(usize, usize) -> [u8; 3]| {
+            let mut extent: Option<(usize, usize, usize, usize)> = None;
+            for y in words_from..png.height() as usize {
+                for x in 0..width {
+                    if pixel(x, y).iter().all(|channel| *channel < 110) {
+                        let (l, t, r, b) = extent.unwrap_or((x, y, x, y));
+                        extent = Some((l.min(x), t.min(y), r.max(x), b.max(y)));
+                    }
+                }
+            }
+            extent.expect("ink in the words' box")
+        };
+        let (mine, second) = (ink(&ours), ink(&theirs));
+        let close = |a: usize, b: usize, slack: usize| a.abs_diff(b) <= slack;
+        assert!(
+            close(mine.0, second.0, 1) && close(mine.1, second.1, 1) && close(mine.3, second.3, 1)
+                && close(mine.2, second.2, 12),
+            "the words' ink (left, top, right, bottom): resvg {mine:?}, vellum-export {second:?}"
+        );
+
+        // The scale is pixels a board unit, and the default is two.
+        let twice = decoded(&sidecar.get("/api/v1/boards/pixels/export?format=png").body);
+        assert_eq!((twice.width(), twice.height()), (reference.width * 2, reference.height * 2));
+        let half = decoded(&sidecar.get("/api/v1/boards/pixels/export?format=png&scale=0.5").body);
+        assert_eq!((half.width(), half.height()), (reference.width / 2, reference.height / 2));
+    }
 }

@@ -184,9 +184,9 @@ const INCOMPLETE: &str = "that blob did not arrive\n";
 /// has to get right — that this path is under `/api/v1/` and therefore behind `needs_token`
 /// — is asserted in the same file that spells it.
 ///
-/// No validation here beyond "not empty". Parsing the segment as a [`Hash`] is the traversal
-/// defence and it is total, exactly as on the GET route: 64 hex characters decode or they do
-/// not, and no spelling of `..` or `/` survives that.
+/// No validation here beyond "not empty". Parsing the segment as a [`Hash`](struct@Hash) is the
+/// traversal defence and it is total, exactly as on the GET route: 64 hex characters decode or
+/// they do not, and no spelling of `..` or `/` survives that.
 pub(crate) fn upload_target(path: &str) -> Option<&str> {
     let hash = path.strip_prefix(PATH_PREFIX)?;
     (!hash.is_empty()).then_some(hash)

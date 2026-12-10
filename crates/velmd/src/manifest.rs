@@ -141,7 +141,7 @@ pub fn hash_file(path: &Path) -> anyhow::Result<(u64, String)> {
     Ok((total, hasher.finalize().to_hex().to_string()))
 }
 
-/// Read a manifest written by [`write`].
+/// Read a manifest written by [`write`](fn@write).
 pub fn read(path: &Path) -> anyhow::Result<Manifest> {
     let bytes = std::fs::read(path)
         .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;

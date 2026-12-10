@@ -163,7 +163,7 @@ impl BlobStore {
     ///
     /// This is the entry point for anything that is not already a `Vec`: an image
     /// being extracted from a `.rtb` archive, a file being dropped onto the canvas,
-    /// a decoded video frame sequence. Peak memory is [`STREAM_CHUNK`] regardless of
+    /// a decoded video frame sequence. Peak memory is `STREAM_CHUNK` regardless of
     /// the asset's size, which is the whole point — the reference `.rtb` is 109MB and
     /// [`BlobStore::put`] would make all of it resident to store a 5.6MB PNG from
     /// inside it.

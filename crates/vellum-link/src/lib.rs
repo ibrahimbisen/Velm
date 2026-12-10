@@ -1,11 +1,12 @@
 //! Link cards: what a URL is called, and what a page says about itself.
 //!
-//! ```no_run
-//! # fn main() -> Result<(), vellum_link::LinkError> {
+//! ```
 //! // Offline, instant, no network: enough to draw a card.
 //! assert_eq!(vellum_link::provider_for("https://youtu.be/abc").as_deref(), Some("YouTube"));
 //!
-//! // And the richer version, which needs one HTTP request.
+//! // And the richer version, which needs one HTTP request (the `net` feature, on by default).
+//! # #[cfg(feature = "net")]
+//! # fn richer() -> Result<(), vellum_link::LinkError> {
 //! let card = vellum_link::fetch("https://example.com")?;
 //! # let _ = card;
 //! # Ok(())
@@ -17,8 +18,8 @@
 //! Three quarters of this crate is **pure**: [`provider`] names a site from its host, and
 //! [`meta`] reads OpenGraph, Twitter cards and oEmbed out of HTML that is handed to it. Both
 //! are tested against string literals, offline, with no fixtures to keep fresh and no flake.
-//! [`fetch`] is the thin remainder that actually goes to the network, and it is the only place
-//! in the whole workspace that does.
+//! [`fetch`](mod@fetch) is the thin remainder that actually goes to the network, and it is the
+//! only place in the whole workspace that does.
 //!
 //! That is not tidiness for its own sake. A card has to be drawable **before** any request
 //! finishes — a pasted link shows its site and its URL on the very next frame — so the offline
@@ -33,6 +34,10 @@
 //! crate produces a *card* — a poster frame, a title, a provider — and clicking it opens the
 //! page in the browser the user already has. `ItemKind::Embed` still stores the provider's
 //! iframe markup, so nothing is lost if that decision is ever revisited.
+
+// Without `net` (the tab's build) `fetch` is configured out, so the links to it above and in
+// `meta` have nothing to point at in that build's docs.
+#![cfg_attr(not(feature = "net"), allow(rustdoc::broken_intra_doc_links))]
 
 #[cfg(feature = "net")]
 pub mod fetch;

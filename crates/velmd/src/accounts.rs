@@ -21,7 +21,7 @@
 //! and nothing here can refuse one. Breaking that breaks sync on the user's own Mac, which is
 //! the one machine holding the originals of ~45 boards that cannot be re-imported.
 //!
-//! The two are checked in one place — see [`request_identity`] and the note in `serve.rs`'s
+//! The two are checked in one place — see [`identity`] and the note in `serve.rs`'s
 //! `authorised` — so "a token OR a session" is stated once rather than in five handlers.
 //!
 //! # 🛑 RULE ZERO — this file writes one file and can destroy nothing
@@ -1326,7 +1326,7 @@ impl Accounts {
 
     /// The founding account — the first one ever created here.
     ///
-    /// Every board with no ownership record belongs to them; see [`Accounts::may_see`].
+    /// Every board with no ownership record belongs to them; see [`may_see`].
     pub fn founder(&self) -> Option<&str> {
         self.founder.as_deref()
     }
@@ -2022,7 +2022,7 @@ impl Accounts {
     /// `serve.rs` adding one arm is a smaller change than discovering these three rules later:
     ///
     /// - **Removing an account never removes a board.** Nothing here writes a board record;
-    ///   ownership reverts by derivation in [`Accounts::may_see`]. RULE ZERO, and it is
+    ///   ownership reverts by derivation in [`may_see`]. RULE ZERO, and it is
     ///   structural: this function is *incapable* of changing anything about a board.
     /// - **The founder cannot be removed.** Every board with no ownership record falls back to
     ///   them, so removing them would orphan ~45 boards in one request.
