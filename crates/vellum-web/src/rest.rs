@@ -105,21 +105,28 @@ pub fn hidden() -> bool {
 }
 
 fn page_hidden() -> bool {
-    web_sys::window().and_then(|window| window.document()).is_some_and(|document| document.hidden())
+    web_sys::window()
+        .and_then(|window| window.document())
+        .is_some_and(|document| document.hidden())
 }
 
 /// Called when whether the board can be seen may have changed: [`crate::set_paused`], the
 /// page's `visibilitychange`, and once when the board has booted. A hidden board starts its
-/// two timers; a board that can be seen again is drawn at once, which wakes it.
+/// two timers, counted from when it was first hidden (hearing so again restarts nothing); a
+/// board that can be seen again is drawn at once, which wakes it.
 pub fn follow() {
-    cancel();
     if hidden() {
-        arm();
+        if TIMERS.with(|timers| timers.borrow().is_empty()) {
+            arm();
+        }
         return;
     }
+    cancel();
     crate::VIEWER.with(|slot| {
         if let Some(viewer) = slot.borrow().as_ref()
-            && viewer.try_borrow().is_ok_and(|viewer| viewer.rest != Rest::Awake)
+            && viewer
+                .try_borrow()
+                .is_ok_and(|viewer| viewer.rest != Rest::Awake)
         {
             crate::draw_now(viewer);
         }
@@ -142,6 +149,9 @@ pub fn attach() {
         // For the life of the page, which is the board's.
         handler.forget();
     }
+    // Timers started while the board was still booting found no board to rest: hidden, it
+    // counts from now.
+    cancel();
     follow();
 }
 
@@ -154,7 +164,9 @@ fn arm() {
 
 /// One timer: `level` in `after` milliseconds, unless [`cancel`]led first.
 fn at(level: Rest, after: i32) {
-    let Some(window) = web_sys::window() else { return };
+    let Some(window) = web_sys::window() else {
+        return;
+    };
     let fire = Closure::<dyn FnMut()>::once(move || settle(level));
     if let Ok(timer) = window
         .set_timeout_with_callback_and_timeout_and_arguments_0(fire.as_ref().unchecked_ref(), after)
@@ -190,8 +202,12 @@ fn settle(level: Rest) {
         return;
     }
     let settled = crate::VIEWER.with(|slot| {
-        let Some(viewer) = slot.borrow().as_ref().map(std::rc::Rc::clone) else { return true };
-        let Ok(mut viewer) = viewer.try_borrow_mut() else { return false };
+        let Some(viewer) = slot.borrow().as_ref().map(std::rc::Rc::clone) else {
+            return true;
+        };
+        let Ok(mut viewer) = viewer.try_borrow_mut() else {
+            return false;
+        };
         viewer.rest_to(level);
         true
     });
@@ -260,11 +276,19 @@ impl crate::Viewer {
             let (width, height) = crate::size_of(&canvas, &window);
             self.config.width = width;
             self.config.height = height;
-            self.camera.set_viewport(vellum_scene::ScreenSize::new(f64::from(width), f64::from(height)));
+            self.camera.set_viewport(vellum_scene::ScreenSize::new(
+                f64::from(width),
+                f64::from(height),
+            ));
         }
         self.surface.configure(&self.device, &self.config);
         self.msaa.destroy();
-        self.msaa = crate::Msaa::new(&self.device, self.config.format, self.config.width, self.config.height);
+        self.msaa = crate::Msaa::new(
+            &self.device,
+            self.config.format,
+            self.config.width,
+            self.config.height,
+        );
         log::info!("velm: shown again, so awake");
     }
 }
@@ -283,7 +307,9 @@ pub fn gpu_report() -> String {
             return r#"{"rest":"busy"}"#.to_owned();
         };
         let canvas = crate::CANVAS.with(|slot| {
-            slot.borrow().as_ref().map(|canvas| (canvas.width(), canvas.height()))
+            slot.borrow()
+                .as_ref()
+                .map(|canvas| (canvas.width(), canvas.height()))
         });
         let atlas = viewer.renderer.atlas();
         let textures = viewer.renderer.textures();
