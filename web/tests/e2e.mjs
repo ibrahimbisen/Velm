@@ -129,7 +129,12 @@ async function step(name, run) {
     console.log(`ok   ${name} (${Date.now() - began} ms)`);
   } catch (error) {
     failures += 1;
-    console.log(`FAIL ${name}\n     ${error && error.stack ? error.stack.split('\n').slice(0, 3).join('\n     ') : error}`);
+    // The whole message, which may run over several lines (a step that collects its problems),
+    // then where it was thrown.
+    const lines = error instanceof Error
+      ? [`Error: ${error.message}`.split('\n'), (error.stack || '').split('\n').filter((line) => /^\s+at /.test(line)).slice(0, 2)].flat()
+      : [String(error)];
+    console.log(`FAIL ${name}\n     ${lines.join('\n     ')}`);
     throw error;
   }
 }
@@ -1818,13 +1823,20 @@ async function exportRun(cdp) {
     return r && r !== 'null' && r !== 'busy' ? JSON.parse(r) : null;`);
   /** Arms `tool`, clicks at (x, y) on bare board, and answers the new widget's reading. */
   const place = async (tool, x, y) => {
+    // The board says ready once it has drawn; `tools.js` turns editing on after that, and until
+    // it has, the viewer ignores an armed tool and a click places nothing.
+    await until('editing on', async () => (await edits()).editing === true);
     await onCanvas(x, y);
     check(await ask(`return m.set_tool(${JSON.stringify(tool)});`), `the ${tool} tool would not arm`);
     const before = (await edits()).items;
     await click(x, y);
+    let seen = null;
     await until(`the ${tool}, placed and selected`, async () => {
-      const now = await edits();
-      return now.items === before + 1 && now.selected === 1;
+      seen = await edits();
+      return seen.items === before + 1 && seen.selected === 1;
+    }).catch(async (error) => {
+      await screenshot(page, `export-place-${tool}`).catch(() => {});
+      throw new Error(`${error.message}; ${before} item(s) before the click, then ${JSON.stringify(seen)}`);
     });
     return until(`the ${tool} to describe`, async () => {
       const d = await describe();
@@ -1932,8 +1944,8 @@ async function exportRun(cdp) {
     // a PDF needs, with no drag. Auto-fitted, so an SVG's sizes depend on the faces.
     const html = miroClipboard('-1234567890123456789', [
       miroWidget('frame', 0, { _position: { offsetPx: { x: 0, y: 0 }, schema: 'canvasOffsetPx' }, width: 900, height: 600, text: 'Plan' }),
-      miroSticky(1, 60, 60, stickies[0], 0),
-      miroSticky(2, 400, 60, stickies[1], 0),
+      miroSticky(1, 180, 200, stickies[0], 0),
+      miroSticky(2, 480, 200, stickies[1], 0),
     ]);
     const made = await api('POST', `/api/v1/import?title=${encodeURIComponent('Export scripts')}`, html, 'text/html; charset=utf-8');
     check(made && made.id && made.items === 3, `the import made ${JSON.stringify(made)}`);
@@ -1969,69 +1981,98 @@ async function exportRun(cdp) {
     await edit(kanban, { op: 'rename_column', column: lane.id, title: 'قيد التنفيذ' });
     await edit(kanban, { op: 'rename_card', card: lane.cards[0].id, label: `🍎 ${japanese[2]} ส้ม` });
     // Off them all, until nothing is selected; then every edit on the server.
-    await onCanvas(640, 760);
+    await onCanvas(640, 690);
     await until('nothing selected', async () => {
       if ((await edits()).selected === 0) return true;
-      await click(640, 760);
+      await click(640, 690);
       return false;
     }, { every: 300 });
     await until('every edit on the server', async () => (await run(page, `return velmReports.push();`)) === 'clean', { timeout: 20000 });
     board = made;
   });
 
-  await step('export: the FIRST PNG of a tab that never showed the words fetches every face first: no NO GLYPH in any tile, and the pixels of a second export', async () => {
+  /**
+   * Every problem a step finds, said together: a build without the fix (`--dist` of one) fails
+   * on what the file shows (NO GLYPHs, pixels, `?`) as well as on what it says of itself.
+   */
+  const problems = () => {
+    const found = [];
+    return {
+      expect: (ok, message) => { if (!ok) found.push(message); },
+      end: () => { if (found.length) throw new Error(found.join('\n')); },
+    };
+  };
+  /** A step the next ones do not need: its failure is counted, and the run goes on. */
+  const independent = (name, run) => step(name, run).catch(() => {});
+
+  await independent('export: the FIRST PNG of a tab that never showed the words fetches every face first: no NO GLYPH in any tile, and the pixels of a second export', async () => {
     if (!board) return;
+    const { expect, end } = problems();
     await openFar(board.id);
     const first = await exportPng('export-fonts-first');
     console.log(`     first export: ${JSON.stringify(first.sum)}; words: ${JSON.stringify(first.glyphs)}`);
-    check(first.glyphs && first.glyphs.checked === true, `this build's export does not look at its words first: ${JSON.stringify(first.glyphs)}`);
-    check(first.glyphs.waited === true, `the export did not wait for any face: ${JSON.stringify(first.glyphs)}`);
     for (const kind of ['table', 'chart', 'mindmap', 'kanban']) {
-      check(first.sum[kind].labels > 0, `the export laid out no ${kind} words: ${JSON.stringify(first.sum)}`);
-      check(first.sum[kind].missing === 0, `the first export's ${kind} measured a NO GLYPH: ${JSON.stringify(first.sum)}`);
+      expect(first.sum[kind].labels > 0, `the export laid out no ${kind} words: ${JSON.stringify(first.sum[kind])}`);
+      expect(first.sum[kind].missing === 0, `the first export's ${kind} measured ${first.sum[kind].missing} NO GLYPH(s)`);
     }
-    check(first.sum.blocks > 0 && first.sum.missing === 0, `a block the first export drew holds a NO GLYPH: ${JSON.stringify(first.sum)}`);
-    check(first.glyphs.boxes === '', `the export says these would be boxes: ${JSON.stringify(first.glyphs)}`);
+    expect(first.sum.blocks > 0, 'the first export drew no block');
+    expect(first.sum.missing === 0, `the first export drew ${first.sum.missing} NO GLYPH(s) in its blocks`);
+    const glyphs = first.glyphs || {};
+    expect(glyphs.checked === true, `this build's export does not look at its words first: ${JSON.stringify(first.glyphs)}`);
+    expect(glyphs.waited === true, `the export did not wait for any face: ${JSON.stringify(first.glyphs)}`);
+    expect(glyphs.boxes === '', `the export says these are boxes: ${JSON.stringify(first.glyphs)}`);
 
-    // Every script's face, fetched by the export alone: nothing was ever on screen here.
+    // Every script's face, fetched before the export drew: nothing was ever on screen here.
     const facesFor = async (chars) =>
       new Set((await api('GET', `/api/v1/fonts?chars=${encodeURIComponent(chars)}`)).faces.map((face) => face.id));
     const loaded = new Set((await fonts()).loaded.map((face) => face.id));
     for (const [script, chars] of [['Arabic', arabic], ['Japanese', japanese.join('')], ['Thai', thai], ['emoji', '🍎']]) {
       const ids = await facesFor(chars);
-      check(ids.size > 0, `velmd lists no face for ${script} here`);
-      check([...ids].some((id) => loaded.has(id)), `no ${script} face was fetched by the export: ${JSON.stringify((await fonts()).loaded)}`);
+      expect(ids.size > 0, `velmd lists no face for ${script} here`);
+      expect([...ids].some((id) => loaded.has(id)), `no ${script} face had been fetched when the export finished`);
     }
 
     const second = await exportPng('export-fonts-second');
     console.log(`     second export: ${JSON.stringify(second.sum)}`);
     const [one, two] = [first.picture, second.picture];
-    check(one.width === two.width && one.height === two.height, `the two pictures differ in size: ${one.width}×${one.height}, ${two.width}×${two.height}`);
-    let changed = 0;
-    for (let y = 0; y < two.height; y += 1) {
-      for (let x = 0; x < two.width; x += 1) {
-        const [a, b] = [one.pixel(x, y), two.pixel(x, y)];
-        if (Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2])) > 40) changed += 1;
+    if (one.width === two.width && one.height === two.height) {
+      // Changed: more than 40 of 255 apart in a channel. Any: apart at all, which is said too.
+      let changed = 0;
+      let any = 0;
+      for (let y = 0; y < two.height; y += 1) {
+        for (let x = 0; x < two.width; x += 1) {
+          const [a, b] = [one.pixel(x, y), two.pixel(x, y)];
+          const apart = Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+          if (apart > 0) any += 1;
+          if (apart > 40) changed += 1;
+        }
       }
+      console.log(`     ${two.width}×${two.height}; ${changed} pixels changed from the first export (${any} differ at all)`);
+      expect(changed === 0, `the first export is not the picture a tab with every face draws (${changed} pixels changed)`);
+    } else {
+      expect(false, `the two pictures differ in size: ${one.width}×${one.height}, ${two.width}×${two.height}`);
     }
-    console.log(`     ${two.width}×${two.height}; ${changed} pixels changed from the first export`);
-    check(changed === 0, `the first export is not the picture a tab with every face draws (${changed} pixels changed)`);
+    end();
   });
 
-  await step('export: the first SVG and the first PDF of a fresh tab are byte for byte those of a tab that showed every word, and the PDF draws no box', async () => {
+  await independent('export: the first SVG and the first PDF of a fresh tab are byte for byte those of a tab that showed every word, and the PDF draws no box', async () => {
     if (!board) return;
+    const { expect, end } = problems();
     await openFar(board.id);
     const svgFirst = await exportVector('svg');
-    check(svgFirst.glyphs && svgFirst.glyphs.checked === true && svgFirst.glyphs.boxes === '', `the SVG's words: ${JSON.stringify(svgFirst.glyphs)}`);
     await openFar(board.id);
     const pdfFirst = await exportVector('pdf');
-    check(pdfFirst.glyphs && pdfFirst.glyphs.checked === true && pdfFirst.glyphs.boxes === '', `the PDF's words: ${JSON.stringify(pdfFirst.glyphs)}`);
-    check(pdfFirst.report && pdfFirst.report.lines > 0, `the PDF drew no line itself: ${JSON.stringify(pdfFirst.report)}`);
-    check(pdfFirst.report.boxes === 0, `the PDF's own lines hold NO GLYPHs: ${JSON.stringify(pdfFirst.report)}`);
+    // Every sticky line holds a character no font the writer embeds has, so none may be set as
+    // text (where it comes out as `?` or `.notdef` boxes): the page streams show nothing.
     const text = pdfFirst.bytes.toString('latin1');
-    check((text.match(/\/Subtype \/Image/g) || []).length >= pdfFirst.report.lines, 'a pictured line is not in the file');
-    const shown = [...text.matchAll(/\(([^()]{0,400})\) Tj/g)].map((match) => match[1]);
-    check(!shown.some((words) => words.includes('?')), `the PDF writes a ? for a character: ${JSON.stringify(shown)}`);
+    const shows = (text.match(/\) Tj\b/g) || []).length;
+    expect(shows === 0, `the PDF sets ${shows} line(s) as text that its font cannot draw`);
+    expect(svgFirst.glyphs && svgFirst.glyphs.checked === true && svgFirst.glyphs.boxes === '', `the SVG's words: ${JSON.stringify(svgFirst.glyphs)}`);
+    expect(pdfFirst.glyphs && pdfFirst.glyphs.checked === true && pdfFirst.glyphs.boxes === '', `the PDF's words: ${JSON.stringify(pdfFirst.glyphs)}`);
+    const report = pdfFirst.report || {};
+    expect(report.lines > 0, `the PDF drew no line itself: ${JSON.stringify(pdfFirst.report)}`);
+    expect(report.boxes === 0, `the PDF's own lines hold NO GLYPHs: ${JSON.stringify(pdfFirst.report)}`);
+    expect((text.match(/\/Subtype \/Image/g) || []).length >= (report.lines || 1), 'a pictured line is not in the file');
 
     // The truth: the frame on screen, every face its words need fetched by the canvas itself.
     const truth = await open(board.id, '&zoom=0.5&cx=450&cy=300');
@@ -2043,21 +2084,24 @@ async function exportRun(cdp) {
     }, { timeout: 60000 });
     const svgTruth = await exportVector('svg');
     const pdfTruth = await exportVector('pdf');
-    check(svgTruth.glyphs.boxes === '' && pdfTruth.glyphs.boxes === '', 'the tab that showed the words has boxes');
+    expect(!svgTruth.glyphs || svgTruth.glyphs.boxes === '', `the tab that showed the words has boxes in its SVG: ${JSON.stringify(svgTruth.glyphs)}`);
+    expect(!pdfTruth.glyphs || pdfTruth.glyphs.boxes === '', `the tab that showed the words has boxes in its PDF: ${JSON.stringify(pdfTruth.glyphs)}`);
     const firstDiff = (a, b) => {
       for (let at = 0; at < Math.max(a.length, b.length); at += 1) if (a[at] !== b[at]) return at;
       return -1;
     };
     const svgAt = firstDiff(svgFirst.bytes, svgTruth.bytes);
-    check(svgAt === -1, `the first SVG is not the one a tab with the faces writes; first difference at byte ${svgAt}: `
+    expect(svgAt === -1, `the first SVG is not the one a tab with the faces writes; first difference at byte ${svgAt}: `
       + `${JSON.stringify(svgFirst.bytes.toString('utf8', Math.max(0, svgAt - 60), svgAt + 60))} vs ${JSON.stringify(svgTruth.bytes.toString('utf8', Math.max(0, svgAt - 60), svgAt + 60))}`);
     const pdfAt = firstDiff(pdfFirst.bytes, pdfTruth.bytes);
-    check(pdfAt === -1, `the first PDF is not the one a tab with the faces writes; first difference at byte ${pdfAt} of ${pdfFirst.bytes.length}/${pdfTruth.bytes.length}`);
-    console.log(`     SVG ${svgFirst.bytes.length} bytes, PDF ${pdfFirst.bytes.length} bytes with ${pdfFirst.report.lines} line(s) drawn as pictures`);
+    expect(pdfAt === -1, `the first PDF is not the one a tab with the faces writes; first difference at byte ${pdfAt} of ${pdfFirst.bytes.length}/${pdfTruth.bytes.length}`);
+    console.log(`     SVG ${svgFirst.bytes.length} bytes, PDF ${pdfFirst.bytes.length} bytes with ${report.lines} line(s) drawn as pictures and ${shows} set as text`);
+    end();
   });
 
-  await step('export: with every font request failing, as offline, the PNG is written and the toast names the boxed characters and why, in the error tone', async () => {
+  await independent('export: with every font request failing, as offline, the PNG is written and the toast names the boxed characters and why, in the error tone', async () => {
     if (!board) return;
+    const { expect, end } = problems();
     // Every request for a face fails as one made offline does.
     const failed = [];
     const listener = (message) => {
@@ -2070,6 +2114,8 @@ async function exportRun(cdp) {
     await page.cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/v1/fonts*', requestStage: 'Request' }] }, page.sessionId);
     try {
       await openFar(board.id);
+      // What the board says, as `say()` writes it: the line and its tone. (`?debug=1`, which
+      // `velmReports` needs, shows the raw line rather than the toast `status.js` makes of it.)
       await run(page, `
         window.__save = { names: [] };
         window.addEventListener('velm:save-file', (event) => {
@@ -2077,8 +2123,10 @@ async function exportRun(cdp) {
           event.preventDefault();
           event.detail.saving = Promise.resolve(true);
         });
-        const node = document.querySelector('.velm-state-toast');
-        if (node) node.hidden = true;
+        window.__said = [];
+        const line = document.getElementById('velm-status');
+        new MutationObserver(() => window.__said.push({ text: line.textContent, tone: line.dataset.velmTone || '' }))
+          .observe(line, { childList: true, characterData: true, subtree: true, attributes: true });
         window.velmExport.open({ scope: 'board' });
         return true;`);
       await until('the export dialog', () => run(page, `return Boolean(document.querySelector('dialog.velm-io-dialog[open] input[type=radio][value=png]'));`));
@@ -2086,25 +2134,38 @@ async function exportRun(cdp) {
         dialog.querySelector('input[type=radio][value=png]').click();
         dialog.querySelector('.velm-io-btn[data-kind=primary]').click();
         return true;`);
-      const waiting = await until('the dialog to say it is fetching fonts', () => run(page, `
-        const words = document.querySelector('dialog.velm-io-dialog[open] .velm-io-progress .velm-io-meta');
-        return words && /Fetching fonts/.test(words.textContent) ? words.textContent : false;`), { every: 50 });
+      // Watched until the dialog closes: what its progress line said while it was open.
+      let waiting = null;
+      await until('the dialog to close', async () => {
+        const seen = await run(page, `const dialog = document.querySelector('dialog.velm-io-dialog[open]');
+          if (!dialog) return { open: false };
+          const words = dialog.querySelector('.velm-io-progress .velm-io-meta');
+          return { open: true, words: words ? words.textContent : '' };`);
+        if (seen.open && !waiting && /Fetching fonts/.test(seen.words)) waiting = seen.words;
+        return !seen.open;
+      }, { timeout: 60000, every: 50 });
       console.log(`     the dialog: ${JSON.stringify(waiting)}`);
-      await until('the dialog to close', () => run(page, `return !document.querySelector('dialog.velm-io-dialog[open]');`), { timeout: 60000 });
-      const toast = await until('the toast', () => run(page, `const node = document.querySelector('.velm-state-toast');
-        return node && !node.hidden && node.dataset.tone ? { text: node.textContent, tone: node.dataset.tone } : false;`), { timeout: 20000 });
-      console.log(`     the toast (${toast.tone}): ${toast.text}`);
+      expect(waiting, 'the dialog never said it was fetching fonts');
+      let heard = [];
+      const toast = await until('the board to say what it exported', async () => {
+        heard = await run(page, `return window.__said;`);
+        return heard.find((said) => /^Exported /.test(said.text)) || false;
+      }, { timeout: 20000 }).catch((error) => {
+        throw new Error(`${error.message}; the board said ${JSON.stringify(heard)}`);
+      });
+      console.log(`     said (${toast.tone || 'plain'}): ${toast.text}`);
       const names = await run(page, `return window.__save.names;`);
-      check(names.length === 1 && /\.png$/.test(names[0]), `the PNG was not handed to be saved: ${JSON.stringify(names)}`);
-      check(toast.tone === 'error', `not said as a failure: ${JSON.stringify(toast)}`);
-      check(toast.text.startsWith(`Exported ${names[0]}.`), `the file's own sentence is missing: ${toast.text}`);
-      check(/show as empty boxes, because their fonts could not be fetched from the Velm server: /.test(toast.text), `the reason is not said: ${toast.text}`);
-      check(/[؀-ۿ]/.test(toast.text), `the Arabic is not named: ${toast.text}`);
-      check(failed.some((url) => url.includes('/api/v1/fonts?')), `no font request was made: ${JSON.stringify(failed)}`);
+      expect(names.length === 1 && /\.png$/.test(names[0]), `the PNG was not handed to be saved: ${JSON.stringify(names)}`);
+      expect(toast.tone === 'error', `not said as a failure: ${JSON.stringify(toast)}`);
+      expect(toast.text.startsWith(`Exported ${names[0]}.`), `the file's own sentence is missing: ${toast.text}`);
+      expect(/show as empty boxes, because their fonts could not be fetched from the Velm server: /.test(toast.text), `the boxes and their reason are not said: ${toast.text}`);
+      expect(/[\u0600-\u06ff]/.test(toast.text), `the Arabic is not named: ${toast.text}`);
+      expect(failed.some((url) => url.includes('/api/v1/fonts?')), `no font request was made: ${JSON.stringify(failed)}`);
     } finally {
       page.cdp.listeners.delete(listener);
       await page.cdp.send('Fetch.disable', {}, page.sessionId);
     }
+    end();
   });
 
   await stopVelmd(velmd.child);
@@ -2128,9 +2189,28 @@ async function main() {
       for (const line of page.network) console.log(`# network: ${line}`);
       if (page.exceptions.length || page.security.length) failures += 1;
     }
+    // Asked to close first, which ends its helpers with it; then waited for: its profile is
+    // removed next, and Chrome writes to it until it has gone.
+    await Promise.race([chrome.cdp.send('Browser.close').catch(() => {}), sleep(5000)]);
     chrome.cdp.close();
-    // Waited for: its profile is removed next, and Chrome writes to it until it has gone.
     await endChild(chrome.child);
+  }
+}
+
+/**
+ * Removes the run's folder. A helper of Chrome's (its network service) can still write into the
+ * profile for a moment after the browser has gone, and `rmSync`'s own retries need not walk the
+ * tree again, so each try here is a whole `rmSync`.
+ */
+async function removeTemp() {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      fs.rmSync(temp, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (tries >= 40) throw error;
+      await sleep(250);
+    }
   }
 }
 
@@ -2144,7 +2224,7 @@ try {
     for (const shot of shots) console.log(`# screenshot: ${shot}`);
   } else {
     try {
-      fs.rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      await removeTemp();
     } catch (error) {
       console.log(`# could not remove ${temp}: ${error.code || error.message}`);
     }
