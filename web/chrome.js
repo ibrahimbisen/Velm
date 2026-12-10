@@ -481,6 +481,26 @@ export function setBoardTitle(title) {
 }
 
 /**
+ * Whether a dialog owns the keyboard: the key comes from inside a `<dialog>` (Export…,
+ * History…, Import from Miro…), or one is open modally with the focus anywhere. Its keys are
+ * its own — Escape closes **it** — and nothing behind it may act on the board: before this,
+ * Escape on an Export dialog's button also left the board for the library, and Delete there
+ * deleted the selection under the dialog.
+ */
+function dialogOwnsKeys(event) {
+  const target = event && event.target;
+  if (target && typeof target.closest === 'function' && target.closest('dialog')) return true;
+  const doc = (target && target.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+  if (!doc) return false;
+  try {
+    return Boolean(doc.querySelector('dialog:modal'));
+  } catch {
+    // An engine without `:modal`: an open dialog is the nearest honest answer.
+    return Boolean(doc.querySelector('dialog[open]'));
+  }
+}
+
+/**
  * Whether the board has something for Escape to undo first: an open text caret, a selection,
  * a gesture in flight (a drag, a marquee, a placement), or a tool other than Select. Escape
  * unwinds those one press at a time (the board's own listeners do it) and only an idle board
@@ -946,6 +966,7 @@ export function mountChrome(mod, { canvas, boardId, boardTitle, token } = {}) {
     // it. Shift is deliberately not in the list — `+` is a shifted key on a US layout.
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (unwinding.has(event)) return;
+    if (dialogOwnsKeys(event)) return;
     // Another surface already took this key (`tools.js` closes its menu on Escape and marks
     // it), so it is not also ours.
     if (event.defaultPrevented) return;

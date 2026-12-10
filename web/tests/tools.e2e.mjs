@@ -657,9 +657,22 @@ async function run(page, base, board) {
     if ((await selected()) > 0) await escape();
     check((await selected()) === 0 && (await armed()) === 'eraser', 'Escape walked the ladder wrongly');
     const before = await items();
+    // The link-card fill (VF2's `velm_link_fill`) is background work, so it waits while a sweep
+    // holds the undo group — native's `busy_with_a_group` — and only then: an eraser that is
+    // armed and not sweeping holds nothing. A fill naming no card writes nothing, so it can ask.
+    const fill = () => ask(`return m.velm_link_fill(JSON.stringify([{ doc: '999999@1', url: 'https://example.com/' }]));`);
+    check((await fill()) === '', 'a fill waited for an eraser that is only armed');
     await onCanvas(580, 440);
-    await drag(page, [580, 440], [580, 560], { steps: 16 });
-    await until('the cut', async () => (await items()) === before + 1, { timeout: 4000 });
+    await hover(page, 580, 440);
+    await mouse(page, 'mousePressed', 580, 440, { buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 16; i++) {
+      await mouse(page, 'mouseMoved', 580, 440 + (120 * i) / 16, { buttons: 1 });
+      await sleep(12);
+    }
+    await until('the cut, mid-sweep', async () => (await items()) === before + 1, { timeout: 4000 });
+    check((await fill()) === 'busy', 'a fill ran inside the sweep, which would split it');
+    await mouse(page, 'mouseReleased', 580, 560, { buttons: 0, clickCount: 1 });
+    await until('the sweep closed', async () => (await fill()) === '', { timeout: 4000 });
     check((await armed()) === 'eraser', 'the eraser disarmed');
     await key(page, 'z', COMMAND);
     await until('the sweep undone in one step', async () => (await items()) === before, { timeout: 4000 });
@@ -1136,6 +1149,136 @@ async function run(page, base, board) {
     }
   });
 
+  await step('cursor: the arrow over items, a grip names its direction, a drag says what it does, the tool what a press makes', async () => {
+    const fresh = await (await fetch(`${base}api/v1/boards`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'Cursors',
+    })).json();
+    await navigate(page, `${base}index.html?board=${fresh.id}&debug=1&theme=light`);
+    await until('boot', () => ask(`const s = window.velmReports && velmReports.boot(); return Boolean(s) && s.state === 'ready';`), { timeout: 60000 });
+    await until('the palette', () => ask(`return Boolean(tool('Shape'));`));
+    await sleep(300);
+    const shape = () => ask(`return getComputedStyle(q('#canvas')).cursor;`);
+    const wears = (want, what) => until(`${what} (${want})`, async () => (await shape()) === want, { timeout: 2000 });
+    const at = async (x, y) => {
+      await hover(page, x - 1, y);
+      await hover(page, x, y);
+    };
+    await at(640, 400);
+    await wears('default', 'the arrow on an empty board');
+
+    // A sticky, placed, its words left; it stays the selection.
+    await key(page, 'n');
+    await wears('crosshair', 'a create tool armed');
+    await onCanvas(640, 400);
+    await click(page, 640, 400);
+    await settle();
+    if (await caretOpen()) {
+      await key(page, 'Escape');
+      await settle();
+    }
+    check((await selected()) === 1, 'the new sticky is not the selection');
+    const [cx, cy] = await centre(await bounds());
+    await at(cx, cy);
+    await wears('default', 'the arrow over an item, as on the desktop');
+
+    // Each grip names its direction; rotate is a hand.
+    const ratio = await ask(`return devicePixelRatio;`);
+    const grips = Object.fromEntries((await ask(`return m.velm_handle_points();`)).split(' ').map((entry) => {
+      const [name, x, y] = entry.split(':');
+      return [name, [Number(x) / ratio, Number(y) / ratio]];
+    }));
+    for (const [name, want] of [['Right', 'ew-resize'], ['Bottom', 'ns-resize'], ['TopLeft', 'nwse-resize'], ['TopRight', 'nesw-resize'], ['Rotate', 'grab']]) {
+      check(grips[name], `no ${name} grip in ${J(Object.keys(grips))}`);
+      await at(...grips[name]);
+      await wears(want, `the ${name} grip`);
+    }
+    // Held, a resize keeps its arrow rather than turning into the move it is made of.
+    await mouse(page, 'mousePressed', grips.Right[0], grips.Right[1], { buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 6; i++) await mouse(page, 'mouseMoved', grips.Right[0] + i * 5, grips.Right[1], { buttons: 1 });
+    await wears('ew-resize', 'a resize in flight');
+    await mouse(page, 'mouseReleased', grips.Right[0] + 30, grips.Right[1], { buttons: 0, clickCount: 1 });
+    await key(page, 'z', COMMAND);
+    await settle();
+
+    // A move says move while it is moving, and the arrow comes back with the button.
+    await mouse(page, 'mousePressed', cx, cy, { buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 6; i++) await mouse(page, 'mouseMoved', cx + i * 5, cy, { buttons: 1 });
+    await wears('move', 'a move in flight');
+    await mouse(page, 'mouseReleased', cx + 30, cy, { buttons: 0, clickCount: 1 });
+    await wears('default', 'the arrow after the move');
+    await key(page, 'z', COMMAND);
+    await settle();
+
+    // A marquee from empty board is a crosshair.
+    await onCanvas(200, 600);
+    await mouse(page, 'mousePressed', 200, 600, { buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 6; i++) await mouse(page, 'mouseMoved', 200 + i * 8, 600 - i * 8, { buttons: 1 });
+    await wears('crosshair', 'a marquee in flight');
+    await mouse(page, 'mouseReleased', 248, 552, { buttons: 0, clickCount: 1 });
+
+    // Hand: an open hand, and a closed one while the board is held.
+    await key(page, 'h');
+    await at(200, 600);
+    await wears('grab', 'the Hand armed');
+    await mouse(page, 'mousePressed', 200, 600, { buttons: 1, clickCount: 1 });
+    for (let i = 1; i <= 6; i++) await mouse(page, 'mouseMoved', 200 + i * 6, 600, { buttons: 1 });
+    await wears('grabbing', 'a pan in flight');
+    await mouse(page, 'mouseReleased', 236, 600, { buttons: 0, clickCount: 1 });
+    await wears('grab', 'the Hand after the pan');
+    await key(page, 'v');
+    await wears('default', 'Select armed again');
+
+    // A table's interior rule is a grip of its own: it says which way it resizes.
+    const t = await placeWidget('Table', 700, 300);
+    await at(t.left + t.w / 3, t.top + 20);
+    await wears('col-resize', 'a column rule under the pointer');
+    await at(t.left + t.w * 0.15, t.top + 33.68);
+    await wears('row-resize', 'a row rule under the pointer');
+    await at(t.left + t.w * 0.5, t.top + 50);
+    await wears('default', 'the arrow inside a cell');
+    await idle();
+  });
+
+  await step('a dialog owns the keyboard: Escape closes Export without leaving the board; Delete and tool letters there do nothing', async () => {
+    await idle();
+    const where = () => ask(`return location.pathname + location.search;`);
+    const at = await where();
+    const dialogs = () => ask(`return qa('dialog[open]').length;`);
+    const openExport = async () => {
+      const name = await ask(`return box(q('.velm-chrome-name'));`);
+      check(name, 'no board title');
+      await click(page, name.cx, name.cy);
+      const row = await until('the Board menu', () => ask(`return box(qa('.velm-chrome-menu-row').find((r) => r.textContent.includes('Export')));`));
+      await click(page, row.cx, row.cy);
+      await until('the Export dialog', async () => (await dialogs()) === 1);
+      // A button in the dialog has the focus, as after a Tab — the case that leaked.
+      check(await ask(`const b = qa('dialog[open] button').find((n) => n.textContent === 'Cancel'); b.focus(); return document.activeElement === b;`), 'Cancel would not take focus');
+    };
+    // An idle board: Escape is the dialog's, not chrome.js's way back to the library.
+    await openExport();
+    await key(page, 'Escape');
+    await until('the dialog closed', async () => (await dialogs()) === 0);
+    await sleep(300);
+    check((await where()) === at, `Escape on the dialog left the board for ${await where()}`);
+    // With a selection: Delete and a tool letter in the dialog reach nothing behind it.
+    await key(page, 'a', COMMAND);
+    await until('everything selected', async () => (await selected()) > 0);
+    const count = await items();
+    const chosen = await selected();
+    await openExport();
+    await key(page, 'Delete');
+    await key(page, 'n');
+    await sleep(200);
+    check((await items()) === count && (await selected()) === chosen, 'Delete in the dialog deleted the selection under it');
+    check((await armed()) === 'select', 'a letter typed in the dialog armed a tool');
+    await key(page, 'Escape');
+    await until('the dialog closed', async () => (await dialogs()) === 0);
+    check((await selected()) === chosen, 'the Escape that closed the dialog also dropped the selection');
+    await idle();
+  });
+
   // ── dark ───────────────────────────────────────────────────────────────────
   await step('dark: every picker, the More list and the canvas menu open in the dark theme', async () => {
     await navigate(page, `${base}index.html?board=${board}&debug=1&theme=dark`);
@@ -1155,6 +1298,32 @@ async function run(page, base, board) {
     await until('the menu', menuShown);
     await screenshot(page, 'dark-canvas-menu');
     await key(page, 'Escape');
+  });
+
+  await step('dark: a mind map\'s branches and words, Miro\'s near-black, are lifted until they read on the dark canvas', async () => {
+    const fresh = await (await fetch(`${base}api/v1/boards`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'Dark widgets',
+    })).json();
+    await navigate(page, `${base}index.html?board=${fresh.id}&debug=1&theme=dark`);
+    await until('boot', () => ask(`const s = window.velmReports && velmReports.boot(); return Boolean(s) && s.state === 'ready';`), { timeout: 60000 });
+    await until('the palette', () => ask(`return Boolean(tool('Shape'));`));
+    await sleep(300);
+    const map = await placeWidget('Mind map', 640, 400);
+    await escape();
+    await sleep(300);
+    const clip = { x: map.left, y: map.top, width: map.w, height: map.h, scale: 1 };
+    const { data } = await page.cdp.send('Page.captureScreenshot', { format: 'png', clip }, page.sessionId);
+    const { pixels, channels } = await decode(new Blob([Buffer.from(data, 'base64')]));
+    // Light ink on the dark ground. Unlifted, the branches and words are #1A1D1F on #1A1A1A
+    // and nothing in the box is brighter than the grid's dots.
+    let light = 0;
+    for (let i = 0; i < pixels.length; i += channels) {
+      if (0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2] > 140) light += 1;
+    }
+    await screenshot(page, 'dark-mindmap');
+    check(light > 400, `only ${light} light pixels in the mind map: its ink is not legible on the dark canvas`);
   });
 }
 

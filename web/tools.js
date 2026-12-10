@@ -93,6 +93,10 @@ const STYLE_ID = 'velm-tools-style';
 
 /// The gap between a floating surface and whatever it is keeping clear of.
 const GAP = 8;
+/// How far a floating surface keeps from a grip's centre, in CSS pixels: the grip's drawn
+/// half-size and its press reach (`handle::HANDLE_SIZE / 2 + GRAB_SLOP`, nine device pixels)
+/// at any density of one or more, with a pixel to spare.
+const GRIP_CLEARANCE = 12;
 /// How far a finger may travel before a long press stops being a long press.
 const PRESS_SLOP = 8;
 /// How long a finger has to rest before it means "right-click". Matches the platform
@@ -381,6 +385,26 @@ const SNAP_KEY = 'velm.snapping';
 /// ⌘ on a Mac and Ctrl elsewhere: the modifier that suspends snapping for the length of a
 /// drag. The desktop reads the platform's *super* key, which off a Mac is the Windows key —
 /// one a browser page cannot hold down, because the system takes it — so Ctrl stands in.
+/**
+ * Whether a dialog owns the keyboard: the key comes from inside a `<dialog>` (Export…,
+ * History…, Import from Miro…), or one is open modally with the focus anywhere. Its keys are
+ * its own — Escape closes **it** — and nothing behind it may act on the board: before this,
+ * Escape on an Export dialog's button also left the board for the library, and Delete there
+ * deleted the selection under the dialog.
+ */
+function dialogOwnsKeys(event) {
+  const target = event && event.target;
+  if (target && typeof target.closest === 'function' && target.closest('dialog')) return true;
+  const doc = (target && target.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+  if (!doc) return false;
+  try {
+    return Boolean(doc.querySelector('dialog:modal'));
+  } catch {
+    // An engine without `:modal`: an open dialog is the nearest honest answer.
+    return Boolean(doc.querySelector('dialog[open]'));
+  }
+}
+
 const IS_MAC = typeof navigator !== 'undefined'
   && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
 
@@ -2204,6 +2228,22 @@ export function mountTools(
    * `bounds` is in **client CSS pixels** — see [`screenRect`], which is where a world-space
    * box from the summary is converted.
    */
+  /** The rotate grip's centre in client CSS pixels, when the selection offers one. */
+  function rotateGrip() {
+    if (!can('velm_handle_points')) return null;
+    let points = '';
+    try {
+      points = invoke('velm_handle_points');
+    } catch (error) {
+      return null;
+    }
+    const entry = String(points || '').split(' ').find((p) => p.startsWith('Rotate:'));
+    if (!entry) return null;
+    const [, x, y] = entry.split(':').map(Number);
+    const ratio = win.devicePixelRatio || 1;
+    return Number.isFinite(x) && Number.isFinite(y) ? { x: x / ratio, y: y / ratio } : null;
+  }
+
   function placeBar(bounds) {
     // Measured live, every frame the bar is up, rather than cached at the rebuild. The
     // `getBoundingClientRect` reads cost microseconds and they all happen *before* any style
@@ -2244,7 +2284,18 @@ export function mountTools(
     // placement bug this whole function exists to prevent, arriving through the other branch.
     // Overlapping the selection a little is the right side of that trade: a bar that covers
     // part of what it belongs to can still be pressed, and one behind the chrome cannot.
-    const wantY = bounds.top - GAP - h;
+    //
+    // ⚠ **Clear of the rotate grip as well.** It stands above the middle of the box's top edge
+    // — exactly where a bar centred above the selection lands — and a grip behind a bar can
+    // be neither seen nor pressed: measured in Chrome 158, the pointer over the rotate grip of
+    // a selected sticky was over the bar, so nothing on the board could be turned by hand.
+    // The grip's place is asked of the module (`velm_handle_points`), never re-derived here.
+    let ceiling = bounds.top - GAP;
+    const rotate = rotateGrip();
+    if (rotate && rotate.x > bounds.left - w && rotate.x < bounds.right + w) {
+      ceiling = Math.min(ceiling, rotate.y - GRIP_CLEARANCE);
+    }
+    const wantY = ceiling - h;
     const below = Math.min(bounds.bottom + GAP, Math.max(top, vh - h - GAP));
     const y = wantY >= top ? wantY : Math.max(top, below);
 
@@ -2502,6 +2553,7 @@ export function mountTools(
       return;
     }
     if (!can('set_tool')) return;
+    if (dialogOwnsKeys(event)) return;
     // ⌘/⌃/⌥ chords belong to the browser and to whatever binds them later; a bare letter is
     // a different binding, exactly as the desktop's bare `V`, `N` and `T` are.
     if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -2609,6 +2661,7 @@ export function mountTools(
    */
   const onBoardKey = (event) => {
     if (event.defaultPrevented || state.menuOpen) return;
+    if (dialogOwnsKeys(event)) return;
     const target = event.target;
     const typing = Boolean(target) && (target.isContentEditable
       || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ''));
@@ -2666,6 +2719,34 @@ export function mountTools(
     modifiers.command = Boolean(IS_MAC ? event.metaKey : event.ctrlKey);
     modifiers.alt = Boolean(event.altKey);
   };
+  // ⚠ **The pointer's shape, worn by the canvas** — `velm_cursor`, the desktop's
+  // `cursor_icon`: a grip names its direction, a drag says what it is doing, the armed tool
+  // says what a press will make, and hovering an item keeps the arrow. Asked in the frame
+  // after anything that can change it (the pointer, a key, the armed tool), so the gesture the
+  // canvas's own listeners started is already in the answer — and every quarter second
+  // regardless, since an undo or a collaborator can put a grip under a pointer that never
+  // moved. Written only when it changes: a style write is a style recalculation.
+  const cursor = { dirty: true, shown: '', frames: 0 };
+  const markCursor = () => {
+    cursor.dirty = true;
+  };
+  const wearCursor = () => {
+    if (!can('velm_cursor')) return;
+    cursor.frames += 1;
+    if (!cursor.dirty && cursor.frames < 15) return;
+    cursor.dirty = false;
+    cursor.frames = 0;
+    let shape = '';
+    try {
+      shape = invoke('velm_cursor');
+    } catch (error) {
+      shape = '';
+    }
+    // `""` is the module saying a frame held the board: keep what is shown.
+    if (typeof shape !== 'string' || !shape || shape === cursor.shown) return;
+    cursor.shown = shape;
+    canvas.style.cursor = shape;
+  };
   const onPointerState = (event) => {
     pointerAt.x = event.clientX;
     pointerAt.y = event.clientY;
@@ -2675,11 +2756,13 @@ export function mountTools(
     pointerAt.over = event.pointerType !== 'touch' && event.target === canvas;
     readModifiers(event);
     reportPointer();
+    markCursor();
   };
   const onPointerOut = (event) => {
     if (event.relatedTarget) return;
     pointerAt.over = false;
     reportPointer();
+    markCursor();
   };
   const onModifierKey = (event) => {
     if (!/^(Shift|Meta|Control|Alt)$/.test(event.key || '')) return;
@@ -2704,6 +2787,8 @@ export function mountTools(
   win.addEventListener('pointerout', onPointerOut, true);
   win.addEventListener('keydown', onModifierKey, true);
   win.addEventListener('keyup', onModifierKey, true);
+  win.addEventListener('keydown', markCursor, true);
+  win.addEventListener('keyup', markCursor, true);
   win.addEventListener('blur', onWindowBlur);
   doc.addEventListener('pointerdown', onOutside);
   doc.addEventListener('click', onOutside);
@@ -2948,7 +3033,10 @@ export function mountTools(
       win.removeEventListener('pointerout', onPointerOut, true);
       win.removeEventListener('keydown', onModifierKey, true);
       win.removeEventListener('keyup', onModifierKey, true);
+      win.removeEventListener('keydown', markCursor, true);
+      win.removeEventListener('keyup', markCursor, true);
       win.removeEventListener('blur', onWindowBlur);
+      canvas.style.cursor = '';
       canvas.removeEventListener('mousedown', onCaretMouseDown);
       win.removeEventListener('pointerup', onCaretRelease);
       win.removeEventListener('keydown', onKeyDown, true);
@@ -2995,8 +3083,12 @@ export function mountTools(
       // it last asked for. Without this the sticky button stays lit over a board that is back
       // on Select, which is the interface lying about what the next click will do.
       const armed = invoke('current_tool');
-      if (typeof armed === 'string' && armed !== state.tool) showArmed(armed);
+      if (typeof armed === 'string' && armed !== state.tool) {
+        showArmed(armed);
+        markCursor();
+      }
       refresh();
+      wearCursor();
       // What a gesture had to say — a connector too short to keep, a switch flipped — once,
       // through the page's one channel for words.
       if (can('velm_take_tool_notice')) {

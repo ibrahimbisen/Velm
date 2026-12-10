@@ -690,7 +690,7 @@ async function run(page, base, board) {
   });
 
   let picture = null;
-  await step('link fill: a card asks for what it lacks, takes an answer as one undo step, and waits for an edit in progress', async () => {
+  await step('link fill: a card asks for what it lacks, takes an answer as one undo step, and waits for a caret', async () => {
     const url = 'https://example.com/docs?x=1';
     const wanted = async () => JSON.parse(await ask(`return m.velm_link_wants();`)).find((w) => w.url === url) || null;
     const want = await wanted();
@@ -723,8 +723,10 @@ async function run(page, base, board) {
     check(/^[0-9a-f]{64}$/.test(hash), `hash ${J(hash)}`);
     picture = hash;
 
-    // Native's `busy_with_a_group`: a caret and an eraser each hold the board's undo group, and a
-    // background answer waits for them rather than ending them.
+    // Native's `busy_with_a_group`: a caret and an eraser sweep each hold the board's undo group,
+    // and a background answer waits for them rather than ending them. An eraser that is only
+    // armed holds nothing (`ToolState::is_erasing`); the sweep half is checked mid-sweep in
+    // `tools.e2e.mjs`'s eraser step.
     const [x, y] = await toScreen(table.x + table.w / 6, table.y + 16);
     await onCanvas(x, y);
     await click(page, x, y, { count: 2 });
@@ -732,9 +734,6 @@ async function run(page, base, board) {
     check((await fill({ title: 'Example docs' })) === 'busy', 'a fill ran inside a caret');
     await key(page, 'Escape');
     await until('the caret closed', async () => !(await ask(`return m.velm_caret_open();`)));
-    check(await ask(`return m.set_tool('eraser');`), 'the eraser did not arm');
-    check((await fill({ title: 'Example docs' })) === 'busy', 'a fill ran with the eraser armed');
-    check(await ask(`return m.set_tool('select');`), 'select did not arm');
     check((await wanted()) !== null, 'a refused fill wrote something');
 
     // Gaps only: the title, the picture and the icon fill in; the provider the host gave stays.

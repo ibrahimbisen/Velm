@@ -30,6 +30,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -193,6 +194,136 @@ const HOST_PAGE = `<!doctype html>
   frame.src = '/velm/boards.html?embed=1&debug=1';
 </script>`;
 
+/** A screenshot's pixels: 8-bit RGB or RGBA, not interlaced — what Chrome's PNGs are. */
+function decodePng(buffer) {
+  let at = 8;
+  let width = 0;
+  let height = 0;
+  let channels = 0;
+  const idat = [];
+  while (at < buffer.length) {
+    const length = buffer.readUInt32BE(at);
+    const kind = buffer.toString('latin1', at + 4, at + 8);
+    const data = buffer.subarray(at + 8, at + 8 + length);
+    if (kind === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      const [depth, type, , , interlace] = data.subarray(8, 13);
+      if (depth !== 8 || (type !== 2 && type !== 6) || interlace !== 0) throw new Error(`a PNG this reader cannot: ${depth}/${type}/${interlace}`);
+      channels = type === 6 ? 4 : 3;
+    } else if (kind === 'IDAT') {
+      idat.push(data);
+    } else if (kind === 'IEND') {
+      break;
+    }
+    at += 12 + length;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const out = Buffer.alloc(height * stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const line = y * (stride + 1) + 1;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= channels ? out[y * stride + x - channels] : 0;
+      const b = y > 0 ? out[(y - 1) * stride + x] : 0;
+      const c = x >= channels && y > 0 ? out[(y - 1) * stride + x - channels] : 0;
+      let v = raw[line + x];
+      if (filter === 1) v += a;
+      else if (filter === 2) v += b;
+      else if (filter === 3) v += (a + b) >> 1;
+      else if (filter === 4) {
+        const guess = a + b - c;
+        const [da, db, dc] = [Math.abs(guess - a), Math.abs(guess - b), Math.abs(guess - c)];
+        v += da <= db && da <= dc ? a : db <= dc ? b : c;
+      }
+      out[y * stride + x] = v & 255;
+    }
+  }
+  const pixel = (x, y) => {
+    const i = (y * width + x) * channels;
+    return [out[i], out[i + 1], out[i + 2]];
+  };
+  return { width, height, pixel };
+}
+
+/** WCAG 2 contrast between two sRGB colours, 1 to 21. */
+function contrast(one, two) {
+  const luminance = (rgb) => {
+    const [r, g, b] = rgb.map((v) => {
+      const c = v / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const [hi, lo] = [luminance(one), luminance(two)].sort((p, q) => q - p);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** A solid-colour RGBA PNG, `size` pixels square: a real picture for velmd to fetch and store. */
+function solidPng(size, [r, g, b]) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const out = Buffer.alloc(8 + data.length + 4);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(zlib.crc32(body), 8 + data.length);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header.set([8, 6, 0, 0, 0], 8); // 8 bits, RGBA, deflate, no filter, no interlace
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: size }, () => [r, g, b, 255]).flat())]);
+  const pixels = zlib.deflateSync(Buffer.concat(Array.from({ length: size }, () => row)));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', pixels),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/**
+ * A web page for a link card to name, on 127.0.0.1: its title, blurb, picture and icon, as
+ * OpenGraph and `<link rel=icon>` give them. velmd's link-preview route fetches it, exactly as
+ * it would fetch a site on the internet, and `hits` keeps every path it asked for.
+ */
+async function serveLinkPage() {
+  const hits = [];
+  const picture = solidPng(64, [0, 124, 247]);
+  const icon = solidPng(16, [242, 92, 84]);
+  let base = '';
+  const server = http.createServer((request, response) => {
+    const { pathname } = new URL(request.url, 'http://host.invalid');
+    hits.push(pathname);
+    if (pathname === '/page.html') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<!doctype html><html><head><meta charset="utf-8">
+<title>Velm link check</title>
+<meta property="og:title" content="Velm link check">
+<meta property="og:description" content="A page the e2e test serves for velmd to read.">
+<meta property="og:image" content="${base}picture.png">
+<link rel="icon" sizes="16x16" href="${base}icon.png">
+</head><body>Velm link check</body></html>`);
+    } else if (pathname === '/picture.png' || pathname === '/icon.png') {
+      response.writeHead(200, { 'content-type': 'image/png' });
+      response.end(pathname === '/icon.png' ? icon : picture);
+    } else {
+      response.writeHead(404, { 'content-type': 'text/plain' });
+      response.end('not here\n');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${server.address().port}/`;
+  const close = () => {
+    // velmd's client may hold a kept-alive connection; ended here rather than waited for.
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  };
+  return { base, hits, close };
+}
+
 function serveStatic(dist) {
   const root = path.resolve(dist);
   const server = http.createServer((request, response) => {
@@ -331,6 +462,9 @@ function apiClient(server) {
 
 // ── Chrome over the DevTools protocol ────────────────────────────────────────
 
+/** The longest any one DevTools command may take; see `Cdp.send`. */
+const CDP_TIMEOUT_MS = 90_000;
+
 class Cdp {
   constructor(socket) {
     this.socket = socket;
@@ -360,11 +494,27 @@ class Cdp {
     return new Cdp(socket);
   }
 
+  /**
+   * One command. ⚠ **Never waits forever**: this run holds `velm-lock.sh`, so a command that
+   * is never answered — an evaluate waiting on a frame in a page that went to the background
+   * stops every other job on the machine. No command here takes a minute.
+   */
   send(method, params = {}, sessionId = undefined) {
     this.serial += 1;
     const id = this.serial;
     this.socket.send(JSON.stringify({ id, method, params, sessionId }));
-    return new Promise((resolve, reject) => this.waiting.set(id, { resolve, reject, method }));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.waiting.delete(id)) return;
+        reject(new Error(`${method}: no answer in ${CDP_TIMEOUT_MS / 1000} s (a page sent to the background stops its frames)`));
+      }, CDP_TIMEOUT_MS);
+      timer.unref();
+      const settle = (done) => (value) => {
+        clearTimeout(timer);
+        done(value);
+      };
+      this.waiting.set(id, { resolve: settle(resolve), reject: settle(reject), method });
+    });
   }
 
   close() {
@@ -765,7 +915,14 @@ async function hostedRun(cdp) {
           && island.top < m.board.bottom - slack && island.bottom > m.board.top + slack;
         check(!overlaps, `the fitted board ${JSON.stringify(m.board)} is under ${JSON.stringify(island)}`);
       }
-      console.log(`     ${ratio}x: zoom ${m.fields[0].toFixed(4)} device, ${m.fields[3].toFixed(4)} css; readout "${m.readout.trim()}"; ${m.islands.length} islands clear`);
+      // The readout a person sees is `chrome.js`'s (VWEB), from the 4th field: the same at any
+      // density, formatted as `percent()` there formats it.
+      const value = m.fields[3] * 100;
+      const expected = `${value < 9.95 ? value.toFixed(1) : String(Math.round(value))}%`;
+      await until(`the readout saying ${expected} at ${ratio}x`, () =>
+        run(page, `const n = frontWindow().document.querySelector('.velm-chrome-zoom'); return Boolean(n) && n.textContent.trim() === ${JSON.stringify(expected)};`),
+        { timeout: 5000 });
+      console.log(`     ${ratio}x: zoom ${m.fields[0].toFixed(4)} device, ${m.fields[3].toFixed(4)} css; readout "${expected}"; ${m.islands.length} islands clear`);
       await screenshot(page, `hosted-fit-${ratio}x`);
     }
     await page.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false }, page.sessionId);
@@ -834,6 +991,354 @@ async function hostedRun(cdp) {
     await until('the search cleared', () => run(page, `return !velmDoc().querySelector('.velm-lib-inside');`));
   });
 
+  // Shared by the next two steps: a tab by board id, and its frame.
+  const tabOf = (id) => `velmWindow().velmShell.tabs.find((t) => t.id === ${JSON.stringify(id)})`;
+  const frameOf = (id) =>
+    `[...velmDoc().querySelectorAll('iframe.velm-tab-frame')].find((f) => new URL(f.src).searchParams.get('board') === ${JSON.stringify(id)})`;
+  /** A board made through the API, unknown to the library until it is asked again. */
+  let epsilon = null;
+
+  await step('hosted: All boards in a board\'s find bar opens a hit on another board (velm:open-board)', async () => {
+    if (!tabBooted) {
+      console.log('     (skipped: no board booted here, so there is no find bar; WebGPU is checked in a headed run)');
+      return;
+    }
+    const readyInFront = (id, what) =>
+      until(what, () => run(page, `const t = ${tabOf(id)}; return velmWindow().velmShell.active === ${JSON.stringify(id)} && Boolean(t) && t.state === 'ready';`), { timeout: 60000 });
+    // The words are on Alpha, which is closed; the search runs on Beta, in front.
+    await run(page, `velmWindow().velmShell.closeTab(${JSON.stringify(alpha.id)}); return true;`);
+    await until('Alpha closed', () => run(page, `return !${tabOf(alpha.id)};`));
+    await run(page, `velmWindow().velmShell.activate(${JSON.stringify(beta.id)}); return true;`);
+    await readyInFront(beta.id, 'Beta ready in front');
+    const before = await run(page, `return velmWindow().velmShell.tabs.length;`);
+
+    // ⌘F, *All boards*, the words: through the find bar's own controls.
+    const search = `
+      const w = ${frameOf(beta.id)}.contentWindow;
+      const d = w.document;
+      if (d.querySelector('.velm-find-panel').hidden) {
+        w.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true }));
+      }
+      if (d.querySelector('.velm-find-panel').hidden) return 'the find bar did not open';
+      const all = byText(d, '.velm-find-scope-btn', 'All boards');
+      if (!all || all.closest('[hidden]')) return 'no All boards';
+      if (all.getAttribute('aria-checked') !== 'true') all.click();
+      const input = d.querySelector('.velm-find-input');
+      input.value = 'e2e';
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      return 'ok';`;
+    const hitOnAlpha = `
+      const d = ${frameOf(beta.id)}.contentWindow.document;
+      const group = [...d.querySelectorAll('.velm-search-group')]
+        .find((g) => (g.querySelector('.velm-search-board-name') || {}).textContent === 'Alpha');
+      return group ? group.querySelector('.velm-search-hit') : null;`;
+    const searched = await run(page, search);
+    check(searched === 'ok', searched);
+    let asked = Date.now();
+    await until('a hit on Alpha in Beta\'s find bar', async () => {
+      const found = await run(page, `return Boolean((() => { ${hitOnAlpha} })());`);
+      if (!found && Date.now() - asked > 2000) {
+        asked = Date.now();
+        await run(page, search);
+      }
+      return found;
+    }, { timeout: 20000 });
+    const press = `const hit = (() => { ${hitOnAlpha} })(); if (!hit) return false; hit.click(); return true;`;
+    check(await run(page, press), 'no hit to press');
+
+    // A new tab, in front, opened on the item and the words; no note that it could not.
+    await until('Alpha in a new tab, in front', () =>
+      run(page, `const s = velmWindow().velmShell; return s.active === ${JSON.stringify(alpha.id)} && s.tabs.length === ${before + 1};`));
+    const address = await run(page, `const u = new URL(${frameOf(alpha.id)}.src); return { item: u.searchParams.get('item'), find: u.searchParams.get('find') };`);
+    check(/^\d+@\d+$/.test(address.item || '') && address.find === 'e2e', `the new tab's address: ${JSON.stringify(address)}`);
+    const note = await run(page, `const n = ${frameOf(beta.id)}.contentWindow.document.querySelector('.velm-find-note'); return n ? n.textContent : '';`);
+    check(!/cannot open another board/.test(note), `Beta's find bar says: ${note}`);
+    await readyInFront(alpha.id, 'Alpha ready in front');
+    await until('Alpha\'s find bar open on the words', () =>
+      run(page, `const d = ${frameOf(alpha.id)}.contentWindow.document; const p = d.querySelector('.velm-find-panel'); const i = d.querySelector('.velm-find-input'); return Boolean(p && !p.hidden && i && i.value === 'e2e');`),
+      { timeout: 15000 });
+    await screenshot(page, 'hosted-open-board-from-tab');
+
+    // The same hit again, Alpha now open: its tab comes to the front and is told to show the
+    // item — no second tab, no reload.
+    await run(page, `
+      const w = ${frameOf(alpha.id)}.contentWindow;
+      w.__e2eKept = true;
+      w.__e2eRevealed = [];
+      w.addEventListener('message', (event) => { if (event.data && event.data.type === 'velm:reveal') w.__e2eRevealed.push(event.data.item); });
+      velmWindow().velmShell.activate(${JSON.stringify(beta.id)});
+      return true;`);
+    await readyInFront(beta.id, 'Beta in front again');
+    if (!(await run(page, `return Boolean((() => { ${hitOnAlpha} })());`))) {
+      check((await run(page, search)) === 'ok', 'searching again');
+      await until('the hit again', () => run(page, `return Boolean((() => { ${hitOnAlpha} })());`), { timeout: 20000 });
+    }
+    check(await run(page, press), 'no hit to press the second time');
+    await until('Alpha in front again', () => run(page, `return velmWindow().velmShell.active === ${JSON.stringify(alpha.id)};`));
+    await until('Alpha told to show the item', () =>
+      run(page, `const w = ${frameOf(alpha.id)}.contentWindow; return w.__e2eRevealed.length === 1 && w.__e2eRevealed[0] === ${JSON.stringify(address.item)};`));
+    const after = await run(page, `return { tabs: velmWindow().velmShell.tabs.length, kept: ${frameOf(alpha.id)}.contentWindow.__e2eKept === true };`);
+    check(after.tabs === before + 1 && after.kept, `fronted, not opened again: ${JSON.stringify(after)}`);
+
+    // A board the library has not listed yet: what *Import from Miro…* asks for once it has
+    // made one. The tab takes the event; the shell opens it under the asker's title.
+    epsilon = await api('POST', '/api/v1/boards', 'Epsilon', 'text/plain');
+    const taken = await run(page, `
+      const w = ${frameOf(alpha.id)}.contentWindow;
+      const event = new w.CustomEvent('velm:open-board', { cancelable: true, detail: { id: ${JSON.stringify(epsilon.id)}, title: 'Epsilon' } });
+      w.dispatchEvent(event);
+      return event.defaultPrevented;`);
+    check(taken, 'the tab did not take the request');
+    await until('Epsilon in front, under its name', () =>
+      run(page, `const t = ${tabOf(epsilon.id)}; return velmWindow().velmShell.active === ${JSON.stringify(epsilon.id)} && Boolean(t) && t.title === 'Epsilon';`));
+    // Nothing malformed opens anything.
+    const count = await run(page, `return velmWindow().velmShell.tabs.length;`);
+    await run(page, `
+      const w = ${frameOf(epsilon.id)}.contentWindow;
+      w.parent.postMessage({ type: 'velm:open-board', protocol: 1, id: '' }, w.location.origin);
+      w.parent.postMessage({ type: 'velm:open-board', protocol: 1, id: 42 }, w.location.origin);
+      return true;`);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    check((await run(page, `return velmWindow().velmShell.tabs.length;`)) === count, 'a malformed request opened a tab');
+    await run(page, `velmWindow().velmShell.closeTab(${JSON.stringify(epsilon.id)}); return true;`);
+    await until('Epsilon closed', () => run(page, `return !${tabOf(epsilon.id)};`));
+    await run(page, `hostSend('velm:show-library'); return true;`);
+    await until('Epsilon listed in the library', () => run(page, `return Boolean(cellOf('Epsilon'));`), { timeout: 15000 });
+  });
+
+  await step('hosted: the host\'s 12/24-hour clock reaches the library and every tab, live; without it the language decides', async () => {
+    const clocks = `return [velmDoc(), ...[...velmDoc().querySelectorAll('iframe.velm-tab-frame')].map((f) => f.contentWindow.document)]
+      .map((d) => d.documentElement.getAttribute('data-velm-clock'));`;
+    const everywhere = (value) => async () => {
+      const seen = await run(page, clocks);
+      return seen.length > 1 && seen.every((v) => v === value);
+    };
+    // `history.js` `clockFrom`, reading a tab's `<html>`, and the label it makes: 16:31 UTC.
+    const label = (locale) => run(page, `
+      const w = tabWindow(0);
+      const h = await import(new URL('history.js', w.location.href).href);
+      return h.timeLabel(Date.UTC(2026, 0, 1, 16, 31), { locale: ${JSON.stringify(locale)}, timeZone: 'UTC', ...h.clockFrom(w.document) });`);
+    const pm = /^4:31\s?pm$/i;
+
+    check(await everywhere(null)(), `a clock before the host named one: ${JSON.stringify(await run(page, clocks))}`);
+    check(pm.test(await label('en-US')) && (await label('en-GB')) === '16:31', 'with no clock, each language its own');
+
+    await run(page, `hostSend('velm:set-theme', { theme: 'light', clock: '24' }); return true;`);
+    await until('24 everywhere (velm:set-theme)', everywhere('24'));
+    const us24 = await label('en-US');
+    check(us24 === '16:31', `the host's 24-hour clock over en-US: ${us24}`);
+
+    await run(page, `hostSend('velm:init', { ...hostInit, clock: '12' }); return true;`);
+    await until('12 everywhere (velm:init)', everywhere('12'));
+    const gb12 = await label('en-GB');
+    check(pm.test(gb12), `the host's 12-hour clock over en-GB: ${gb12}`);
+
+    // A tab opened now is told in its own velm:init.
+    if (!epsilon) epsilon = await api('POST', '/api/v1/boards', 'Epsilon', 'text/plain');
+    await run(page, `hostSend('velm:open-board', { id: ${JSON.stringify(epsilon.id)} }); return true;`);
+    await until('the new tab on 12', () =>
+      run(page, `const f = ${frameOf(epsilon.id)}; return Boolean(f) && f.contentWindow.document.documentElement.getAttribute('data-velm-clock') === '12';`),
+      { timeout: 30000 });
+    await run(page, `velmWindow().velmShell.closeTab(${JSON.stringify(epsilon.id)}); return true;`);
+    await until('Epsilon closed', () => run(page, `return !${tabOf(epsilon.id)};`));
+
+    // A look without a clock: the language again, everywhere.
+    await run(page, `hostSend('velm:set-theme', { theme: 'light' }); return true;`);
+    await until('no clock anywhere', everywhere(null));
+    check(pm.test(await label('en-US')) && (await label('en-GB')) === '16:31', 'the language decides again');
+    await run(page, `hostSend('velm:show-library'); return true;`);
+  });
+
+  await step('hosted: a pasted address becomes a link card that fills itself in through velmd (links.js)', async () => {
+    if (!tabBooted) {
+      console.log('     (skipped: no board booted here; WebGPU is checked in a headed run)');
+      return;
+    }
+    const site = await serveLinkPage();
+    try {
+      const address = `${site.base}page.html`;
+      await run(page, `velmWindow().velmShell.activate(${JSON.stringify(alpha.id)}); return true;`);
+      await until('Alpha ready in front', () =>
+        run(page, `const t = ${tabOf(alpha.id)}; return velmWindow().velmShell.active === ${JSON.stringify(alpha.id)} && Boolean(t) && t.state === 'ready' && Boolean(frontWindow());`),
+        { timeout: 60000 });
+      await until('the link loop mounted', () => run(page, `const r = frontWindow().velmReports.links(); return r.mounted === true && r.live === true;`), { timeout: 15000 });
+      const items = (await boardNamed('Alpha')).items;
+      check(await run(page, `return paste(${JSON.stringify(address)});`), 'the paste was not taken');
+      // velmd reads the page, then its picture (the card's mode draws one) and its icon.
+      await until('velmd fetching the page, its picture and its icon', () =>
+        ['/page.html', '/picture.png', '/icon.png'].every((wanted) => site.hits.includes(wanted)), { timeout: 20000 });
+      const report = await until('the card filled in: nothing on screen lacks anything', async () => {
+        const now = await run(page, `return frontWindow().velmReports.links();`);
+        return now.wanting === 0 && now.asked >= 1 && now.out === 0 && now.waiting === 0 ? now : false;
+      }, { timeout: 20000 });
+      check(report.off === false && report.asked === 1, `the loop: ${JSON.stringify(report)}`);
+      // The card and its fill reach the server; asked once, never again.
+      await until('the card on the server', async () => (await boardNamed('Alpha')).items === items + 1, { timeout: 15000 });
+      await run(page, `hostSend('velm:flush', { id: 'flush-links' }); return true;`);
+      const flushed = await until('velm:flushed', () => run(page, `return hostLog.find((m) => m.type === 'velm:flushed' && m.id === 'flush-links') || false;`), { timeout: 10000 });
+      check(flushed.unsaved === false, `after the fill: ${JSON.stringify(flushed)}`);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      check(site.hits.filter((hit) => hit === '/page.html').length === 1, `the page was asked for ${site.hits.filter((hit) => hit === '/page.html').length} times`);
+      await screenshot(page, 'hosted-link-card-filled');
+      // Behind another tab the loop stands still, as the board's frames do; in front it runs.
+      check((await run(page, `return frontWindow().velmReports.links().hidden;`)) === false, 'the loop thinks the board in front is hidden');
+      await run(page, `velmWindow().velmShell.activate(${JSON.stringify(beta.id)}); return true;`);
+      await until('Alpha\'s loop standing still behind Beta', () => run(page, `return ${frameOf(alpha.id)}.contentWindow.velmReports.links().hidden === true;`));
+      await run(page, `velmWindow().velmShell.activate(${JSON.stringify(alpha.id)}); return true;`);
+      await until('Alpha\'s loop running again in front', () => run(page, `return ${frameOf(alpha.id)}.contentWindow.velmReports.links().hidden === false;`));
+    } finally {
+      await site.close();
+    }
+  });
+
+  await step('hosted: on a dark board explicit ink stays legible — a pen stroke, a shape\'s border — and keeps its colour in light (QA-3)', async () => {
+    if (!tabBooted) {
+      console.log('     (skipped: no board booted here; WebGPU is checked in a headed run)');
+      return;
+    }
+    // Gamma is empty, so what is drawn here is alone on the canvas.
+    const gamma = await boardNamed('Gamma');
+    check(gamma && gamma.items === 0, `Gamma is not empty: ${JSON.stringify(gamma)}`);
+    await run(page, `velmWindow().velmShell.activate(${JSON.stringify(gamma.id)}); return true;`);
+    await until('Gamma ready in front', () =>
+      run(page, `const t = ${tabOf(gamma.id)}; return velmWindow().velmShell.active === ${JSON.stringify(gamma.id)} && Boolean(t) && t.state === 'ready' && Boolean(frontWindow());`),
+      { timeout: 60000 });
+    await run(page, `hostSend('velm:set-theme', { theme: 'dark' }); return true;`);
+    await until('the canvas dark', () => run(page, `return frontWindow().velmReports.theme().startsWith('dark');`));
+
+    // Real input, through the host page and both frames.
+    const box = await run(page, `
+      const outer = document.getElementById('velm').getBoundingClientRect();
+      const frame = ${frameOf(gamma.id)}.getBoundingClientRect();
+      const canvas = frontWindow().document.getElementById('canvas').getBoundingClientRect();
+      return { x: outer.left + frame.left + canvas.left, y: outer.top + frame.top + canvas.top, w: canvas.width, h: canvas.height };`);
+    const across = (share) => Math.round(box.x + box.w * share);
+    const down = (share) => Math.round(box.y + box.h * share);
+    const mouse = (type, [x, y], buttons) =>
+      page.cdp.send('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' && !buttons ? 'none' : 'left', buttons, clickCount: type === 'mouseMoved' ? 0 : 1 }, page.sessionId);
+    const drag = async (a, b) => {
+      await mouse('mouseMoved', a, 0);
+      await mouse('mousePressed', a, 1);
+      for (let i = 1; i <= 24; i++) {
+        await mouse('mouseMoved', [a[0] + ((b[0] - a[0]) * i) / 24, a[1] + ((b[1] - a[1]) * i) / 24], 1);
+        await new Promise((resolve) => setTimeout(resolve, 12));
+      }
+      await mouse('mouseReleased', b, 0);
+    };
+    // ⚠ **`keyDown`, never `rawKeyDown`.** Seen in headless Chrome 158 on macOS (stable
+    // 158.0.8127.108 in a probe; Chrome for Testing 158.0.8127.107 in a run): a `rawKeyDown`
+    // Escape the page leaves alone opens chrome://settings/help in front, with or without a
+    // native key code; a `keyDown` Escape does not. (Why is not known; a key with no characters
+    // matching the app menu's first item, *About*, is a guess.) This page then goes to the
+    // background, its frames stop, and the next wait for a frame never ends.
+    const key = async (name, code, vk, text = undefined) => {
+      const base = { key: name, code, windowsVirtualKeyCode: vk };
+      await page.cdp.send('Input.dispatchKeyEvent', text ? { type: 'keyDown', ...base, text, unmodifiedText: text } : { type: 'keyDown', ...base }, page.sessionId);
+      await page.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, page.sessionId);
+    };
+    /** Nothing but this run's own pages: a browser page in front would stop the board's frames. */
+    const ownPagesOnly = async () => {
+      const { targetInfos } = await page.cdp.send('Target.getTargets');
+      const foreign = targetInfos.filter((t) => t.type === 'page' && t.url.startsWith('chrome://'));
+      check(foreign.length === 0, `the input opened a browser page: ${foreign.map((t) => t.url).join(', ')}`);
+    };
+    const escape = () => key('Escape', 'Escape', 27);
+    const pressed = (label) => run(page, `const b = frontWindow().document.querySelector('.velm-tools-btn[aria-label="${label}"]'); return Boolean(b) && b.getAttribute('aria-pressed') === 'true';`);
+
+    // A pen stroke: the pen's own ink is #1A1D1F.
+    check(await run(page, `const pen = frontWindow().document.querySelector('.velm-tools-btn[aria-label="Pen"]'); if (!pen) return false; pen.click(); return true;`), 'no pen');
+    await until('the pen armed', () => pressed('Pen'));
+    const stroke = { y: down(0.62), from: across(0.35), to: across(0.7) };
+    await drag([stroke.from, stroke.y], [stroke.to, stroke.y]);
+    await until('the stroke on the server', async () => (await boardNamed('Gamma')).items === 1, { timeout: 15000 });
+    // Its selection box and toolbar sit on it: Escape leaves it alone on the canvas.
+    await escape();
+
+    // A rectangle (R), its border set to that same ink through the inspector's Border swatch.
+    await key('r', 'KeyR', 82, 'r');
+    await until('the shape tool armed', () => pressed('Shape'));
+    const rect = { top: down(0.2), bottom: down(0.4), left: across(0.4), right: across(0.62) };
+    await drag([rect.left, rect.top], [rect.right, rect.bottom]);
+    await until('the shape on the server', async () => (await boardNamed('Gamma')).items === 2, { timeout: 15000 });
+    await escape(); // the caret a new shape opens in; the shape stays selected
+    const swatch = `frontWindow().document.querySelector('input.velm-inspect-swatch[aria-label="Border"]')`;
+    await run(page, `const t = frontWindow().document.querySelector('.velm-inspect-toggle'); if (t.getAttribute('aria-pressed') !== 'true') t.click(); return true;`);
+    await until('the Border swatch', () => run(page, `return Boolean(${swatch});`));
+    await run(page, `const input = ${swatch}; input.value = '#1a1d1f'; input.dispatchEvent(new (frontWindow().Event)('change', { bubbles: true })); return true;`);
+    // A border the document names has a Default button beside it, to put it back.
+    await until('the border set', () =>
+      run(page, `const input = ${swatch}; return Boolean(input) && [...input.parentElement.querySelectorAll('.velm-inspect-btn')].some((b) => b.textContent === 'Default');`));
+    await run(page, `const t = frontWindow().document.querySelector('.velm-inspect-toggle'); if (t.getAttribute('aria-pressed') === 'true') t.click(); return true;`);
+    await escape();
+    await escape();
+    // The pointer off the shape: hovered, a shape shows its connector dots.
+    await mouse('mouseMoved', [across(0.15), down(0.85)], 0);
+
+    /**
+     * A line as drawn: per column, the pixel within 8 rows of `y` that stands out most from the
+     * canvas `beside` it (the median of a few pixels well clear, so a grid dot is not the
+     * ground), and the median column of those.
+     */
+    const measure = async (lines) => {
+      await ownPagesOnly();
+      await page.cdp.send('Page.bringToFront', {}, page.sessionId);
+      check(await run(page, `return document.visibilityState === 'visible';`), 'the host page is not in front');
+      await run(page, `await new Promise((done) => frontWindow().requestAnimationFrame(() => frontWindow().requestAnimationFrame(done))); return true;`);
+      const { data } = await page.cdp.send('Page.captureScreenshot', { format: 'png' }, page.sessionId);
+      const shot = decodePng(Buffer.from(data, 'base64'));
+      const sum = (rgb) => rgb[0] + rgb[1] + rgb[2];
+      return lines.map(({ y, from, to, beside }) => {
+        const columns = [];
+        for (let x = from + 20; x <= to - 20; x += 4) {
+          const near = beside.map((dy) => shot.pixel(x, y + dy)).sort((p, q) => sum(p) - sum(q));
+          const ground = near[Math.floor(near.length / 2)];
+          let best = { ratio: 1, rgb: ground, ground };
+          for (let dy = -8; dy <= 8; dy++) {
+            const rgb = shot.pixel(x, y + dy);
+            const ratio = contrast(rgb, ground);
+            if (ratio > best.ratio) best = { ratio, rgb, ground };
+          }
+          columns.push(best);
+        }
+        columns.sort((p, q) => p.ratio - q.ratio);
+        return columns[Math.floor(columns.length / 2)];
+      });
+    };
+    const lines = [
+      { ...stroke, beside: [-60, -52, -44, 44, 52] },
+      // The rectangle's top edge, against the canvas above it (its inside is its fill).
+      { y: rect.top, from: rect.left, to: rect.right, beside: [-60, -52, -44, -36, -30] },
+    ];
+    const say = (mode, [pen, border]) => console.log(`     ${mode}: stroke rgb(${pen.rgb}) ${pen.ratio.toFixed(2)}:1, border rgb(${border.rgb}) ${border.ratio.toFixed(2)}:1, on rgb(${pen.ground})`);
+    const ink = [26, 29, 31];
+    const near = (rgb, want) => rgb.every((v, i) => Math.abs(v - want[i]) <= 6);
+
+    const dark = await measure(lines);
+    say('dark', dark);
+    for (const line of dark) {
+      check(line.ground.every((v) => Math.abs(v - 26) <= 6), `the ground is rgb(${line.ground}), not the bare dark canvas`);
+    }
+    // #1A1D1F drew 1.03:1 here (QA-3). `theme_mode::on_canvas` mirrors its HSL lightness
+    // (l → 1 − l), keeping hue and saturation — per channel v − min + 255 − max, rgb(224, 227,
+    // 229): a near-white with the ink's own cast. The stroke is wide enough to show it whole;
+    // the hairline border is antialiased, so only its contrast is asked for.
+    const mirrored = ink.map((v) => v - Math.min(...ink) + 255 - Math.max(...ink));
+    check(dark[0].ratio >= 3 && near(dark[0].rgb, mirrored), `the committed stroke is rgb(${dark[0].rgb}), ${dark[0].ratio.toFixed(2)}:1; want rgb(${mirrored})`);
+    check(dark[1].ratio >= 3, `the shape's #1A1D1F border is ${dark[1].ratio.toFixed(2)}:1 on the dark canvas`);
+    await screenshot(page, 'hosted-ink-dark');
+
+    await run(page, `hostSend('velm:set-theme', { theme: 'light' }); return true;`);
+    await until('the canvas light', () => run(page, `return frontWindow().velmReports.theme().startsWith('light');`));
+    const light = await measure(lines);
+    say('light', light);
+    for (const line of light) {
+      check(line.ground.every((v) => v >= 235), `the ground is rgb(${line.ground}), not the light canvas`);
+    }
+    check(near(light[0].rgb, ink), `in light the stroke keeps its own ink, #1A1D1F: rgb(${light[0].rgb})`);
+    check(light[1].ratio >= 3 && light[1].rgb.every((v, i) => v < light[1].ground[i]), `in light the border keeps its dark ink: rgb(${light[1].rgb})`);
+    await screenshot(page, 'hosted-ink-light');
+  });
+
   await step('hosted: Import from Miro opens the desktop\'s four-step panel', async () => {
     check(await run(page, `const b = velmDoc().getElementById('velm-import-open'); if (!b || b.hidden) return false; b.click(); return true;`), 'no Import from Miro button');
     await until('the panel', () => run(page, `const p = velmDoc().getElementById('velm-import'); return Boolean(p && !p.hidden && p.querySelector('.velm-import-steps'));`));
@@ -842,8 +1347,15 @@ async function hostedRun(cdp) {
 
   await step('hosted: closing a tab with its button', async () => {
     const before = await run(page, `return velmWindow().velmShell.tabs.length;`);
-    await run(page, `velmDoc().querySelectorAll('.velm-tab-close')[0].click(); return true;`);
+    // Gamma's, by name: the steps above move tabs around, and Beta must stay open for the
+    // reload and the restart below.
+    check(await run(page, `
+      const tab = [...velmDoc().querySelectorAll('.velm-tab')].find((node) => (node.querySelector('.velm-tab-title') || {}).textContent === 'Gamma');
+      if (!tab) return false;
+      tab.querySelector('.velm-tab-close').click();
+      return true;`), 'no Gamma tab');
     await until('one tab fewer', () => run(page, `return velmWindow().velmShell.tabs.length === ${before - 1};`));
+    check(!(await run(page, `return velmWindow().velmShell.tabs.some((t) => t.title === 'Gamma');`)), 'Gamma still open');
   });
 
   await step('hosted: a reload brings the tabs back', async () => {

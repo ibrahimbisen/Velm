@@ -373,7 +373,10 @@ export function mountStatus(doc = document, { token } = {}) {
   const win = doc.defaultView || window;
   const root = doc.documentElement;
   const params = new URLSearchParams(win.location.search);
-  if (params.has('selftest') || params.has('debug')) root.dataset.velmDebug = '';
+  // `?debug` and `?debug=1` ask for the line; `?debug=0` (or `false`) is somebody saying no,
+  // and `viewer.js` reads it that way too (its reports want exactly `1`).
+  const debug = params.has('debug') && !/^(0|false|no|off)$/i.test(params.get('debug') || '');
+  if (params.has('selftest') || debug) root.dataset.velmDebug = '';
 
   const layer = doc.createElement('div');
   layer.className = 'velm-state';

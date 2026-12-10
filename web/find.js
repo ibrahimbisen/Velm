@@ -479,6 +479,23 @@ const ITEM_ID = /^\d+@\d+$/;
 const MAX_ARRIVAL_CHARS = 256;
 
 /** The name this module actually exports for a verb, or `null`. */
+/**
+ * Whether a dialog owns the keyboard: the key comes from inside a `<dialog>` (Export…,
+ * History…, Import from Miro…), or one is open modally. `chrome.js` and `tools.js` ask the
+ * same question with the same words.
+ */
+function dialogOwnsKeys(event) {
+  const target = event && event.target;
+  if (target && typeof target.closest === 'function' && target.closest('dialog')) return true;
+  const doc = (target && target.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+  if (!doc) return false;
+  try {
+    return Boolean(doc.querySelector('dialog:modal'));
+  } catch {
+    return Boolean(doc.querySelector('dialog[open]'));
+  }
+}
+
 function bound(mod, name) {
   for (const candidate of EXPORTS[name] || [name]) {
     if (mod && typeof mod[candidate] === 'function') return candidate;
@@ -1565,6 +1582,9 @@ export function mountFind(mod, {
    */
   const onKeyDown = (event) => {
     if (event.defaultPrevented) return;
+    // A dialog over the bar owns the keyboard: Escape closes the dialog, not the bar, and ⌘F
+    // there is not a search of the board behind it.
+    if (dialogOwnsKeys(event)) return;
     if (event.key === 'Escape') {
       if (!state.open) return;
       event.preventDefault();

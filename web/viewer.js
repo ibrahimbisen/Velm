@@ -64,6 +64,45 @@ const look = {
 /** The board's name for the bar, when the shell said it. */
 let boardTitle = null;
 
+/** VF2's link-card fill (`links.js` `mountLinkPreviews`): `{module, loop}` once mounted. */
+let linkPreviews = null;
+
+/**
+ * The window `links.js` is handed. It asks nothing while `document.hidden`, but a tab the shell
+ * has put behind another (`velm:visibility`, `wantPaused`) is not hidden in that sense — only a
+ * whole page is — so its `document.hidden` is this tab's own visibility as well. `fetch` is
+ * looked up at each call, so `embed.js`'s authorising fetch is the one used.
+ */
+const linkWindow = {
+  fetch: (...args) => window.fetch(...args),
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (timer) => window.clearTimeout(timer),
+  document: {
+    get hidden() {
+      return wantPaused || document.hidden;
+    },
+  },
+};
+
+/**
+ * The link-card fill as `velmReports.links()` shows it: a copy of the loop's counters and how
+ * many cards on screen still lack something (`velm_link_wants`, which only reads). `mounted:
+ * false` on a page with no loop — not editable, or no `links.js` in this build.
+ */
+function linkReport() {
+  if (!linkPreviews) return { mounted: false };
+  const { module, loop } = linkPreviews;
+  let wanting = null;
+  try {
+    wanting = module.readWants(velm.velm_link_wants()).length;
+  } catch {
+    /* unknown */
+  }
+  const { live, off, out, seen, ready } = loop.state;
+  const hidden = linkWindow.document.hidden;
+  return { mounted: true, live, off, out, asked: seen.size, waiting: ready.length, wanting, hidden };
+}
+
 /** Name the board on the bar: `chrome.js` listens for this, mounted or not yet. */
 function nameBoard(title) {
   if (typeof title !== 'string' || !title || title === boardTitle) return;
@@ -400,6 +439,7 @@ async function main() {
       paused: () => wantPaused,
       camera: () => (typeof velm.camera_report === 'function' ? velm.camera_report() : null),
       view: () => (typeof velm.view_report === 'function' ? velm.view_report() : null),
+      links: () => linkReport(),
     });
   }
 
@@ -488,8 +528,6 @@ async function main() {
     host.on('velm:reveal', (data) => {
       if (typeof data.item === 'string') void revealItem(data.item);
     });
-    host.post('velm:ready', { page: 'board', board: { id } });
-    watchState(host, id);
   }
 
   // The item in the address, put on screen. Here, before the board can be edited, its select
@@ -507,14 +545,33 @@ async function main() {
     if (editable === 'wait') await wait(20);
   }
   if (editable === 'yes') {
-    // Before the toolbar, because the toolbar is given its picker. `mountPictures` answers
-    // `null` when there is nowhere to upload to, and the Image tool then says so.
-    const { mountPictures } = await import('./pictures.js');
-    const pictures = mountPictures(velm, { canvas, blobBase, blobSuffix });
-    const { mountTools } = await import('./tools.js');
-    mountTools(velm, { canvas, onPickPicture: pictures ? () => pictures.pick() : undefined });
-    const { mountInspector } = await import('./inspect.js');
-    mountInspector(velm, { canvas });
+    try {
+      // ⚠ **Loaded first, then mounted together in one task** (QA-6). pictures.js is the
+      // paste listener and tools.js turns editing on (`set_editing(true)`): with an `await`
+      // between the two, a paste landing in that gap was taken and answered "not editable".
+      const [picturesModule, toolsModule, inspectModule] = await Promise.all([
+        import('./pictures.js'),
+        import('./tools.js'),
+        import('./inspect.js'),
+      ]);
+      // Before the toolbar, because the toolbar is given its picker. `mountPictures` answers
+      // `null` when there is nowhere to upload to, and the Image tool then says so.
+      const pictures = picturesModule.mountPictures(velm, { canvas, blobBase, blobSuffix });
+      toolsModule.mountTools(velm, { canvas, onPickPicture: pictures ? () => pictures.pick() : undefined });
+      inspectModule.mountInspector(velm, { canvas });
+    } catch (error) {
+      // The board still shows and syncs; only its editing interface is missing. Said, and the
+      // tab still says ready below — a tab that never does is one the shell shows loading.
+      fail(`The board's editing tools could not load: ${String(error && error.message ? error.message : error)}`);
+    }
+  }
+
+  // ⚠ **Ready only now** (QA-6): once the paste listener is there and editing is on, so a
+  // host or a shell that acts on `velm:ready` — a paste, a reveal it kept — finds a board that
+  // can take it. Before this, ready went out as soon as the board had drawn.
+  if (host) {
+    host.post('velm:ready', { page: 'board', board: { id } });
+    watchState(host, id);
   }
 
   // Find, outside the `editable` gate: a read is wanted most on a board you cannot edit. Mounted
@@ -535,6 +592,15 @@ async function main() {
     if (history && typeof history.mountHistory === 'function') history.mountHistory(velm, mountArgs);
     const importer = await optional('./import.js');
     if (importer && typeof importer.mountImport === 'function') importer.mountImport(velm, mountArgs);
+    // VF2's link cards filling themselves in from velmd's `/api/v1/link-preview` (sidecar mode
+    // only; a server without the route answers 404 and the loop stops asking). Only here,
+    // where the board can be edited: a fill is a write. It reads `window.fetch` at each call,
+    // so in a host `embed.js` authorises it like every other request.
+    const links = await optional('./links.js');
+    if (links && typeof links.mountLinkPreviews === 'function') {
+      const loop = links.mountLinkPreviews(velm, { apiBase: apiRoot, token: hosted ? null : token, win: linkWindow });
+      if (loop) linkPreviews = { module: links, loop };
+    }
   }
 
   // Fixtures, on request — the only honest check of an input path, runnable on the device.

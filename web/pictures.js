@@ -49,6 +49,8 @@ const MAX_PICTURE_BYTES = 64 * 1024 * 1024;
 
 /// How long a message stays up.
 const MESSAGE_MS = 4_000;
+/** What a paste or a dropped link that made nothing says (`velm_paste_text` answered 0). */
+export const NOT_PASTED = 'Nothing was pasted: this board cannot take an edit right now.';
 
 const STYLE_ID = 'velm-pictures-style';
 
@@ -407,9 +409,12 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
       const text = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
       const paste = bound(mod, 'paste_text');
       if (text && text.trim() && paste) {
-        event.preventDefault();
         aimForKeyboard();
-        mod[paste](text);
+        // Taken only when something was made. `velm_paste_text` answers how many items it
+        // placed, and 0 when the board cannot take an edit (QA-6): then the event is left to
+        // whoever else may want it, and the person is told rather than left guessing.
+        if (Number(mod[paste](text)) > 0) event.preventDefault();
+        else say(NOT_PASTED);
       }
       return;
     }
@@ -442,10 +447,12 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
       const link = droppedLink(event.dataTransfer);
       const paste = bound(mod, 'paste_text');
       if (link && paste) {
+        // `preventDefault` here whatever the answer: a link drop the page does not take is
+        // one the browser follows, away from the board.
         event.preventDefault();
         const aim = bound(mod, 'note_paste_aim');
         if (aim) mod[aim](event.clientX, event.clientY);
-        mod[paste](link);
+        if (!(Number(mod[paste](link)) > 0)) say(NOT_PASTED);
       }
       return;
     }

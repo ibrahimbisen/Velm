@@ -10,8 +10,12 @@
      `script-src 'self'`: inside a host application this page runs with the host renderer's
      rights. `connect-src` stays open because a standalone library may be pointed at any server;
      `theme-early.js` narrows it to the loopback interface inside a host. `frame-src 'self'` is
-     the board tabs. Inline styles stay allowed: every module injects its own `<style>`. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self'; connect-src 'self' blob: data: http: https:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+     the board tabs, and `blob:` is their exports: WebKit (WKWebView) treats a tab's
+     `<a download href="blob:…">` as a navigation of the tab's frame, checks it against this
+     page's `frame-src`, and without `blob:` refuses the download (QA-1, docs/embed/qa-velm.md).
+     A blob: URL is only ever made by this origin's own script. Inline styles stay allowed:
+     every module injects its own `<style>`. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self'; connect-src 'self' blob: data: http: https:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <!-- Classic and first: decides light or dark before the first paint. -->
 <script src="theme-early.js"></script>
 
