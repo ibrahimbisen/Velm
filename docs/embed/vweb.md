@@ -27,6 +27,7 @@ folder (never the user's boards). Nothing was committed by VWEB; the manager com
 | The menu's own download rows | *Download as SVG / spreadsheet* (shown only without `export.js`) went straight to `<a download>` and said "Downloaded" | The same `velm:save-file` protocol and wording as the dialog, so a `files: "host"` host saves them too | `web/tools.js` |
 | **Menu Copy did not reach the clipboard** | Menu *Copy* / *Cut* filled only the tab's clipboard, so a ⌘V afterwards pasted whatever the system clipboard held from elsewhere | They raise a real `copy` event, as ⌘C does, so `pictures.js` writes the words and the page's marker; *Cut* then cuts as before. A stale DOM selection in the caret's hidden field (which took a script's copy) is cleared first | `web/tools.js` |
 | Hooks for VP-ARRANGE and VP-VIEW | — | `chrome.js` `addViewAction` (view-island toggle, first as on the Mac, `aria-pressed`, `refreshViewActions`) and `addZoomAction` (zoom-menu row after *Zoom to fit*, greyed with a reason); `tools.js` rows carry `data-row`, `velmMenuExtras(menu, target, model, {close})` before placement, and a `velm:snapping` event; `clip.rs` `held`/`hold`/`generation` for the clipboard shared by tabs; `ICONS.minimap` | `web/chrome.js`, `web/tools.js`, `clip.rs`, `web/icons.js` (+ its generator list) |
+| **Every script in every widget (QA-4)** | Widgets measured their words with the bare engine, so only *drawn* labels asked velmd for a face: a chart's words (never drawn) never did, and a chart whose only Thai was a category kept its axis band sized around NO GLYPH boxes; a widget asked only after its first draw | Widgets measure through `widgets::Shaper` (the engine plus `FallbackRequests`, from `TextLayer::shaper()`): every label a table, kanban, mind map or chart measures asks once, on the frame it is first laid out; the caret's press-time layouts use it too. A face landing drops every widget layout (VA's `velm_font_add`), so each is measured again with it. `velm_widget_font_report()` gives, per kind, the labels measured and how many lack a glyph — the only way to see a chart's words | `widgets.rs`, `widgets/shaper.rs` (new), `caret.rs`, `caret/widget.rs`; VA's one token in `lib.rs` |
 
 `velm_escape` no longer parses `velm_caret_report`: `caret::gesture_cancel` answers whether a
 drag was in flight. VF2's four `#[allow(dead_code)]` are gone.
@@ -57,8 +58,13 @@ New browser steps in `web/tests/tools.e2e.mjs`, each with real CDP input:
 - A dialog owns the keyboard: Escape closes Export without leaving the board; Delete and a tool letter there do nothing (A/B: fails without the guard, "left the board for /boards.html").
 - Dark: a mind map's ink is light on the dark canvas (2,658 light pixels after, ~0 before).
 - Menu download rows without `export.js`: a download says nothing, a cancel nothing, a host's save "Exported board.csv.", a failure "Could not save board.csv: The disk is full." in the error tone, and the tone does not stick.
-- Hooks for other modules: the view-island toggle (first, rule after, pressed look, flipped from outside), the zoom-menu row (greyed with its reason, then run), removal, canvas-menu extras inside the placed menu, the `velm:snapping` events.
+- Hooks for other modules: the view-island toggle (ordered after the real minimap, rule after, pressed look, flipped from outside), the zoom-menu row (after *Zoom to fit* and the real *Zoom to selection*, greyed with its reason, then run), removal, canvas-menu extras inside the placed menu, the `velm:snapping` events. Test-only names, so the real `board-extras.js` and `arrange.js` rows do not collide with them.
 - Selection menu Copy and Cut fill the system clipboard as ⌘C does (the page's marker), so a ⌘V pastes the items; ⌘Z twice restores.
+- Every script in every widget (QA-4), on a sidecar velmd (the only kind that serves fonts) with `?token=`: Arabic, Japanese with kana and 🍎 in a table cell, a kanban card, a mind-map node and three chart categories, plus a Thai category in the chart alone. Every widget's measured labels and every drawn block end with no missing glyph; Geeza Pro, Apple Color Emoji, Hiragino Sans and **Ayuthaya** (Thai, asked for by the chart alone) each fetched once; then again from nothing in a fresh dark tab. A/B: before `lib.rs` passed the shaper, the chart kept 3 labels short of a glyph and Thai was never asked for.
+
+`--only <words>` runs just the steps whose name holds the words (for the self-contained ones).
+
+Native: `crates/vellum-web/tests/widget_fonts.rs` — a measured label asks for what Inter lacks, each character once, the kanji with their kana; a second question about the same words asks nothing; asking changes no measurement.
 
 Harness: `tools.e2e.mjs` and `structured.e2e.mjs` send every key as `keyDown` (a `rawKeyDown`
 Escape the page leaves alone opens chrome://settings/help in headless Chrome 158 on macOS, VA
@@ -86,6 +92,11 @@ assertive, the "!" badge), then saved (the error tone gone). New unit tests in
 - **VP-ARRANGE**: delete the three `#[allow(dead_code)]` on `clip.rs` `held`/`hold`/`generation`
   once `arrange.rs` calls them.
 - **boards.js (VA)**: the grid-view toggle wears the frame glyph, which reads as `#`.
+
+- **VG (or whoever holds `download/paint.rs`)**: pass `text.shaper()` instead of
+  `text.engine_mut()` to `WidgetLayer::push`, as `lib.rs` now does, so an exported widget's
+  words ask for their faces too; then the bare-engine `From` in `widgets/shaper.rs` goes.
+- **VA (lib.rs)**: done — the widget arm passes `self.text.shaper()`.
 
 ## Known gaps
 

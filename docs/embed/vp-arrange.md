@@ -162,6 +162,9 @@ The latest copy wins.
 - **Concurrent edits merge.** The commands write tree moves and placements and nothing else. So, for example, a group made while another peer moves a member merges cleanly, and undo takes back only this peer's group. This is tested in `vellum_project::arrange`.
 - **A delete can be revived.** Suppose a member is deleted on one peer while another peer groups it. Loro's movable tree resolves the concurrent delete and move by operation order, so the later move can bring the deleted member back inside the group. That is document-layer behaviour (`vellum_doc`) and is the same on the desktop. The test asserts that both peers converge on the same tree, not which of the two wins.
 
+- **An undone Ungroup brings the group back under a new id.** Loro's undo re-creates a deleted tree node instead of reviving it. The box, the members and the place are the same as before; only the id is new. Undoing any delete behaves this way, on both clients. `vellum_project::arrange`'s ungroup test asserts the structure, and the e2e test compares groups by position rather than by id.
+- **A locked item cannot be picked by a press**, so a right-click on one opens the canvas's menu. This is the desktop's rule (`pickable`, `begin_drag`). A selection made entirely of locked items reaches *Arrange* through the palette, as it does through the menu bar on the desktop, where the rows are greyed with the desktop's reason.
+
 ## Checks
 
 The heavy commands were run through `velm-lock.sh`.
@@ -180,10 +183,10 @@ Every row is driven by real input: right-clicks, hovers, clicks, drags and keys 
 
 | Row | Step |
 |---|---|
-| Menus | The selection menu's order (Arrange ▸ after Delete, Zoom to selection after the padlock). The submenu's 20 rows against `commands-table.js` (generated from `vellum_ui`). The printed chords. Greyed rows and their reasons against the desktop's gates. Placement, ← → Esc. |
+| Menus | The selection menu's order (Arrange ▸ after Delete, Zoom to selection after the padlock). The submenu's 20 rows against `commands-table.js` (generated from `vellum_ui`). The printed chords. Greyed rows and their reasons against the desktop's gates. The submenu's placement (right of the menu, level with Arrange, held on screen at the window's edge), ← → Esc. |
 | Bring forward / Send backward | Bring forward from the menu. ⌘[ (and the page does not go Back). ⌘]. Front and back from the submenu. A locked item refused. One undo and one redo each. |
 | Group / Ungroup | ⌘G: parents, union box, selection. A real drag on the group's empty box moves the members. A real corner-grip drag resizes the box and leaves the members. ⇧⌘U and the menu's Ungroup free and select the members. One undo and one redo each. |
-| Align ×6 | Each from the submenu: every edge lands on the selection's box, the other axis does not move, one undo and one redo. A locked item holds the box. All locked is greyed with the desktop's reason. |
+| Align ×6 | Each from the submenu: every edge lands on the selection's box, the other axis does not move, one undo and one redo. A locked item holds the box. All locked is greyed in the palette with the desktop's reason ("The selection is locked"), and a run is refused with nothing moved. |
 | Distribute ×2 | From the submenu: equal gaps, the outer two items stay, the other axis does not move, one undo and one redo. |
 | Zoom to selection | ⇧⌘2, the selection menu's row and the zoom menu all frame the item. With nothing selected it is greyed ("Select something first") and ⇧⌘2 does nothing. |
 | Palette | All 16 are registered. ⌘K, "align right", Enter. |
