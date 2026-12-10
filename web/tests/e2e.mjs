@@ -550,6 +550,8 @@ class Cdp {
 
 /** The Chrome this run drives, for `gpuFootprint`. */
 let chromeChild = null;
+/** `gpuFootprint` with the library up and no board open yet: what the boards' figures add to. */
+let libraryFootprint = null;
 
 /**
  * Chrome's GPU process as footprint(1) counts it, in MiB: its whole footprint, its GPU
@@ -797,6 +799,8 @@ async function hostedRun(cdp) {
     const gpu = await run(page, `if (!navigator.gpu) return 'no navigator.gpu'; return (await navigator.gpu.requestAdapter()) ? 'an adapter' : 'no adapter';`);
     console.log(`     WebGPU here: ${gpu}`);
     await until('velm:ready', () => run(page, `return hostLog.some((m) => m.type === 'velm:ready' && m.page === 'library');`), { timeout: 30000 });
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    libraryFootprint = gpuFootprint();
     const fatal = await run(page, `return hostLog.filter((m) => m.type === 'velm:error');`);
     check(fatal.length === 0, `errors: ${JSON.stringify(fatal)}`);
   });
@@ -1442,7 +1446,8 @@ async function hostedRun(cdp) {
     });
     console.log(`     after: ${again} of ${shown} picture pixels, ${differ} of ${box.w * box.h} pixels more than 40/255 from before`);
     const mib = (f) => (f ? `${f.total} (graphics ${f.graphics}, IOSurface ${f.surfaces})` : 'n/a');
-    console.log(`     Chrome's GPU process, MiB of footprint: awake ${mib(footprints.awake)}; resting ${mib(footprints.resting)}; asleep ${mib(footprints.asleep)}; shown again ${mib(footprints.again)}`);
+    const frames = await run(page, `return velmDoc().querySelectorAll('iframe.velm-tab-frame').length;`);
+    console.log(`     Chrome's GPU process, MiB of footprint: the library alone, before any board ${mib(libraryFootprint)}; with ${frames} board tabs, Alpha awake ${mib(footprints.awake)}; resting ${mib(footprints.resting)}; asleep ${mib(footprints.asleep)}; shown again ${mib(footprints.again)}`);
     check(again >= shown * 0.95, `the picture did not come back: ${again} of ${shown} pixels`);
     check(differ <= box.w * box.h * 0.005, `${differ} pixels differ from before it was hidden`);
   });
