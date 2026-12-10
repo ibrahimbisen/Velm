@@ -370,11 +370,13 @@ async function hover(page, x, y, modifiers = 0) {
   await mouse(page, 'mouseMoved', x, y, { button: 'none', modifiers });
 }
 
-async function click(page, x, y, { modifiers = 0, button = 'left' } = {}) {
+async function click(page, x, y, { modifiers = 0, button = 'left', count = 1 } = {}) {
   await hover(page, x, y, modifiers);
   const held = button === 'left' ? 1 : button === 'right' ? 2 : 4;
-  await mouse(page, 'mousePressed', x, y, { button, buttons: held, clickCount: 1, modifiers });
-  await mouse(page, 'mouseReleased', x, y, { button, buttons: 0, clickCount: 1, modifiers });
+  for (let n = 1; n <= count; n++) {
+    await mouse(page, 'mousePressed', x, y, { button, buttons: held, clickCount: n, modifiers });
+    await mouse(page, 'mouseReleased', x, y, { button, buttons: 0, clickCount: n, modifiers });
+  }
 }
 
 async function drag(page, from, to, { steps = 14 } = {}) {
@@ -968,7 +970,7 @@ async function run(pages, servers, boards) {
     await key(pageA, 'Escape');
   });
 
-  await step('a chord in a dialog, or in a field, is not the board\'s; with a word half typed ⌘G is', async () => {
+  await step('a chord in a dialog is not the board\'s; with a word half typed, ⌘] is — the word kept', async () => {
     await reset();
     await a.select([A, B]);
     const shape = await a.shape();
@@ -982,6 +984,21 @@ async function run(pages, servers, boards) {
     await key(pageA, 'Escape');
     await until('the dialog closed', () => a.ask(`return qa('dialog[open]').length === 0;`));
     check(J(await a.shape()) === J(shape), 'Save as dialog cancelled still did something');
+
+    // A word half typed into A, then ⌘]: the caret's field has the key, the caret does not
+    // claim it, so the board does — the word is settled (kept) and A goes forward.
+    await a.select([]);
+    const [x, y] = await a.toScreen(-170, -50);
+    await click(pageA, x, y);
+    await click(pageA, x, y, { count: 2 });
+    await until('the caret on A', () => a.ask(`return m.velm_caret_open() === true;`));
+    await key(pageA, 'x');
+    await key(pageA, ']', COMMAND);
+    await until('A forward', async () => J(await a.order()) === J([B, A, C]));
+    check(!(await a.ask(`return m.velm_caret_open() === true;`)), 'the caret is still open');
+    check(await a.ask(`return document.activeElement === document.body || document.activeElement === q('#canvas');`), 'the caret\'s field kept the keyboard');
+    await a.select([A]);
+    check((await a.ask(`return m.velm_selection_text();`)).includes('x'), 'the word typed was lost');
   });
 
   await step('the palette (⌘K) runs the arrange commands with the wasm\'s reasons', async () => {

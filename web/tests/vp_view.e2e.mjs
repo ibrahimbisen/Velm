@@ -988,7 +988,7 @@ async function standaloneRun(cdp) {
     const library = await api('GET', '/api/v1/library');
     const trashed = (library.trashed || library.deleted || []).map((entry) => entry.id || entry);
     const row = library.boards.find((b) => b.id === copyId);
-    check(trashed.includes(copyId) || (row && row.deleted), `the copy is not in Recently deleted: ${J({ trashed, row })}`);
+    check(trashed.includes(copyId) || (row && (row.trashed || row.deleted)), `the copy is not in Recently deleted: ${J({ trashed, row })}`);
 
     await boot(deck.id);
     await key(page, 'k', COMMAND);
@@ -1030,7 +1030,7 @@ async function hostedRun(cdp) {
   const openTab = async (board) => {
     await top(`velmWindow().velmShell.openTab(${J({ id: board.id, title: board.title })}); return true;`);
     await until(`${board.title} ready`, () =>
-      top(`const t = velmWindow().velmShell.tabs.find((t) => t.id === ${J(board.id)}); return Boolean(t) && t.state === 'ready' && Boolean(tabWindow(${J(board.id)}));`),
+      top(`const t = velmWindow().velmShell.tabs.find((t) => t.id === ${J(board.id)}); return Boolean(t) && t.state === 'ready' && Boolean(tabFrame(${J(board.id)}));`),
       { timeout: 60000 });
     await until(`${board.title}'s extras`, () => inTab(board.id, `return Boolean(window.velmExtras);`), { timeout: 10000 });
     await inTab(board.id, WATCH_STATUS);
@@ -1088,7 +1088,12 @@ async function hostedRun(cdp) {
     const farHits = site.hits.filter((h) => h === '/page-far.html').length;
     await top(`hostSend('velm:run-command', { id: 'FetchLinkPreviews' }); return true;`);
     if (pendingFar.wants.length) {
-      await until('"Fetching 1 link"', () => inTab(alpha.id, `return said().includes('Fetching 1 link');`), { timeout: 5000 });
+      const n = pendingFar.wants.length;
+      const sentence = `Fetching ${n} link${n === 1 ? '' : 's'}`;
+      await until(J(sentence), () => inTab(alpha.id, `return said().includes(${J(sentence)});`), { timeout: 5000 })
+        .catch(async (error) => {
+          throw new Error(`${error.message}; wants ${J(pendingFar.wants)}; said ${J(await inTab(alpha.id, 'return said();'))}`);
+        });
       await until('the far card fetched', () => site.hits.filter((h) => h === '/page-far.html').length > farHits, { timeout: 20000 });
     }
     await until('every card filled', async () => (await inTab(alpha.id, `const m = await mod(); return JSON.parse(m.velm_link_targets()).wants.length;`)) === 0, { timeout: 10000 });
