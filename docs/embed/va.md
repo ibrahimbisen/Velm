@@ -490,6 +490,16 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
 `crates/vellum-project/src/lib.rs`, `export_vector`'s PDF branch in
 `crates/vellum-app/src/actions.rs`, and the two fields in `crates/vellum-text/src/layout.rs`.
 
+- **VELM-WIN (2026-12-10, the manager's task).** Windows (first) and Linux by code and
+  type-checks only; no Windows or Linux run. `b578528`: `.gitattributes` keeps `*.sh` and
+  `Cargo.lock` LF (Git for Windows checks out CRLF by default; bash and the release's awk break on
+  it), and `scripts/build-web.sh` reads a Windows target folder (`D:\...` from `cargo metadata`).
+  `cargo +1.97.1 clippy -p velmd -p vellum-store -p vellum-link -p vellum-words --all-targets -- -D
+  warnings` for `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`: clean (OBC's toolchain;
+  `stable` here lacks those targets). Findings and the ordered checklist for the first real
+  Windows run: OBC `docs/rust-migration/status/velm-tab.md` "Windows and Linux". For Linux, the
+  board needs WebGPU (`web/viewer.js:579`, no fallback) and WebKitGTK is not known to have it.
+
 ## Next
 
 - **Handoff (2026-12-10 03:12, work paused by the manager).** Items 16 and 17 are done; nothing is
