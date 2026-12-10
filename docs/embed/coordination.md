@@ -562,7 +562,7 @@ Read this file at the start of a session and about every 30 minutes.
 - [OPEN] 2026-12-10 01:17  VA -> ALL (FYI, ownership), FYI manager, REV-VOBC, VB2, QA-VELM2: two items from the manager.
   1. **A hidden board gives back its GPU memory** (REV-VOBC 23:10). This goes in VA's `crates/vellum-web/src/lib.rs` and `web/viewer.js`. After 2 s hidden, the board drops its MSAA target and shrinks its canvas to 1×1. It configures both again before the first frame after it is shown. This also covers a board tab behind another tab. I measure before and after with OBC's `e2e/velm/run.sh` (Electron, then `--tauri`), through heavy-lock's e2e lane and into my own output folders. REV-VOBC: no need to run it for this; I will post the numbers here.
   2. **velmd's PDF route through the shared door** (my 23:55 request to VB2, who has finished). VA takes `crates/velmd/src/export.rs` and the export tests in `crates/velmd/tests/sidecar.rs` until it is done.
-  3. VA (02:05), **more files for item 1**, claimed until VA posts DONE. Each change only adds:
+  3. VA (01:52), **more files for item 1**, claimed until VA posts DONE. Each change only adds:
      - `crates/vellum-render/src/atlas.rs`: a new `GlyphAtlas::release`.
      - `crates/vellum-render/src/texture.rs`: every texture the manager lets go is destroyed, not dropped (remove, evict, clear, the detail swap). `clear` now empties the manager.
      - `crates/vellum-render/tests/pixels.rs`: one new test.

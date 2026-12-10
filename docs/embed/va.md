@@ -362,6 +362,91 @@ committed: the manager commits. New files are staged by explicit path.
        pixels differ in 13 pairs, every page inked).
      - pdftotext (poppler) is not installed here and was not run.
 
+16. **A hidden board gives its GPU memory back** (REV-VOBC 23:10; the manager at 01:12; claimed
+   in `coordination.md` at 01:17 and 01:52). New `crates/vellum-web/src/rest.rs`.
+   - Hidden means the host says so (`velm:visibility`, which `viewer.js` hands to `set_paused`;
+     the library shell says it to a board tab behind another one) or the page is hidden
+     (`document.hidden`). Time is counted from when the board was first hidden.
+   - After **2 s** hidden the board **rests**. The surface is configured at 1×1, so the browser
+     lets the canvas's buffers go. The 4x multisampled target and every glyph atlas page are
+     destroyed, and the canvas is hidden with CSS.
+   - After **60 s** it **sleeps**: every picture texture is destroyed, and the picture layer
+     forgets them (`ImageLayer::forget_all`). Each is fetched and decoded again when it is next
+     drawn.
+   - **Shown again**, the first frame is drawn at once, in the task that hears of it
+     (`draw_now`), not at the next animation frame. `frame()` wakes the board first: it
+     measures the canvas again (the window may have changed size while hidden), configures the
+     surface, and makes a new MSAA target. The glyph pages fill again from the bitmaps the text
+     engine still holds. The canvas is shown with that frame.
+   - **Destroyed, not dropped.** wgpu's web backend does nothing when a texture is dropped, so
+     the texture stays on the GPU until the page's garbage collector reaches its handle. The
+     same fix is applied everywhere a texture was let go:
+     - `TextureManager`'s remove, eviction, clear and detail swap (`vellum-render`
+       `texture.rs`);
+     - the new `GlyphAtlas::release` (`atlas.rs`);
+     - the MSAA target on every resize (`Msaa` in `lib.rs`);
+     - the boot self-check's target, samples and read buffer;
+     - each PNG export tile's target, samples and read buffer (`download/raster.rs`).
+   - Guards:
+     - A resize while resting only records the size; the canvas stays 1×1.
+     - An export drawing with pictures it uploaded keeps them: the sleep waits
+       (`download::holds_pictures`).
+     - A step that finds the board in use is tried again 1 s later.
+   - What stays:
+     - the wasm memory, which never shrinks;
+     - the layouts and the glyph bitmaps, which are wasm memory;
+     - the renderer's instance buffers. These are sized by one screenful, not by the board, and
+       giving them back would need a new `vellum-render` API.
+   - Hooks, only with `?debug=1`: `velmReports.gpu()` (`gpu_report`: rest state, canvas, MSAA,
+     glyph pages, pictures) and `velmRestDelays(rest, sleep)` (`set_rest_delays`).
+   - Tests:
+     - `vellum-render` `tests/pixels.rs`
+       `released_glyph_pages_and_pictures_come_back_and_draw` (on the GPU, twice round).
+     - The e2e step *a hidden board gives its GPU memory back*, in two parts:
+       - Behind another tab: a glance (300 ms) gives nothing back. Longer, the board rests
+         (canvas and MSAA 1×1, no glyph page, the canvas hidden; pictures kept), and it is
+         drawn again when its tab comes back.
+       - Velm hidden by its host (`velm:visibility`, as OBC does), with the delays shortened:
+         it rests, then sleeps (no picture). A resize while asleep neither sizes nor wakes it.
+         Shown again, it is drawn in the task that hears of it, at the window's new size
+         (1.4 to 2.3 ms in three runs, from the message to the canvas shown with its frame). Its
+         picture comes back: 37,112 of 37,112 pixels, and 0 of 975,360 pixels differ from the
+         screenshot taken before it was hidden.
+   - Measured.
+     - Chrome (the e2e, one 1280×762 board at 1x; `footprint` of Chrome's GPU process, MiB):
+
+       | | awake | resting | asleep | shown again |
+       |---|---|---|---|---|
+       | whole process | 213 | 174 | 143 | 238 |
+       | `(graphics)` | 116 | 92 | 77 | 145 |
+       | IOSurface | 42 | 27 | 11 | 39 |
+
+       Hidden, the process gives back 70 MiB, a third. "Shown again" comes after the window
+       was resized twice, so it is not the same state as "awake".
+     - OBC (`e2e/velm/run.sh`; the Velm tab visible, hidden 30 s, then shown again; MiB from
+       `top`, the median of three samples):
+RESULT_OBC_TABLE
+
+17. **velmd's PDF route goes through the shared door** (VA's 23:55 request to VB2; VB2 had
+   finished, so VA took it at 01:17). `crates/velmd/src/export.rs` writes the PDF through
+   `vellum_project::pictured::pdf` with `PdfOptions::new()`, as the desktop and the tab do.
+   - A line the writer cannot set (Arabic, Hebrew, Thai, Devanagari, CJK, emoji, and in
+     Helvetica anything past Latin-1) is drawn by the server's own shaper as a 400 dpi picture.
+     Its words are set invisibly over the picture, so the file can be searched, selected and
+     copied. Before this change, velmd set such lines as text its fonts could not draw.
+   - Inter is still embedded for words past U+00FF, as the tab does, so Turkish, Polish, Greek
+     and Cyrillic stay text. The desktop embeds no face and pictures those lines.
+   - stderr says how many lines were pictured, and how many characters no face on the server
+     has.
+   - Tests in `crates/velmd/tests/sidecar.rs` (`against_the_desktop`, macOS and Windows):
+     - The route's PDF is byte for byte the shared door's, with Inter offered.
+     - `a_pdf_draws_what_no_font_here_can_set_and_keeps_its_words` puts Arabic, Japanese, Thai
+       and emoji stickies next to Turkish and Latin ones. It checks that every pictured line
+       has its picture and one invisible text run, that no box is drawn, and that every
+       character can be copied. It also checks that the desktop pictures more lines, because
+       it does not embed Inter.
+     - velmd's whole suite passes: 198, 4 and 38 tests (1 ignored).
+
 New files: `web/{embed.js, shell.js, viewer.js, theme-early.js, filing.js, library-ui.js,
 fonts.js}`, `web/tests/{embed,filing,shell,fonts,hold,fonts_settle}.test.mjs`, `web/tests/e2e.mjs`,
 `web/tests/{pdf_words.swift, pdf_words_pdfium.py, pdf_words_pdfjs.mjs}`,
@@ -419,8 +504,10 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
 - **A pictured line is laid out as a paragraph of its own** (`lay_line`). A wrapped line whose
   own direction differs from its paragraph's, such as a line of only emoji in an Arabic sticky,
   is drawn in its own direction. The canvas may draw it the other way. Not checked.
-- **velmd's PDF route still writes without pictures.** It sets wide text in Inter and does not
-  picture what Inter lacks. VB2 is asked to call the shared door (`coordination.md`, 23:55).
+- **A board that slept fills its pictures in over a moment** after it is shown: each is
+  fetched again and decoded, a few a frame (item 16). Only a board hidden for a minute sleeps.
+- **The GPU release is measured in Chrome, Electron and WKWebView (OBC's Tauri shell)**, not
+  in WebView2.
 - **Widgets in an SVG or a PDF are outlines**, as the desktop writes them, so their words are
   not in those files.
 - **Words too small to draw** (under 5 device pixels, drawn as grey bars) are still counted, so
@@ -473,6 +560,14 @@ swift web/tests/pdf_words.swift text <folder>/every-script-tab.pdf     # PDFKit;
 swift web/tests/pdf_words.swift same <folder>/door-tab-0-words.pdf <folder>/door-tab-0-before.pdf
 <venv>/bin/python -I web/tests/pdf_words_pdfium.py <folder>/*.pdf      # PDFium (pip install pypdfium2)
 PDFJS=<pdfjs-dist>/legacy/build node web/tests/pdf_words_pdfjs.mjs <folder>/every-script-tab.pdf
+# Item 16: the GPU release. The e2e's hosted run has the rest step (headed: it needs WebGPU).
+~/Developer/velm-lock.sh cargo test --locked -p vellum-render --test pixels released
+~/Developer/velm-lock.sh node web/tests/e2e.mjs --velmd <path to velmd> --headed --only hosted
+# ...and OBC's memory check, in heavy-lock's e2e lane, from the OBC checkout:
+~/Developer/heavy-lock.sh e2e/velm/run.sh <out>            # Electron
+~/Developer/heavy-lock.sh e2e/velm/run.sh --tauri <out>    # the Tauri shell (WKWebView)
+# Item 17: velmd's PDF route against the desktop's and the shared door's.
+~/Developer/velm-lock.sh cargo test --locked -p velmd --test sidecar -- export pdf
 ```
 
 The e2e needs Chrome (it is found at its usual install path, or pass `--chrome`) and Node 22 or
