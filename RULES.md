@@ -36,10 +36,16 @@ What that forbids, in practice:
   refuses anything else, so renaming the extension orphans every board on the machine.
   This is why the `vellum-*` → `velm-*` crate rename is deliberately deferred.
 - **Delete is a trash, and it must stay one.** `Library::trash` records a path in the
-  sidecar and touches no file. `Library::purge` is the only thing in the application
-  that removes a `.vellum`; it is reachable from *Recently deleted* alone, and it is
-  confirmed. Nothing in the trash expires — no timer, no ninety days. A timer that
-  deletes a board is exactly what this rule forbids.
+  sidecar and touches no file. A `.vellum` is removed only when a person asks for it in
+  *Recently deleted* — *Delete permanently*, or *Empty Recently deleted* — and confirms.
+  Two places carry that out, and nothing else may remove a board: `Library::purge` on
+  the desktop, and velmd's `library_api::remove_board` for a tab
+  (`POST /api/v1/boards/{id}/purge` and `/api/v1/library/empty-trash`). velmd removes
+  exactly what `Library::purge` removes (the `.vellum`, then its `-wal` and `-shm`;
+  pictures stay) and refuses a board that is not in Recently deleted;
+  `crates/velmd/tests/rule_zero.rs` fails the build on a removal anywhere else in velmd.
+  Nothing in the trash expires — no timer, no ninety days. A timer that deletes a board
+  is exactly what this rule forbids.
 - **Never widen a destructive path to "fix" it.** Delete honours locks; `Board::remove`
   refuses an id twice. If one of those looks like it is in the way, it is doing its job.
 - **Verify against a copy, never the original.** Before anything that touches storage,
@@ -186,13 +192,16 @@ cargo clippy --workspace --all-targets    # must be zero warnings
 
 Two things about the suite that will otherwise waste your afternoon:
 
-**`vellum-render`'s `glass_budget.rs` is load-sensitive and will fail spuriously.** Its
-assertions are GPU wall-clock against a 500µs budget, and `cargo test` runs test binaries
-in parallel, so the suite competes with itself for the one GPU. Measured on an 8-core
-laptop: 1109µs (fail) under load, passing on the same commit when quiet. **A failure here
-is a scheduling artefact until reproduced on an idle machine** — re-run it alone with
-`cargo test -p vellum-render --test glass_budget` before believing it, and do not "fix" it
-by raising the budget.
+**`vellum-render`'s `glass_budget.rs` is load-sensitive.** Its assertions are GPU time
+(timestamp queries) plus CPU encode time against a 500µs budget, and `cargo test` runs test
+binaries in parallel, so the suite competes with itself for the one GPU. Measured on an 8-core
+laptop: 1109µs (fail) under load, passing on the same commit when quiet. Re-run it alone with
+`cargo test -p vellum-render --test glass_budget` before believing a budget failure, and do
+not "fix" it by raising the budget. **A failure that repeats on a quiet machine is not load**:
+on Apple M6 / macOS 27 it failed every run because the timestamps were resolved in the same
+command buffer as the work, Metal resolved before the closing sample was written, and the GPU
+half read as zero (the budget tests passed on CPU time alone). The resolve now has its own
+submit, and an out-of-order bracket or a zero GPU time fails as a broken measurement.
 
 **The reference-board tests skip cleanly when the exports are absent**, which is the case
 on every fresh clone and in CI. They look for a `.rtb` and an `.html` capture by
