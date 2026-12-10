@@ -92,7 +92,7 @@ test('a message is read only from the expected window, on this origin, in the pr
   assert.equal(readMessage({ ...good, data: [1] }, parent, 'http://app.local'), null);
 });
 
-test('velm:init is validated: base, printable token, look, title, link mode and file saving', () => {
+test('velm:init is validated: base, printable token, look, title, link mode, file saving and settings', () => {
   const init = readInit({ apiBase: 'http://127.0.0.1:5000', token: 'a'.repeat(64), theme: 'dark', colors: { accent: '#007cf7' }, font: 'Inter', title: '  Plan  ' }, PAGE);
   assert.deepEqual(init, {
     apiBase: 'http://127.0.0.1:5000/',
@@ -104,7 +104,10 @@ test('velm:init is validated: base, printable token, look, title, link mode and 
     title: 'Plan',
     links: 'host',
     files: 'page',
+    settings: 'page',
   });
+  assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', settings: 'host' }, PAGE).settings, 'host');
+  assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', settings: 'HOST' }, PAGE).settings, 'page', 'only "host" hands settings up');
   assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', clock: '24' }, PAGE).clock, '24');
   assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', clock: '12' }, PAGE).clock, '12');
   assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', clock: 'h23' }, PAGE).clock, null, 'only the two words');

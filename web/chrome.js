@@ -9,7 +9,11 @@
 // # Two islands, placed where a Miro hand already reaches
 //
 //   top-left       ← back · board name ▾ (the Board menu) · connection
-//   bottom-right   − · 100% ▾ · + │ fit
+//   bottom-right   [other modules' toggles │] − · 100% ▾ · + │ fit
+//
+// Other modules add to both without touching this file: Board menu rows (`addBoardAction`),
+// view-island buttons such as the minimap toggle (`addViewAction`) and zoom-menu rows after
+// *Zoom to fit* such as *Zoom to selection* (`addZoomAction`).
 //
 // `docs/04-ui-reference.md` §1 is the authority for *where*: the board's identity and its
 // menu top-left, the zoom cluster one pill in the bottom-right corner — and the native app
@@ -76,6 +80,11 @@ let mounted = null;
 /// before `mountChrome` runs — mount order across `index.html`'s imports is not promised.
 const boardActions = [];
 let actionSerial = 0;
+/// Buttons other modules have put at the start of the view island (`addViewAction`), and rows
+/// they have put in the zoom menu after *Zoom to fit* (`addZoomAction`). Module-level for the
+/// same reason.
+const viewActions = [];
+const zoomActions = [];
 
 const isMac = typeof navigator !== 'undefined'
   && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
@@ -168,6 +177,15 @@ const CSS = `
    island's 4px padding keeps it clear of the island's own edge. */
 .velm-chrome-btn:focus-visible { outline: 2px solid var(--velm-focus); outline-offset: 1px; }
 .velm-chrome-btn[disabled] { color: var(--velm-text-dim); }
+/* A toggle that is on (\`addViewAction\`'s \`pressed\`), drawn as the palette draws an armed tool. */
+.velm-chrome-btn[aria-pressed='true'] { background: var(--velm-selected); color: var(--velm-accent-text); }
+@media (hover: hover) {
+  .velm-chrome-btn[aria-pressed='true']:hover:not([disabled]) {
+    background: var(--velm-accent-strong);
+    color: var(--velm-accent-text);
+  }
+}
+.velm-chrome-view-extras { display: contents; }
 
 .velm-chrome-btn svg {
   display: block;
@@ -457,17 +475,83 @@ export function shortcutLabel(spec) {
  */
 export function addBoardAction(action) {
   if (!action || typeof action.run !== 'function' || !action.label) return () => {};
-  const id = action.id || `action-${++actionSerial}`;
-  const existing = boardActions.findIndex((entry) => entry.id === id);
-  const entry = { order: 100, ...action, id, serial: ++actionSerial };
-  if (existing >= 0) boardActions.splice(existing, 1, entry);
-  else boardActions.push(entry);
-  if (mounted) mounted.renderTitle();
-  return () => {
-    const at = boardActions.indexOf(entry);
-    if (at >= 0) boardActions.splice(at, 1);
+  return register(boardActions, action, () => {
     if (mounted) mounted.renderTitle();
+  });
+}
+
+/** Put `action` in `list` under its id (replacing one of the same id); answers the remover. */
+function register(list, action, changed) {
+  const id = action.id || `action-${++actionSerial}`;
+  const existing = list.findIndex((entry) => entry.id === id);
+  const entry = { order: 100, ...action, id, serial: ++actionSerial };
+  if (existing >= 0) list.splice(existing, 1, entry);
+  else list.push(entry);
+  changed();
+  return () => {
+    const at = list.indexOf(entry);
+    if (at >= 0) list.splice(at, 1);
+    changed();
   };
+}
+
+const inOrder = (list) => list.slice().sort((a, b) => (a.order - b.order) || (a.serial - b.serial));
+
+/** What a registered function answers, or `fallback` when it throws. */
+function ask(fn, fallback) {
+  try {
+    return fn();
+  } catch (error) {
+    console.error(error);
+    return fallback;
+  }
+}
+
+/**
+ * Put a button at the start of the view island — the zoom cluster, bottom-right — where the
+ * Mac's cluster has its minimap toggle (`vellum-ui` `status.rs`), with a rule after it.
+ *
+ *     const remove = addViewAction({ id: 'minimap', label: 'Minimap', icon: ICONS.minimap,
+ *                                    hint: shortcutLabel('Mod+Alt+M'), run: toggle,
+ *                                    pressed: () => shown, order: 10 });
+ *
+ * `icon` is an `ICONS` entry (`icons.js`) and required: the island's buttons are icons, named
+ * by `label` (`aria-label`) and by a tooltip of `label` and `hint`. `pressed`, optional, makes
+ * the button a toggle (`aria-pressed`, drawn as the palette draws an armed tool); it is read
+ * when the button is drawn, after every `run`, on every frame while the island is up, and on
+ * `refreshViewActions()`, so a toggle flipped some other way (a key, the palette) shows at
+ * once. The button waits for the board, as the zoom buttons do. `order` sorts (lower first);
+ * the same `id` twice replaces the first. Callable before or after `mountChrome`. Returns a
+ * function that takes the button back out.
+ */
+export function addViewAction(action) {
+  if (!action || typeof action.run !== 'function' || !action.label || !action.icon) return () => {};
+  return register(viewActions, action, () => {
+    if (mounted) mounted.renderView();
+  });
+}
+
+/** Read every view button's `pressed` again now (it is also read on every frame). */
+export function refreshViewActions() {
+  if (mounted) mounted.syncView();
+}
+
+/**
+ * Put a row in the zoom menu (the percentage, bottom-right), after *Zoom to fit* — where the
+ * Mac's zoom menu has *Zoom to selection*.
+ *
+ *     addZoomAction({ id: 'zoom-selection', label: 'Zoom to selection',
+ *                     hint: shortcutLabel('Mod+Shift+2'), run: zoomToSelection,
+ *                     available: () => (selected ? true : 'Select something first') });
+ *
+ * `available`, optional, is asked as the menu opens: `true` for a row that can run, `false`
+ * or a sentence saying why not for a greyed one (the sentence is its tooltip, as the Mac
+ * says why on hover). `icon` and `hint` as for `addBoardAction`. Callable before or after
+ * `mountChrome`. Returns a function that takes the row back out.
+ */
+export function addZoomAction(action) {
+  if (!action || typeof action.run !== 'function' || !action.label) return () => {};
+  return register(zoomActions, action, () => {});
 }
 
 /**
@@ -608,6 +692,8 @@ export function mountChrome(mod, { canvas, boardId, boardTitle, token } = {}) {
     syncTimer: 0,
     trigger: null,
     renderTitle: () => {},
+    renderView: () => {},
+    syncView: () => {},
     setTitle: () => {},
     unmount: () => {},
   };
@@ -671,6 +757,7 @@ export function mountChrome(mod, { canvas, boardId, boardTitle, token } = {}) {
         row.append(key);
       }
       if (item.disabled) row.disabled = true;
+      if (item.title) row.title = item.title;
       row.addEventListener('click', () => {
         closeMenu(true);
         try {
@@ -766,9 +853,7 @@ export function mountChrome(mod, { canvas, boardId, boardTitle, token } = {}) {
   let titleText = boardTitle || boardId || '';
   let titleNode = null;
 
-  const boardMenuItems = () => boardActions
-    .slice()
-    .sort((a, b) => (a.order - b.order) || (a.serial - b.serial))
+  const boardMenuItems = () => inOrder(boardActions)
     .map((action) => ({
       label: action.label,
       hint: action.hint,
@@ -896,6 +981,17 @@ export function mountChrome(mod, { canvas, boardId, boardTitle, token } = {}) {
           items.push({ label: 'Zoom out', hint: '−', icon: ICONS.minus, run: zoomOut });
         }
         if (canFit) items.push({ label: 'Zoom to fit', hint: '0', icon: ICONS.fit, run: fitBoard });
+        for (const action of inOrder(zoomActions)) {
+          const available = typeof action.available === 'function' ? ask(action.available, false) : true;
+          items.push({
+            label: action.label,
+            hint: action.hint,
+            icon: action.icon,
+            run: action.run,
+            disabled: available !== true,
+            title: typeof available === 'string' ? available : '',
+          });
+        }
         if (canZoom) {
           ZOOM_PRESETS.forEach((preset, index) => items.push({
             label: `Zoom to ${Math.round(preset * 100)}%`,
@@ -922,6 +1018,11 @@ export function mountChrome(mod, { canvas, boardId, boardTitle, token } = {}) {
     fit = button('Zoom to fit', 'Zoom to fit (0)', ICONS.fit, fitBoard);
     fit.disabled = !ready;
   }
+  // Other modules' buttons (`addViewAction`) come first, as the Mac's minimap toggle does, in
+  // a box that is no box (`display: contents`): each is one of the island's own controls.
+  const extras = document.createElement('span');
+  extras.className = 'velm-chrome-view-extras';
+  view.append(extras);
   view.append(...controls);
   if (readout && readout.tagName === 'SPAN') view.prepend(readout);
   if (fit) {
@@ -930,7 +1031,36 @@ export function mountChrome(mod, { canvas, boardId, boardTitle, token } = {}) {
   }
   const allControls = fit ? controls.concat([fit]) : controls;
 
-  if (!bar.childElementCount && !view.childElementCount) {
+  const syncView = () => {
+    for (const node of extras.querySelectorAll('.velm-chrome-btn')) {
+      const action = viewActions.find((entry) => entry.id === node.dataset.action);
+      if (!action || typeof action.pressed !== 'function') continue;
+      const on = String(Boolean(ask(action.pressed, false)));
+      if (node.getAttribute('aria-pressed') !== on) node.setAttribute('aria-pressed', on);
+    }
+  };
+  const renderView = () => {
+    extras.textContent = '';
+    const list = inOrder(viewActions);
+    for (const action of list) {
+      const node = button(action.label, action.hint ? `${action.label} (${action.hint})` : action.label,
+        action.icon, () => {
+          if (!ready) return;
+          ask(action.run, undefined);
+          syncView();
+        });
+      node.dataset.action = action.id;
+      node.disabled = !ready;
+      extras.append(node);
+    }
+    if (list.length && (allControls.length || readout)) extras.append(divider());
+    syncView();
+  };
+  session.renderView = renderView;
+  session.syncView = syncView;
+
+  renderView();
+  if (!bar.childElementCount && !allControls.length && !readout && !viewActions.length) {
     menu.remove();
     document.removeEventListener('pointerdown', onOutside, true);
     window.removeEventListener('resize', onResize);
@@ -1033,7 +1163,9 @@ export function mountChrome(mod, { canvas, boardId, boardTitle, token } = {}) {
         if (!ready) {
           ready = true;
           for (const control of allControls) control.disabled = false;
+          for (const node of extras.querySelectorAll('.velm-chrome-btn')) node.disabled = false;
         }
+        syncView();
         // `"<device zoom> <cx> <cy> <css zoom>"`. The fourth field is the zoom a person reads —
         // world units per CSS pixel, Miro's 100% = 1 — where the first counts device pixels and
         // reads 200% at Miro's 100% on a Retina screen. A build without it still shows the

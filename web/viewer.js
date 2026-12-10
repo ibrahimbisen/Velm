@@ -30,6 +30,9 @@ import {
   sanitizeFont,
   systemTheme,
 } from './embed.js';
+// Static, not loaded with the editing interface: the hold has to be listening from the first
+// moment of boot (QA-6), long before the board knows whether it can be edited.
+import { holdInput } from './pictures.js';
 
 const BOOT_POLL_MS = 50;
 /** A boot that has not finished in a minute is not going to. */
@@ -66,14 +69,20 @@ let boardTitle = null;
 
 /** VF2's link-card fill (`links.js` `mountLinkPreviews`): `{module, loop}` once mounted. */
 let linkPreviews = null;
+/** The machine's faces for scripts and emoji Inter lacks (`fonts.js`, QA-4), once mounted. */
+let fontLoop = null;
+
+/** What is said when what was pasted or dropped while the board opened cannot go on it. */
+const HELD_READ_ONLY = 'This board cannot be edited, so what you pasted or dropped was not added.';
+const HELD_NO_TOOLS = 'The board’s editing tools did not load, so what you pasted or dropped was not added.';
 
 /**
- * The window `links.js` is handed. It asks nothing while `document.hidden`, but a tab the shell
- * has put behind another (`velm:visibility`, `wantPaused`) is not hidden in that sense — only a
- * whole page is — so its `document.hidden` is this tab's own visibility as well. `fetch` is
- * looked up at each call, so `embed.js`'s authorising fetch is the one used.
+ * The window `links.js` and `fonts.js` are handed. They ask nothing while `document.hidden`, but
+ * a tab the shell has put behind another (`velm:visibility`, `wantPaused`) is not hidden in that
+ * sense — only a whole page is — so its `document.hidden` is this tab's own visibility as well.
+ * `fetch` is looked up at each call, so `embed.js`'s authorising fetch is the one used.
  */
-const linkWindow = {
+const loopWindow = {
   fetch: (...args) => window.fetch(...args),
   setTimeout: (fn, ms) => window.setTimeout(fn, ms),
   clearTimeout: (timer) => window.clearTimeout(timer),
@@ -89,6 +98,23 @@ const linkWindow = {
  * many cards on screen still lack something (`velm_link_wants`, which only reads). `mounted:
  * false` on a page with no loop — not editable, or no `links.js` in this build.
  */
+/** `velmReports.fonts()`: the font loop's state and the board's NO GLYPH count. */
+function fontReport() {
+  const board = typeof velm.velm_font_report === 'function' ? velm.velm_font_report() : 'none';
+  if (!fontLoop) return { mounted: false, board };
+  const { state } = fontLoop;
+  return {
+    mounted: true,
+    live: state.live,
+    off: state.off,
+    out: state.out,
+    queued: state.queue.length,
+    asked: state.asked,
+    loaded: state.loaded.map((face) => ({ ...face })),
+    board,
+  };
+}
+
 function linkReport() {
   if (!linkPreviews) return { mounted: false };
   const { module, loop } = linkPreviews;
@@ -99,7 +125,7 @@ function linkReport() {
     /* unknown */
   }
   const { live, off, out, seen, ready } = loop.state;
-  const hidden = linkWindow.document.hidden;
+  const hidden = loopWindow.document.hidden;
   return { mounted: true, live, off, out, asked: seen.size, waiting: ready.length, wanting, hidden };
 }
 
@@ -141,6 +167,25 @@ function islandReach(doc) {
 function fail(message) {
   if (status) status.textContent = message;
   console.error(message);
+}
+
+/**
+ * A passing remark, in the status line: once the board is up `status.js` shows what is written
+ * there as a toast, as it does `tools.js`'s `say`.
+ */
+function remark(message) {
+  if (status && message) status.textContent = message;
+}
+
+/**
+ * Hands back what was held while the board opened (QA-6): pastes as the same paste again, a
+ * drop to pictures.js, one picture after the other.
+ */
+function giveBack(held, pictures) {
+  return held.release({
+    drop: (record) => (pictures ? pictures.placeDrop(record) : false),
+    idle: () => (pictures ? pictures.idle() : Promise.resolve()),
+  });
 }
 
 /** Tell VH's `status.js` (or anyone else) how boot is going. */
@@ -283,7 +328,7 @@ function handFilesToHost(host) {
   const waiting = new Map();
   host.on('velm:file-saved', (data) => {
     const finish = waiting.get(data.id);
-    if (finish) finish(data.saved === true);
+    if (finish) finish(data.saved === true, data.error);
   });
   window.addEventListener('velm:save-file', (event) => {
     const detail = event.detail;
@@ -292,12 +337,16 @@ function handFilesToHost(host) {
     event.preventDefault();
     serial += 1;
     const id = `save-${serial}`;
-    detail.saving = new Promise((resolve) => {
+    // `true` once the host wrote the file, `false` when the person cancelled (or, after ten
+    // minutes, when nobody knows: nothing is said), and a rejection with the host's own words
+    // when the write failed, which `export.js` says (QA-2, VWEB 18:40).
+    detail.saving = new Promise((resolve, reject) => {
       const timer = setTimeout(() => finish(false), SAVE_LIMIT_MS);
-      function finish(saved) {
+      function finish(saved, error) {
         clearTimeout(timer);
         waiting.delete(id);
-        resolve(saved);
+        if (!saved && typeof error === 'string' && error.trim()) reject(new Error(error.trim().slice(0, 300)));
+        else resolve(saved);
       }
       waiting.set(id, finish);
       detail.blob.arrayBuffer().then(
@@ -309,7 +358,7 @@ function handFilesToHost(host) {
             mime: cleanMimeType(detail.type || detail.blob.type),
             bytes,
           }),
-        () => finish(false),
+        () => finish(false, 'the file could not be read'),
       );
     });
   });
@@ -360,7 +409,26 @@ async function main() {
     forwardToShell();
     return;
   }
+  // ⚠ **What is pasted or dropped while the board opens is held from here** (QA-6), and handed
+  // back once everything that takes it is mounted. Before, a paste in that gap found no
+  // listener, or a board that answered "not editable", and was gone without a word.
+  const held = holdInput(window, { say: remark });
+  const board = { editing: false, pictures: null };
+  try {
+    await openBoard(held, board);
+  } finally {
+    // Whichever way the board went, nothing stays held: a hold left on would swallow every
+    // later paste. Each does nothing once the board has released or refused.
+    if (board.editing) void giveBack(held, board.pictures);
+    else held.refuse(null);
+  }
+}
 
+/**
+ * Everything after the hold: the connection, the module, the board, its interface.
+ * `board.editing` and `board.pictures` say what `main` may hand held input to.
+ */
+async function openBoard(held, board) {
   // VH's loading / error / no-WebGPU states, when that module is in this build.
   const statusModule = await optional('./status.js');
   if (statusModule && typeof statusModule.mountStatus === 'function') statusModule.mountStatus(document);
@@ -440,6 +508,9 @@ async function main() {
       camera: () => (typeof velm.camera_report === 'function' ? velm.camera_report() : null),
       view: () => (typeof velm.view_report === 'function' ? velm.view_report() : null),
       links: () => linkReport(),
+      fonts: () => fontReport(),
+      /** QA-6's hold: `holding` until the board can take input, then `released` or `refusing`. */
+      held: () => ({ mode: held.mode, size: held.size }),
     });
   }
 
@@ -507,6 +578,18 @@ async function main() {
   // Standalone, the bar shows the id until the name is known: asked once, beside the boot.
   if (!hosted && id) void nameFromServer(id, token);
 
+  // The machine's own faces for the scripts and emoji Inter lacks, from velmd, as the board's
+  // words need them (QA-4). Every board, read-only ones too: drawing words is not an edit.
+  // Started before the board has settled, so the first frames' words are asked for at once.
+  const fonts = await optional('./fonts.js');
+  if (fonts && typeof fonts.mountFonts === 'function') {
+    fontLoop = fonts.mountFonts(velm, {
+      apiBase: hosted ? apiBase.replace(/\/+$/, '') : '',
+      token: hosted ? null : token,
+      win: loopWindow,
+    });
+  }
+
   const booted = await settle();
   announce(booted);
   if (booted.state !== 'ready') {
@@ -559,11 +642,19 @@ async function main() {
       const pictures = picturesModule.mountPictures(velm, { canvas, blobBase, blobSuffix });
       toolsModule.mountTools(velm, { canvas, onPickPicture: pictures ? () => pictures.pick() : undefined });
       inspectModule.mountInspector(velm, { canvas });
+      board.pictures = pictures;
+      board.editing = true;
     } catch (error) {
       // The board still shows and syncs; only its editing interface is missing. Said, and the
       // tab still says ready below — a tab that never does is one the shell shows loading.
       fail(`The board's editing tools could not load: ${String(error && error.message ? error.message : error)}`);
+      held.refuse(HELD_NO_TOOLS);
     }
+  } else {
+    // Nothing can be added here: what was pasted or dropped is said, now and from now on,
+    // rather than lost in silence — or, for a dropped file, opened by the browser in place of
+    // the board.
+    held.refuse(HELD_READ_ONLY);
   }
 
   // ⚠ **Ready only now** (QA-6): once the paste listener is there and editing is on, so a
@@ -598,10 +689,39 @@ async function main() {
     // so in a host `embed.js` authorises it like every other request.
     const links = await optional('./links.js');
     if (links && typeof links.mountLinkPreviews === 'function') {
-      const loop = links.mountLinkPreviews(velm, { apiBase: apiRoot, token: hosted ? null : token, win: linkWindow });
+      const loop = links.mountLinkPreviews(velm, { apiBase: apiRoot, token: hosted ? null : token, win: loopWindow });
       if (loop) linkPreviews = { module: links, loop };
+      // Settings ▸ *Fetch link previews* (VP-VIEW's board-extras.js raises this at its mount
+      // with the stored value, and on every change). Off: the loop stops, as velmd then answers
+      // offline cards. On again: a fresh loop, which asks again from nothing seen.
+      window.addEventListener('velm:link-previews', (event) => {
+        const on = !(event.detail && event.detail.on === false);
+        if (!on && linkPreviews) {
+          linkPreviews.loop.stop();
+          linkPreviews = null;
+        } else if (on && !linkPreviews) {
+          const again = links.mountLinkPreviews(velm, { apiBase: apiRoot, token: hosted ? null : token, win: loopWindow });
+          if (again) linkPreviews = { module: links, loop: again };
+        }
+      });
     }
+    // VP-ARRANGE's Arrange menu, Zoom to selection, Save as… and the clipboard shared by board
+    // tabs (coordination.md 18:30).
+    const arrange = await optional('./arrange.js');
+    if (arrange && typeof arrange.mountArrange === 'function') arrange.mountArrange(velm, mountArgs);
   }
+
+  // VP-VIEW's palette (⌘K), shortcuts sheet, About, minimap, start view, presentation and
+  // settings (coordination.md 18:45).
+  const extras = await optional('./board-extras.js');
+  if (extras && typeof extras.mountBoardExtras === 'function') {
+    extras.mountBoardExtras(velm, { ...mountArgs, host, hosted, editable: editable === 'yes', item: params.get('item') });
+  }
+
+  // ⚠ **Everything that takes a paste or a drop is mounted now** — pictures.js, tools.js,
+  // import.js's Miro paste, arrange.js's items — so what was held while the board opened goes
+  // back, in the order it came (QA-6). Not awaited: a held picture may take a while to send.
+  if (board.editing) void giveBack(held, board.pictures);
 
   // Fixtures, on request — the only honest check of an input path, runnable on the device.
   const fixture = params.get('selftest');

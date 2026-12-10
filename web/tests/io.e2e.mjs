@@ -557,6 +557,102 @@ try {
     await until('the dialog to close', () => evaluate(`!document.querySelector('dialog.velm-io-dialog[open]')`));
   });
 
+  await step('export: “Exported” only once a host saved it; a cancel says nothing; a failure says why (QA-2)', async () => {
+    // A stand-in host on the page (what `viewer.js` does under `files: "host"`), and a catcher
+    // for download links, so nothing reaches a real Downloads folder.
+    await evaluate(`(() => {
+      window.__save = { mode: 'handed', asked: [], downloads: [] };
+      window.addEventListener('velm:save-file', (event) => {
+        const save = window.__save;
+        if (save.mode === 'handed') return;
+        save.asked.push(event.detail.name);
+        event.preventDefault();
+        event.detail.saving = save.mode === 'saved' ? Promise.resolve(true)
+          : save.mode === 'cancelled' ? Promise.resolve(false)
+          : Promise.reject(new Error('Permission denied (os error 13)'));
+      });
+      document.addEventListener('click', (event) => {
+        const link = event.target && event.target.closest ? event.target.closest('a[download]') : null;
+        if (!link) return;
+        event.preventDefault();
+        window.__save.downloads.push(link.download);
+      }, true);
+      return true;
+    })()`);
+    const toast = () => evaluate(`(() => {
+      const node = document.querySelector('.velm-state-toast');
+      return node ? { hidden: node.hidden, text: node.textContent, tone: node.dataset.tone || '',
+        live: node.getAttribute('aria-live'), line: document.getElementById('velm-status').textContent } : null;
+    })()`);
+    const exportCsv = async (mode) => {
+      await evaluate(`(() => {
+        window.__save.mode = ${JSON.stringify(mode)};
+        const node = document.querySelector('.velm-state-toast');
+        if (node) { node.hidden = true; }
+        window.velmExport.open({ scope: 'board' });
+        return true;
+      })()`);
+      await until('the export dialog', () => evaluate(`Boolean(document.querySelector('dialog.velm-io-dialog[open] input[type=radio][value=csv]'))`));
+      await evaluate(`(() => {
+        const dialog = document.querySelector('dialog.velm-io-dialog[open]');
+        dialog.querySelector('input[type=radio][value=csv]').click();
+        dialog.querySelector('.velm-io-btn[data-kind=primary]').click();
+        return true;
+      })()`);
+      await until('the dialog to close', () => evaluate(`!document.querySelector('dialog.velm-io-dialog[open]')`));
+    };
+    const quiet = async (what) => {
+      // Long enough for a promise that settled at once and a MutationObserver turn, many times.
+      await sleep(700);
+      const now = await toast();
+      check(now && now.hidden && !/Exported|Backed up|could not/i.test(now.line), `${what}: nothing is said`, now);
+    };
+
+    await exportCsv('handed');
+    const handed = await evaluate('window.__save.downloads.slice()');
+    check(handed.length === 1 && /\.csv$/.test(handed[0]), 'a download link was clicked', handed);
+    await quiet('a download, which no browser confirms');
+    const name = handed[0];
+
+    await exportCsv('cancelled');
+    await quiet('the save panel closed');
+
+    await exportCsv('saved');
+    let shown = await until('the saved toast', async () => {
+      const now = await toast();
+      return now && !now.hidden ? now : null;
+    });
+    check(shown.text === `Exported ${name}.` && shown.tone === '' && shown.live === 'polite', 'the desktop’s words, plainly', shown);
+
+    // The same words again are a second export, and are said again.
+    await exportCsv('saved');
+    shown = await until('the second saved toast', async () => {
+      const now = await toast();
+      return now && !now.hidden ? now : null;
+    });
+    check(shown.text === `Exported ${name}.`, 'said again', shown);
+
+    await exportCsv('failed');
+    shown = await until('the failure toast', async () => {
+      const now = await toast();
+      return now && !now.hidden && now.tone ? now : null;
+    });
+    check(shown.text === `Could not save ${name}: Permission denied (os error 13).`, 'what failed, and why', shown);
+    check(shown.tone === 'error' && shown.live === 'assertive', 'worn as a failure, read out at once', shown);
+    const badge = await evaluate(`getComputedStyle(document.querySelector('.velm-state-toast'), '::before').content`);
+    check(badge === '"!"', 'the danger mark before the words', badge);
+    await shoot('export-failed-toast');
+
+    await exportCsv('saved');
+    shown = await until('a plain toast after the failure', async () => {
+      const now = await toast();
+      return now && !now.hidden && !now.tone ? now : null;
+    });
+    check(shown.text === `Exported ${name}.` && shown.live === 'polite', 'the failure’s tone does not stick', shown);
+    const asked = await evaluate('window.__save.asked.slice()');
+    check(asked.length === 5 && asked.every((n) => n === name), 'the host was asked for the same file each time', asked);
+  });
+
   await step('import: ⌘V of a Miro board lands in the open board, selected', async () => {
     const pasted = await evaluate(`(async () => {
       const velm = await import('/vellum_web.js');

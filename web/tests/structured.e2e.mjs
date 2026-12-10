@@ -154,6 +154,9 @@ async function startVelmd(dataDir) {
 
 // ── Chrome over the DevTools protocol ────────────────────────────────────────
 
+/** The longest any one DevTools command may take before its step fails. */
+const CDP_TIMEOUT_MS = 90_000;
+
 class Cdp {
   constructor(socket) {
     this.socket = socket;
@@ -187,7 +190,26 @@ class Cdp {
     this.serial += 1;
     const id = this.serial;
     this.socket.send(J({ id, method, params, sessionId }));
-    return new Promise((resolve, reject) => this.waiting.set(id, { resolve, reject, method }));
+    return new Promise((resolve, reject) => {
+      // ⚠ Bounded (VA 18:26), so a page that stops answering — sent to the background, its
+      // frames stopped, an `awaitPromise` waiting on one — fails its step instead of holding
+      // `velm-lock.sh` for everyone.
+      const timer = setTimeout(() => {
+        if (this.waiting.delete(id)) reject(new Error(`${method}: no answer in ${CDP_TIMEOUT_MS / 1000} s`));
+      }, CDP_TIMEOUT_MS);
+      timer.unref();
+      this.waiting.set(id, {
+        method,
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+    });
   }
 
   close() {
@@ -351,7 +373,9 @@ async function key(page, k, modifiers = 0) {
   const base = { key: k, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers };
   await page.cdp.send(
     'Input.dispatchKeyEvent',
-    text ? { type: 'keyDown', ...base, text, unmodifiedText: text } : { type: 'rawKeyDown', ...base },
+    // ⚠ `keyDown`, never `rawKeyDown`: in headless Chrome 158 on macOS a `rawKeyDown` Escape the
+    // page leaves alone opens chrome://settings/help in front, and the board's frames stop (VA 18:26).
+    { type: 'keyDown', ...base, ...(text ? { text, unmodifiedText: text } : {}) },
     page.sessionId,
   );
   await page.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, page.sessionId);

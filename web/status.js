@@ -18,7 +18,12 @@
 //   ready       nothing — the board is the proof. The diagnostic line stays available under
 //               `?selftest` and `?debug`, where it is what somebody is looking for
 //   empty       a hint over a board with no items, gone at the first touch
-//   message     a toast, bottom-centre, for whatever `say()` writes after the board is up
+//   message     a toast, bottom-centre, for whatever `say()` writes after the board is up.
+//               The same words written twice are two messages, and each is shown. A writer
+//               saying that something failed sets `data-velm-tone="error"` on the line just
+//               before the words (`export.js` `say(doc, words, 'error')`; any other write
+//               clears it): that toast wears the danger mark, is read out assertively and
+//               stays longer
 //
 // It also tells the page what it decided — `<html data-velm-boot="…">` and a `velm:status`
 // event on `window`, `detail: { phase, code, message }` — so the embed bridge can pass a
@@ -33,6 +38,7 @@ const STYLE_ID = 'velm-status-style';
 const LOADING_DELAY_MS = 400;
 const SLOW_AFTER_MS = 15000;
 const TOAST_MS = 6000;
+const ERROR_TOAST_MS = 10000;
 
 const CSS = `
 /* The raw line is hidden once something is presenting it, and shown again for a reader who
@@ -229,6 +235,28 @@ html[data-velm-boot][data-velm-debug] #velm-status { display: block; }
   translate: -50% 0;
   pointer-events: none;
   animation: velm-state-toast-rise var(--velm-duration) var(--velm-ease-out) both;
+}
+/* A failure: the error card's badge, small, before the words. Above the [hidden] rule, which
+   must win over this display. */
+.velm-state-toast[data-tone='error'] {
+  display: flex;
+  align-items: center;
+  gap: var(--velm-space-2);
+  padding-left: var(--velm-space-3);
+}
+.velm-state-toast[data-tone='error']::before {
+  content: '!';
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--velm-danger-soft);
+  color: var(--velm-danger-text);
+  font-size: var(--velm-size-meta);
+  font-weight: var(--velm-weight-semibold);
+  line-height: 1;
 }
 .velm-state-toast[hidden] { display: none; }
 .velm-state-toast[data-leaving] {
@@ -524,9 +552,12 @@ export function mountStatus(doc = document, { token } = {}) {
     }, 500);
   };
 
-  const showToast = (text) => {
+  const showToast = (text, error) => {
     win.clearTimeout(state.toastTimer);
     toast.removeAttribute('data-leaving');
+    if (error) toast.dataset.tone = 'error';
+    else delete toast.dataset.tone;
+    toast.setAttribute('aria-live', error ? 'assertive' : 'polite');
     toast.textContent = text;
     toast.hidden = false;
     // Restart the entrance for a second message in a row.
@@ -536,24 +567,26 @@ export function mountStatus(doc = document, { token } = {}) {
     state.toastTimer = win.setTimeout(() => {
       toast.dataset.leaving = '';
       state.toastTimer = win.setTimeout(() => { toast.hidden = true; }, 200);
-    }, TOAST_MS);
+    }, error ? ERROR_TOAST_MS : TOAST_MS);
   };
 
   const read = () => {
     const text = (line.textContent || '').trim();
-    if (text === state.shown && state.phase) return;
+    const again = text === state.shown;
     state.shown = text;
     // `index.html`'s board list hides the line along with the canvas: nothing is booting.
     if (line.hidden && !text) return;
 
     if (state.phase === 'ready' || state.phase === 'message') {
       // After the board is up, anything written is a passing message — `tools.js`'s `say()`,
-      // or a fixture's verdict under `?selftest`, where the raw line is already showing.
+      // or a fixture's verdict under `?selftest`, where the raw line is already showing. Every
+      // write is one: "Exported Board.png." twice is two exports, and the second is said too.
       if (!text || READY.test(text) || root.dataset.velmDebug !== undefined) return;
       state.phase = 'message';
-      showToast(text);
+      showToast(text, line.dataset.velmTone === 'error');
       return;
     }
+    if (again && state.phase) return;
     if (state.phase === 'error' || state.phase === 'no-webgpu') return;
 
     if (isBootStep(text)) {

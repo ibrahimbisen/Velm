@@ -274,6 +274,9 @@ export function readInit(data, pageHref) {
     // Optional, host to page: `"host"` when the host saves files itself (`velm:save-file`),
     // for a host whose web view drops `<a download>`. Anything else: the browser's download.
     files: data.files === 'host' ? 'host' : 'page',
+    // Optional, host to page (protocol §9, VP-VIEW): `"host"` when the host shows Velm's
+    // settings in its own settings page. Anything else: Velm's own Settings dialog.
+    settings: data.settings === 'host' ? 'host' : 'page',
   };
 }
 

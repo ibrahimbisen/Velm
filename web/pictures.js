@@ -50,7 +50,15 @@ const MAX_PICTURE_BYTES = 64 * 1024 * 1024;
 /// How long a message stays up.
 const MESSAGE_MS = 4_000;
 /** What a paste or a dropped link that made nothing says (`velm_paste_text` answered 0). */
-export const NOT_PASTED = 'Nothing was pasted: this board cannot take an edit right now.';
+export const NOT_PASTED = 'Nothing was pasted: the board could not take it.';
+/** What a dropped file that is not a picture says. Dropped and not taken, a page opens it. */
+export const NOT_A_PICTURE_DROP = 'Only pictures and web addresses can be dropped on a board.';
+/** How many pastes and drops a board keeps while it opens (`holdInput`). */
+const HELD_LIMIT = 20;
+/** What is said when something held while the board opened could not go on it. */
+export const HELD_NOT_TAKEN = 'Something you pasted while the board was opening could not be added.';
+/** What is said when more was pasted while the board opened than it keeps. */
+export const HELD_OVERFLOW = `Only the first ${HELD_LIMIT} pastes made while the board was opening were kept.`;
 
 const STYLE_ID = 'velm-pictures-style';
 
@@ -184,6 +192,196 @@ function pictureIn(data) {
   return null;
 }
 
+/** Every file in a paste or a drop: `files` first and `items` second, as `pictureIn` reads. */
+function filesIn(data) {
+  const found = [];
+  if (!data) return found;
+  if (data.files) {
+    for (const file of data.files) if (file) found.push(file);
+  }
+  if (!found.length && data.items) {
+    for (const item of data.items) {
+      if (item && item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) found.push(file);
+      }
+    }
+  }
+  return found;
+}
+
+/** Whether a drop carries a file at all (its `types` say so even where its files are hidden). */
+function hasFiles(data) {
+  if (!data) return false;
+  return filesIn(data).length > 0 || Array.from(data.types || []).includes('Files');
+}
+
+/**
+ * What a paste carries, read while it still can be — `clipboardData` is empty once the event
+ * is over — or `null` for a paste with nothing in it (no words that are not blank, no file).
+ * Every string type is kept, not only `text/plain`: a Miro copy is `text/html`, and the one
+ * that takes it (`import.js`) has to find it when the paste comes back.
+ */
+function clipboardRecord(data) {
+  if (!data) return null;
+  const strings = [];
+  let words = false;
+  for (const type of Array.from(data.types || [])) {
+    if (type === 'Files') continue;
+    let value = '';
+    try {
+      value = data.getData(type);
+    } catch {
+      value = '';
+    }
+    if (typeof value !== 'string' || !value) continue;
+    strings.push([type, value]);
+    if (value.trim()) words = true;
+  }
+  const files = filesIn(data);
+  return words || files.length ? { strings, files } : null;
+}
+
+/**
+ * A held paste, dispatched again as the paste it was, at the document. Answers whether a
+ * listener took it (`preventDefault`). An engine that will not carry data on an event it did
+ * not make answers `false`, which is said, never handed on empty. WebKit and Chromium carry
+ * it: both e2e harnesses paste this way.
+ */
+function replayPaste(win, { strings, files }) {
+  const transfer = new win.DataTransfer();
+  for (const [type, value] of strings) transfer.setData(type, value);
+  for (const file of files) transfer.items.add(file);
+  const event = new win.ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true });
+  if (!event.clipboardData) return false;
+  win.document.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+/**
+ * Holds what is pasted or dropped on a board before the board can take it, and hands it back
+ * once it can (QA-6).
+ *
+ * A board tab draws before its editing interface is mounted: `viewer.js` loads `pictures.js`,
+ * `tools.js` (whose `set_editing(true)` turns editing on) and later `import.js` (Miro pastes)
+ * only once the board is up. A paste in that gap found no listener, or a board that answered
+ * "not editable", and was gone without a word; a file dropped then was opened by the browser in
+ * place of the board. `viewer.js` installs this at the start of boot:
+ *
+ * - a paste outside a field, or a drop, is **claimed** — `preventDefault`, and
+ *   `stopImmediatePropagation` in the capture phase at the window, so a listener mounted since
+ *   does not also act on it — and **kept**, in order (at most 20; more is said, not kept);
+ * - `release({ drop, idle })`, once everything that takes a paste is mounted: the listeners go
+ *   and each input comes back in order — a paste as the same paste event again, so every
+ *   listener takes it as if it had just happened; a drop to `drop(record)`. Each waits for
+ *   `idle()`, because pictures.js sends one picture at a time and refuses a second. Whatever
+ *   nothing took is said;
+ * - `refuse(message)`, when the board cannot take input: anything held is not added and
+ *   `message` says so — then and for every later paste or drop, which is refused the same way
+ *   rather than left to the browser. `refuse(null)`, for a board that did not open (its failure
+ *   is on screen): the listeners just go.
+ *
+ * The first of `release` and `refuse` decides; later calls do nothing. `say(message)` is how
+ * this module speaks; `viewer.js` hands the page's status line.
+ */
+export function holdInput(win, { say = () => {}, limit = HELD_LIMIT } = {}) {
+  const held = [];
+  let over = 0;
+  /** `holding` → `released` | `refusing` | `off`. */
+  let mode = 'holding';
+  let refusal = null;
+
+  const claim = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const keep = (record) => {
+    if (held.length < limit) held.push(record);
+    else over += 1;
+  };
+  const onPaste = (event) => {
+    if (event.defaultPrevented || isTypingTarget(event.target)) return;
+    const record = clipboardRecord(event.clipboardData);
+    if (!record) return;
+    claim(event);
+    if (mode === 'refusing') say(refusal);
+    else keep({ kind: 'paste', ...record });
+  };
+  const onDragOver = (event) => {
+    if (!event.dataTransfer) return;
+    // ⚠ Prevented, or `drop` never fires and the browser opens the file in place of the board.
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  };
+  const onDrop = (event) => {
+    if (!event.dataTransfer) return;
+    claim(event);
+    if (mode === 'refusing') {
+      say(refusal);
+      return;
+    }
+    const picture = pictureIn(event.dataTransfer);
+    const link = picture ? null : droppedLink(event.dataTransfer);
+    if (picture || link) keep({ kind: 'drop', picture, link, x: event.clientX, y: event.clientY });
+    else if (hasFiles(event.dataTransfer)) say(NOT_A_PICTURE_DROP);
+  };
+  win.addEventListener('paste', onPaste, true);
+  win.addEventListener('dragover', onDragOver, true);
+  win.addEventListener('drop', onDrop, true);
+  const stop = () => {
+    win.removeEventListener('paste', onPaste, true);
+    win.removeEventListener('dragover', onDragOver, true);
+    win.removeEventListener('drop', onDrop, true);
+  };
+
+  return {
+    /** How many inputs are waiting. */
+    get size() {
+      return held.length;
+    },
+    /** `holding`, `released`, `refusing` or `off`. */
+    get mode() {
+      return mode;
+    },
+    async release({ drop = () => false, idle = () => Promise.resolve() } = {}) {
+      if (mode !== 'holding') return;
+      mode = 'released';
+      stop();
+      const waiting = held.splice(0);
+      const extra = over;
+      over = 0;
+      let missed = 0;
+      for (const item of waiting) {
+        await idle();
+        let taken = false;
+        try {
+          taken = item.kind === 'paste' ? replayPaste(win, item) : Boolean(drop(item));
+        } catch (error) {
+          console.warn('velm: a held paste could not be handed back', error);
+        }
+        if (!taken) missed += 1;
+      }
+      const said = [missed ? HELD_NOT_TAKEN : '', extra ? HELD_OVERFLOW : ''].filter(Boolean).join(' ');
+      if (said) say(said);
+    },
+    refuse(message = null) {
+      if (mode !== 'holding') return;
+      const lost = held.length + over;
+      held.length = 0;
+      over = 0;
+      if (message) {
+        mode = 'refusing';
+        refusal = message;
+        if (lost) say(message);
+        return;
+      }
+      mode = 'off';
+      stop();
+      if (lost) console.warn(`velm: ${lost} paste(s) or drop(s) made while the board was opening were not added: it did not open.`);
+    },
+  };
+}
+
 /**
  * A picture's own pixel size, or `null` when it will not decode.
  *
@@ -242,7 +440,9 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
   file.type = 'file';
   file.accept = 'image/*';
 
-  const state = { live: true, timer: 0, busy: false };
+  // `idle` settles when no picture is being sent: what `holdInput`'s release waits on between
+  // two held pictures, since a second `take` while one is sending is refused.
+  const state = { live: true, timer: 0, busy: false, idle: Promise.resolve() };
   const marker = clipMarker(win.crypto);
 
   // Where a keyboard paste lands: under the pointer while it is over the board — the desktop's
@@ -302,6 +502,10 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
     }
 
     state.busy = true;
+    let settled;
+    state.idle = new Promise((resolve) => {
+      settled = resolve;
+    });
     try {
       say('Sending the picture…');
       const bytes = new Uint8Array(await picture.arrayBuffer());
@@ -356,6 +560,7 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
       return false;
     } finally {
       state.busy = false;
+      settled();
     }
   };
 
@@ -409,12 +614,11 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
       const text = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
       const paste = bound(mod, 'paste_text');
       if (text && text.trim() && paste) {
+        event.preventDefault();
         aimForKeyboard();
-        // Taken only when something was made. `velm_paste_text` answers how many items it
-        // placed, and 0 when the board cannot take an edit (QA-6): then the event is left to
-        // whoever else may want it, and the person is told rather than left guessing.
-        if (Number(mod[paste](text)) > 0) event.preventDefault();
-        else say(NOT_PASTED);
+        // `velm_paste_text` answers how many items it placed. 0 is a board that could not take
+        // the edit, which is said rather than left for the person to guess (QA-6).
+        if (!(Number(mod[paste](text)) > 0)) say(NOT_PASTED);
       }
       return;
     }
@@ -438,30 +642,40 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
     event.preventDefault();
     event.dataTransfer.dropEffect = 'copy';
   };
-  const onDrop = (event) => {
-    if (!state.live) return;
-    const picture = pictureIn(event.dataTransfer);
-    if (!picture) {
-      // A link dragged in from a browser's address bar or a page: the same card a pasted
-      // address makes, under the pointer.
-      const link = droppedLink(event.dataTransfer);
-      const paste = bound(mod, 'paste_text');
-      if (link && paste) {
-        // `preventDefault` here whatever the answer: a link drop the page does not take is
-        // one the browser follows, away from the board.
-        event.preventDefault();
-        const aim = bound(mod, 'note_paste_aim');
-        if (aim) mod[aim](event.clientX, event.clientY);
-        if (!(Number(mod[paste](link)) > 0)) say(NOT_PASTED);
-      }
-      return;
-    }
-    event.preventDefault();
-    // Where it lands. The same door `tools.js` uses for a right-click paste, so a dropped
-    // picture arrives under the pointer rather than in the middle of the screen.
+  /**
+   * A dropped picture, or a link dragged in from a browser's address bar or a page (the same
+   * card a pasted address makes), placed under the point it was dropped at. Answers whether it
+   * was the board's to take. The `drop` listener's, and `holdInput`'s for a drop made while the
+   * board was opening.
+   */
+  const placeDrop = ({ picture, link, x, y }) => {
+    if (!state.live) return false;
+    // Where it lands. The same door `tools.js` uses for a right-click paste, so a drop arrives
+    // under the pointer rather than in the middle of the screen.
     const aim = bound(mod, 'note_paste_aim');
-    if (aim) mod[aim](event.clientX, event.clientY);
-    void take(picture);
+    if (picture) {
+      if (aim) mod[aim](x, y);
+      void take(picture);
+      return true;
+    }
+    const paste = bound(mod, 'paste_text');
+    if (!link || !paste) return false;
+    if (aim) mod[aim](x, y);
+    if (!(Number(mod[paste](link)) > 0)) say(NOT_PASTED);
+    return true;
+  };
+  const onDrop = (event) => {
+    if (!state.live || !event.dataTransfer) return;
+    const picture = pictureIn(event.dataTransfer);
+    const link = picture ? null : droppedLink(event.dataTransfer);
+    // ⚠ Prevented whenever it is taken, and for any file that is not: a drop the page leaves
+    // alone is one the browser follows — a link opened, a file shown in place of the board.
+    if (placeDrop({ picture, link, x: event.clientX, y: event.clientY })) {
+      event.preventDefault();
+    } else if (hasFiles(event.dataTransfer)) {
+      event.preventDefault();
+      say(NOT_A_PICTURE_DROP);
+    }
   };
 
   const onPicked = () => {
@@ -491,6 +705,10 @@ export function mountPictures(mod, { canvas, blobBase, blobSuffix = '', document
     },
     /** Take one `File` or `Blob` straight through. For a fixture. */
     take,
+    /** A drop held while the board opened (`holdInput`): `{ picture, link, x, y }`. */
+    placeDrop,
+    /** Settles once no picture is being sent. */
+    idle: () => state.idle,
     /** The last message shown, for a fixture. */
     note: () => (note.hidden ? '' : note.textContent),
     unmount() {

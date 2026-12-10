@@ -758,7 +758,7 @@ export function mountHistory(mod, {
     try {
       openHistory(mod, ctx);
     } catch (error) {
-      say(doc, errorText(error));
+      say(doc, errorText(error), 'error');
     }
   };
   let removeRow = () => {};

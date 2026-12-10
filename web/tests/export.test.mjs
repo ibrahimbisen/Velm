@@ -16,11 +16,14 @@ import {
   exportData,
   exportPng,
   exportVector,
+  failedSentence,
   fileName,
+  outcomeSentence,
   pictureLoader,
   pictureSize,
   resolveApiBase,
   saveFile,
+  say,
   stitch,
   untilFree,
 } from '../export.js';
@@ -377,29 +380,74 @@ test('saving a file asks the host first, waits for its answer, and falls back to
     setTimeout: (fn) => fn(),
   });
   const blob = new Blob(['x'], { type: 'text/csv' });
-  assert.equal(await saveFile({ win, doc, blob, name: 'Board.csv' }), 'download');
+  assert.equal(await saveFile({ win, doc, blob, name: 'Board.csv' }), 'handed', 'a browser never says it was kept');
   assert.deepEqual(clicked, ['Board.csv']);
   assert.deepEqual(revoked, ['blob:x']);
 
   // A host that saves files itself: `viewer.js` takes the event and says, later, whether it did.
   let detail = null;
-  let answer = true;
+  let answer = () => Promise.resolve(true);
   const host = (event) => {
     detail = event.detail;
     event.preventDefault();
-    event.detail.saving = Promise.resolve(answer);
+    event.detail.saving = answer();
   };
   win.addEventListener('velm:save-file', host);
-  assert.equal(await saveFile({ win, doc, blob, name: 'Board.csv' }), 'host');
+  assert.equal(await saveFile({ win, doc, blob, name: 'Board.csv' }), 'saved');
   assert.equal(detail.name, 'Board.csv');
   assert.equal(detail.type, 'text/csv');
   assert.equal(detail.blob, blob);
-  answer = false;
+  answer = () => Promise.resolve(false);
   assert.equal(await saveFile({ win, doc, blob, name: 'Board.csv' }), 'cancelled', 'the person closed the save panel');
+  answer = () => Promise.reject(new Error('Permission denied (os error 13)'));
+  await assert.rejects(saveFile({ win, doc, blob, name: 'Board.csv' }), /^Error: Permission denied \(os error 13\)$/);
+  answer = () => Promise.reject('the disk is full');
+  await assert.rejects(saveFile({ win, doc, blob, name: 'Board.csv' }), { message: 'the disk is full' });
+  answer = () => Promise.reject(undefined);
+  await assert.rejects(saveFile({ win, doc, blob, name: 'Board.csv' }), { message: '' }, 'a failure with no reason');
   win.removeEventListener('velm:save-file', host);
   win.addEventListener('velm:save-file', (event) => event.preventDefault());
-  assert.equal(await saveFile({ win, doc, blob, name: 'Board.csv' }), 'host', 'a host that gives no answer is taken at its word');
+  assert.equal(await saveFile({ win, doc, blob, name: 'Board.csv' }), 'handed', 'a host that promises nothing has confirmed nothing');
   assert.equal(clicked.length, 1, 'no download when the host took it');
+});
+
+test('"Exported" is said only of a saved file; a cancel says nothing; a failure says why', () => {
+  assert.equal(outcomeSentence('saved', 'png', 'Board.png'), 'Exported Board.png.');
+  assert.equal(outcomeSentence('saved', 'velm', 'Board.velm'), 'Backed up to Board.velm.');
+  assert.equal(
+    outcomeSentence('saved', 'svg', 'Board.svg', 2),
+    'Exported Board.svg. 2 pictures could not be loaded, so placeholders stand in for them.',
+  );
+  assert.equal(outcomeSentence('cancelled', 'png', 'Board.png'), '');
+  assert.equal(outcomeSentence('cancelled', 'png', 'Board.png', 3), '', 'nothing was saved, so nothing is in it');
+  assert.equal(outcomeSentence('handed', 'pdf', 'Board.pdf'), '', 'a download is the browser’s to report');
+  assert.equal(
+    outcomeSentence('handed', 'pdf', 'Board.pdf', 1),
+    '1 picture could not be loaded, so a placeholder stands in for it in Board.pdf.',
+  );
+  for (const outcome of ['handed', 'cancelled', 'download', 'host', undefined]) {
+    assert.doesNotMatch(outcomeSentence(outcome, 'png', 'Board.png', 1), /Exported|Backed up/, String(outcome));
+  }
+
+  assert.equal(failedSentence('Board.png', new Error('Permission denied (os error 13)')), 'Could not save Board.png: Permission denied (os error 13).');
+  assert.equal(failedSentence('Board.png', new Error('The disk is full.')), 'Could not save Board.png: The disk is full.');
+  assert.equal(failedSentence('Board.png', new Error('')), 'Could not save Board.png.');
+  assert.equal(failedSentence('Board.png', null), 'Could not save Board.png.');
+  assert.equal(failedSentence('Board.png', 'two\n  lines '), 'Could not save Board.png: two lines.');
+  const long = failedSentence('Board.png', new Error('x'.repeat(1000)));
+  assert.ok(long.length < 340 && long.endsWith('…'), long);
+});
+
+test('a message line written by say carries its tone, and a plain message clears it', () => {
+  const line = { hidden: true, textContent: '', dataset: {} };
+  const doc = { getElementById: (id) => (id === 'velm-status' ? line : null) };
+  say(doc, 'Could not save Board.png.', 'error');
+  assert.equal(line.dataset.velmTone, 'error');
+  assert.equal(line.textContent, 'Could not save Board.png.');
+  assert.equal(line.hidden, false);
+  say(doc, 'Exported Board.png.');
+  assert.equal(line.dataset.velmTone, undefined);
+  assert.equal(line.textContent, 'Exported Board.png.');
 });
 
 test('the API base is viewer.js’s when it gives one, else the blob base’s, else none', () => {

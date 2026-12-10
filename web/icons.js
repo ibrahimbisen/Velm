@@ -61,6 +61,7 @@ export const ICONS = {
   minus: [{ d: 'M3.6 8.8A5.2 5.2 0 1 0 14 8.8A5.2 5.2 0 1 0 3.6 8.8Z', fill: false }, { d: 'M12.6 12.6 L16.8 16.8', fill: false }, { d: 'M6.2 8.8 L11.4 8.8', fill: false }],
   plus: [{ d: 'M3.6 8.8A5.2 5.2 0 1 0 14 8.8A5.2 5.2 0 1 0 3.6 8.8Z', fill: false }, { d: 'M12.6 12.6 L16.8 16.8', fill: false }, { d: 'M6.2 8.8 L11.4 8.8', fill: false }, { d: 'M8.8 6.2 L8.8 11.4', fill: false }],
   fit: [{ d: 'M2.8 7.2 L2.8 2.8 L7.2 2.8', fill: false }, { d: 'M12.8 2.8 L17.2 2.8 L17.2 7.2', fill: false }, { d: 'M17.2 12.8 L17.2 17.2 L12.8 17.2', fill: false }, { d: 'M7.2 17.2 L2.8 17.2 L2.8 12.8', fill: false }, { d: 'M6.8 6.8 L13.2 6.8 L13.2 13.2 L6.8 13.2Z', fill: false }],
+  minimap: [{ d: 'M2.8 4 L17.2 4 L17.2 16 L2.8 16Z', fill: false }, { d: 'M10.4 9.2 L16 9.2 L16 14.8 L10.4 14.8Z', fill: true }],
   find: [{ d: 'M3.6 8.8A5.2 5.2 0 1 0 14 8.8A5.2 5.2 0 1 0 3.6 8.8Z', fill: false }, { d: 'M12.6 12.6 L16.8 16.8', fill: false }],
   prev: [{ d: 'M6 12 L10 8 L14 12', fill: false }],
   next: [{ d: 'M6 8 L10 12 L14 8', fill: false }],

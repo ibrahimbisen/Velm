@@ -604,7 +604,7 @@ export function mountImport(mod, { canvas, token = null, apiBase = null, blobBas
     say(doc, 'Importing from Miro…');
     pasteMiro(mod, { win, base, token, html, aim })
       .then((done) => say(doc, importedSentence(done)))
-      .catch((error) => say(doc, errorText(error)))
+      .catch((error) => say(doc, errorText(error), 'error'))
       .finally(() => {
         state.busy = false;
       });

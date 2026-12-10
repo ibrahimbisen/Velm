@@ -152,6 +152,9 @@ async function startVelmd(dataDir) {
 
 // ── Chrome over the DevTools protocol ────────────────────────────────────────
 
+/** The longest any one DevTools command may take before its step fails. */
+const CDP_TIMEOUT_MS = 90_000;
+
 class Cdp {
   constructor(socket) {
     this.socket = socket;
@@ -185,7 +188,26 @@ class Cdp {
     this.serial += 1;
     const id = this.serial;
     this.socket.send(J({ id, method, params, sessionId }));
-    return new Promise((resolve, reject) => this.waiting.set(id, { resolve, reject, method }));
+    return new Promise((resolve, reject) => {
+      // ⚠ Bounded (VA 18:26), so a page that stops answering — sent to the background, its
+      // frames stopped, an `awaitPromise` waiting on one — fails its step instead of holding
+      // `velm-lock.sh` for everyone.
+      const timer = setTimeout(() => {
+        if (this.waiting.delete(id)) reject(new Error(`${method}: no answer in ${CDP_TIMEOUT_MS / 1000} s`));
+      }, CDP_TIMEOUT_MS);
+      timer.unref();
+      this.waiting.set(id, {
+        method,
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+    });
   }
 
   close() {
@@ -351,7 +373,9 @@ async function key(page, k, modifiers = 0) {
   const base = { key: k, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers };
   await page.cdp.send(
     'Input.dispatchKeyEvent',
-    text ? { type: 'keyDown', ...base, text, unmodifiedText: text } : { type: 'rawKeyDown', ...base },
+    // ⚠ `keyDown`, never `rawKeyDown`: in headless Chrome 158 on macOS a `rawKeyDown` Escape the
+    // page leaves alone opens chrome://settings/help in front, and the board's frames stop (VA 18:26).
+    { type: 'keyDown', ...base, ...(text ? { text, unmodifiedText: text } : {}) },
     page.sessionId,
   );
   await page.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, page.sessionId);
@@ -883,6 +907,69 @@ async function run(page, base, board) {
     await idle();
   });
 
+  await step('selection menu: Copy and Cut fill the system clipboard as ⌘C does, so ⌘V pastes the items', async () => {
+    await idle();
+    // After `pictures.js`'s own listener, so it sees that listener's verdict; and what it put
+    // on the clipboard, read off `setData` (a copy event's data cannot be read back).
+    await ask(`window.__copies = [];
+      window.__sets = {};
+      window.__setData = DataTransfer.prototype.setData;
+      DataTransfer.prototype.setData = function (type, value) {
+        window.__sets[type] = value;
+        return window.__setData.call(this, type, value);
+      };
+      window.__onCopy = (e) => {
+        window.__copies.push({ prevented: e.defaultPrevented, target: e.target.tagName, text: window.__sets['text/plain'] || '',
+          marker: window.__sets['application/x-velm'] || '' });
+        window.__sets = {};
+      };
+      window.addEventListener('copy', window.__onCopy);
+      return true;`);
+    const paste = (copied) => ask(`const data = new DataTransfer();
+      data.setData('text/plain', ${J(copied.text)});
+      data.setData('application/x-velm', ${J(copied.marker)});
+      document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+      return true;`);
+    const fromMenu = async (label) => {
+      const [x, y] = await centre(sticky);
+      await selectAt(x, y);
+      await click(page, x, y, { button: 'right' });
+      await until('the menu', menuShown);
+      const row = await ask(`return box(qa('.velm-tools-menu .velm-tools-row').find((r) => (r.querySelector('.velm-tools-row-label') || r).textContent === ${J(label)}));`);
+      check(row, `no ${label} row`);
+      await click(page, row.cx, row.cy);
+      await settle();
+    };
+    try {
+      const before = await items();
+      await fromMenu('Copy');
+      let copies = await ask(`return window.__copies;`);
+      // Taken by the board's copy (the marker is `pictures.js`'s), not by the caret's field.
+      check(copies.length === 1 && copies[0].prevented && /^velm:/.test(copies[0].marker) && copies[0].target === 'BODY', `menu Copy: ${J(copies)}`);
+      check((await items()) === before, 'Copy changed the board');
+      await paste(copies[0]);
+      await until('the pasted copy', async () => (await items()) === before + 1, { timeout: 4000 });
+      await key(page, 'z', COMMAND);
+      await until('the paste undone', async () => (await items()) === before, { timeout: 4000 });
+
+      await fromMenu('Cut');
+      copies = await ask(`return window.__copies;`);
+      check(copies.length === 2 && copies[1].prevented && copies[1].marker === copies[0].marker && copies[1].text === copies[0].text, `menu Cut: ${J(copies)}`);
+      await until('the sticky cut', async () => (await items()) === before - 1, { timeout: 4000 });
+      await paste(copies[1]);
+      await until('the cut sticky pasted', async () => (await items()) === before, { timeout: 4000 });
+      await key(page, 'z', COMMAND);
+      await until('the paste undone', async () => (await items()) === before - 1, { timeout: 4000 });
+      await key(page, 'z', COMMAND);
+      await until('the cut undone', async () => (await items()) === before, { timeout: 4000 });
+    } finally {
+      await ask(`window.removeEventListener('copy', window.__onCopy);
+        if (window.__setData) DataTransfer.prototype.setData = window.__setData;
+        return true;`);
+    }
+    await idle();
+  });
+
   // ── More tools ─────────────────────────────────────────────────────────────
   await step('More tools: right of the palette at the button; Table arms and wears the button; placing disarms', async () => {
     const more = await press('More tools');
@@ -1239,6 +1326,174 @@ async function run(page, base, board) {
     await at(t.left + t.w * 0.5, t.top + 50);
     await wears('default', 'the arrow inside a cell');
     await idle();
+  });
+
+  await step('menu download rows (no Export dialog on the page): "Exported" only once a host saved it; a failure says why', async () => {
+    await idle();
+    // The rows `tools.js` falls back to when `export.js` is not on the page, with a stand-in
+    // host (`viewer.js` under `files: "host"`) and a catcher for download links.
+    await ask(`
+      window.__door = window.velmExport;
+      window.velmExport = undefined;
+      window.__save = { mode: 'handed', asked: [], downloads: [] };
+      window.__saveHost = (event) => {
+        const save = window.__save;
+        if (save.mode === 'handed') return;
+        save.asked.push(event.detail.name + ' ' + event.detail.type);
+        event.preventDefault();
+        event.detail.saving = save.mode === 'saved' ? Promise.resolve(true)
+          : save.mode === 'cancelled' ? Promise.resolve(false)
+          : Promise.reject(new Error('The disk is full.'));
+      };
+      window.__saveCatch = (event) => {
+        const link = event.target && event.target.closest ? event.target.closest('a[download]') : null;
+        if (!link) return;
+        event.preventDefault();
+        window.__save.downloads.push(link.download);
+      };
+      window.addEventListener('velm:save-file', window.__saveHost);
+      document.addEventListener('click', window.__saveCatch, true);
+      return true;`);
+    // Under `?debug=1` the raw message line is what shows (no toast): read what was written
+    // there and in what tone. `status.js`'s toast is covered by `io.e2e.mjs`.
+    const said = () => ask(`const n = document.getElementById('velm-status'); return { text: n.textContent, tone: n.dataset.velmTone || '' };`);
+    const download = async (mode) => {
+      await ask(`window.__save.mode = ${J(mode)}; const n = document.getElementById('velm-status'); n.textContent = ''; delete n.dataset.velmTone; return true;`);
+      await onCanvas(1000, 660);
+      await click(page, 1000, 660, { button: 'right' });
+      await until('the menu', menuShown);
+      const row = await ask(`return box(qa('.velm-tools-menu .velm-tools-row').find((r) => r.textContent.includes('Download as spreadsheet')));`);
+      check(row, 'no Download as spreadsheet row');
+      await click(page, row.cx, row.cy);
+      await sleep(500);
+      return said();
+    };
+    try {
+      let now = await download('handed');
+      check(J(await ask(`return window.__save.downloads;`)) === J(['board.csv']), 'no download link');
+      check(!now.text, `a download is not claimed: ${J(now)}`);
+      now = await download('cancelled');
+      check(!now.text, `a cancel says nothing: ${J(now)}`);
+      now = await download('saved');
+      check(now.text === 'Exported board.csv.' && !now.tone, `saved: ${J(now)}`);
+      now = await download('failed');
+      check(now.text === 'Could not save board.csv: The disk is full.' && now.tone === 'error', `failed: ${J(now)}`);
+      now = await download('saved');
+      check(now.text === 'Exported board.csv.' && !now.tone, `the failure's tone stuck: ${J(now)}`);
+      const asked = await ask(`return window.__save.asked;`);
+      check(asked.length === 4 && asked.every((a) => a === 'board.csv text/csv;charset=utf-8'), `the host was asked: ${J(asked)}`);
+    } finally {
+      await ask(`
+        window.velmExport = window.__door;
+        window.removeEventListener('velm:save-file', window.__saveHost);
+        document.removeEventListener('click', window.__saveCatch, true);
+        return true;`);
+    }
+  });
+
+  await step('hooks for other modules: a view-island toggle, a zoom-menu row, canvas-menu extras and the snapping event', async () => {
+    await idle();
+    await ask(`
+      const chrome = await import('/chrome.js');
+      const { ICONS } = await import('/icons.js');
+      window.__mini = { on: false, runs: 0 };
+      window.__offView = chrome.addViewAction({ id: 'test-minimap', label: 'Minimap', icon: ICONS.minimap, hint: 'M',
+        order: 10, run: () => { window.__mini.on = !window.__mini.on; window.__mini.runs += 1; }, pressed: () => window.__mini.on });
+      window.__zoom = { available: 'Select something first', runs: 0 };
+      window.__offZoom = chrome.addZoomAction({ id: 'test-zoom-selection', label: 'Zoom to selection', hint: 'S',
+        run: () => { window.__zoom.runs += 1; }, available: () => window.__zoom.available });
+      return true;`);
+    try {
+      // The toggle: first in the island, a rule after it, as the Mac's minimap button.
+      const island = await ask(`
+        const mini = q('.velm-chrome-view [data-action="test-minimap"]');
+        const out = q('.velm-chrome-view [aria-label="Zoom out"]');
+        const rule = mini && mini.nextElementSibling;
+        return { mini: box(mini), out: box(out), rule: rule ? rule.className : null, pressed: mini && mini.getAttribute('aria-pressed'),
+          title: mini && mini.title, label: mini && mini.getAttribute('aria-label'), disabled: mini && mini.disabled,
+          ground: mini && getComputedStyle(mini).backgroundColor };`);
+      check(island.mini && island.out && island.mini.right <= island.out.x, `not first: ${J(island)}`);
+      check(island.rule === 'velm-chrome-rule', `no rule after it: ${J(island)}`);
+      check(island.pressed === 'false' && island.title === 'Minimap (M)' && island.label === 'Minimap' && !island.disabled, J(island));
+      await click(page, island.mini.cx, island.mini.cy);
+      const on = await until('pressed', () => ask(`const n = q('[data-action="test-minimap"]');
+        return n.getAttribute('aria-pressed') === 'true' ? { runs: window.__mini.runs, ground: getComputedStyle(n).backgroundColor } : null;`));
+      check(on.runs === 1, `ran ${on.runs} times`);
+      await mouse(page, 'mouseMoved', 1000, 660);
+      await screenshot(page, 'view-island-toggle');
+      const ground = await ask(`return getComputedStyle(q('[data-action="test-minimap"]')).backgroundColor;`);
+      check(ground !== island.ground, `the pressed look is the plain one: ${ground}`);
+      // Flipped some other way (a key, the palette): shown on the next frames.
+      await ask(`window.__mini.on = false; return true;`);
+      await until('released by the frame poll', () => ask(`return q('[data-action="test-minimap"]').getAttribute('aria-pressed') === 'false';`), { timeout: 2000 });
+
+      // The zoom menu: the row after Zoom to fit, greyed with the reason, then run.
+      const zoomRows = async () => {
+        const readout = await ask(`return box(q('.velm-chrome-zoom'));`);
+        await click(page, readout.cx, readout.cy);
+        return until('the zoom menu', () => ask(`const rows = qa('.velm-chrome-menu .velm-chrome-menu-row');
+          return rows.length ? rows.map((n) => ({ label: n.querySelector('.velm-chrome-menu-label').textContent, disabled: n.disabled, title: n.title, b: box(n) })) : null;`));
+      };
+      let rows = await zoomRows();
+      const fitAt = rows.findIndex((r) => r.label === 'Zoom to fit');
+      check(fitAt >= 0 && rows[fitAt + 1] && rows[fitAt + 1].label === 'Zoom to selection', `not after fit: ${J(rows.map((r) => r.label))}`);
+      check(rows[fitAt + 1].disabled && rows[fitAt + 1].title === 'Select something first', `not greyed with why: ${J(rows[fitAt + 1])}`);
+      await key(page, 'Escape');
+      await ask(`window.__zoom.available = true; return true;`);
+      rows = await zoomRows();
+      const row = rows.find((r) => r.label === 'Zoom to selection');
+      check(!row.disabled && !row.title, `still greyed: ${J(row)}`);
+      await click(page, row.b.cx, row.b.cy);
+      await until('the row ran', () => ask(`return window.__zoom.runs === 1 && q('.velm-chrome-menu').hidden;`), { timeout: 2000 });
+
+      // Taken back out: no button, no rule, no row.
+      await ask(`window.__offView(); window.__offZoom(); return true;`);
+      check(await ask(`return !q('[data-action="test-minimap"]') && !q('.velm-chrome-view-extras').childElementCount;`), 'the toggle stayed');
+      rows = await zoomRows();
+      check(!rows.some((r) => r.label === 'Zoom to selection'), 'the row stayed');
+      await key(page, 'Escape');
+
+      // tools.js: rows carry their key, and another module's rows go in before the menu is placed.
+      await ask(`window.velmMenuExtras = (menu, target, model, api) => {
+        window.__extras = { target, keys: [...menu.querySelectorAll('.velm-tools-row')].map((n) => n.dataset.row), close: typeof api.close };
+        const extra = document.createElement('button');
+        extra.type = 'button';
+        extra.className = 'velm-tools-row';
+        extra.textContent = 'Extra row';
+        menu.append(extra);
+      }; return true;`);
+      await onCanvas(1000, 660);
+      await click(page, 1000, 660, { button: 'right' });
+      await until('the menu', menuShown);
+      const extras = await ask(`const menu = q('.velm-tools-menu'); const extra = qa('.velm-tools-menu .velm-tools-row').find((n) => n.textContent === 'Extra row');
+        return { ...window.__extras, extra: box(extra), menu: box(menu), inner: innerHeight };`);
+      check(extras.target === 'canvas' && extras.close === 'function', J(extras));
+      check(extras.keys.includes('paste') && extras.keys.includes('selectAll') && extras.keys.includes('snapToGrid'), `row keys: ${J(extras.keys)}`);
+      check(extras.extra && extras.extra.bottom <= extras.menu.bottom && extras.menu.bottom <= extras.inner, `the extra row is outside the placed menu: ${J(extras)}`);
+
+      // Snapping changed from the menu is announced, with both switches as now set.
+      await ask(`window.__snaps = []; window.__onSnap = (e) => window.__snaps.push(e.detail); window.addEventListener('velm:snapping', window.__onSnap); return true;`);
+      const grid = await ask(`return box(qa('.velm-tools-menu .velm-tools-row').find((r) => r.textContent.includes('Snap to grid')));`);
+      const before = await ask(`return m.velm_snap_settings();`);
+      await click(page, grid.cx, grid.cy);
+      await settle();
+      await click(page, 1000, 660, { button: 'right' });
+      await until('the menu', menuShown);
+      const again = await ask(`return box(qa('.velm-tools-menu .velm-tools-row').find((r) => r.textContent.includes('Snap to grid')));`);
+      await click(page, again.cx, again.cy);
+      await settle();
+      const snaps = await ask(`return window.__snaps;`);
+      const [align, gridOn] = before.split(' ').map((v) => v === '1');
+      check(J(snaps) === J([{ align, grid: !gridOn }, { align, grid: gridOn }]), `events ${J(snaps)} from ${before}`);
+      check((await ask(`return m.velm_snap_settings();`)) === before, 'not back where it was');
+    } finally {
+      await ask(`
+        if (window.__offView) window.__offView();
+        if (window.__offZoom) window.__offZoom();
+        delete window.velmMenuExtras;
+        if (window.__onSnap) window.removeEventListener('velm:snapping', window.__onSnap);
+        return true;`);
+    }
   });
 
   await step('a dialog owns the keyboard: Escape closes Export without leaving the board; Delete and tool letters there do nothing', async () => {

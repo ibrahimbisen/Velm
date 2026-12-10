@@ -1358,9 +1358,43 @@ export function mountTools(
   /** The canonical export a row would like, for a tooltip that names what to write. */
   const wants = (row) => row.via[0][0];
 
+  /// Menu *Copy* and *Cut* take the page's own clipboard path, as ⌘C and ⌘X do: a `copy`
+  /// event raised from this click (`execCommand`) reaches `pictures.js`, which copies the items
+  /// into the tab and puts their words and this page's marker on the system clipboard — so a
+  /// ⌘V after a menu Copy pastes the items, not whatever the clipboard held before (the Mac's
+  /// menu Copy writes the pasteboard too). Answers whether a listener took the copy.
+  ///
+  /// ⚠ The watcher is added now, so it runs after every listener already on the window and
+  /// reads their verdict.
+  const copyThroughPage = () => {
+    let taken = false;
+    const watch = (event) => {
+      taken = event.defaultPrevented;
+    };
+    win.addEventListener('copy', watch);
+    try {
+      // ⚠ A script's copy goes to the element holding the page's selection, not to the
+      // focused one, and the caret's off-screen field keeps its selection after it blurs: the
+      // event would go to that field (which takes it, with no words) and never reach the
+      // board's copy. Nothing on the board is a DOM selection, so it is cleared first.
+      const selection = typeof doc.getSelection === 'function' ? doc.getSelection() : null;
+      if (selection && selection.rangeCount) selection.removeAllRanges();
+      doc.execCommand('copy');
+    } catch (error) {
+      // An engine without it: the row's own route still copies into the tab.
+    } finally {
+      win.removeEventListener('copy', watch);
+    }
+    return taken;
+  };
+
   function runRow(key) {
     const row = ROWS[key];
     closeMenu();
+    // Copy: the page's path did all of it. Cut: that path filled both clipboards, and the cut
+    // itself — which leaves a locked item on the board — is still the row's own.
+    if (key === 'copy' && copyThroughPage()) return;
+    if (key === 'cut') copyThroughPage();
     const taken = route(row);
     if (!taken) return;
     const answer = taken.arg === undefined ? mod[taken.fn]() : mod[taken.fn](taken.arg);
@@ -1422,7 +1456,7 @@ export function mountTools(
           try {
             door.open({ scope: target === 'selection' ? 'selection' : 'board' });
           } catch (error) {
-            say('The export dialog could not open.');
+            say('The export dialog could not open.', 'error');
           }
         });
       } else if (route(row)) {
@@ -1431,7 +1465,19 @@ export function mountTools(
         node.disabled = true;
         node.title = `${row.label}: this build has no ${wants(row)}()`;
       }
+      // The row's key in `ROWS`, for a module that adds to this menu (below).
+      node.dataset.row = key;
       menu.append(node);
+    }
+    // Other modules' rows — `arrange.js`'s *Arrange ▸* submenu and *Zoom to selection* — put
+    // into this menu, in its row classes: `velmMenuExtras(menu, target, model, { close })`.
+    // Before the menu is placed, so its size counts them; a throw there costs its rows only.
+    if (typeof win.velmMenuExtras === 'function') {
+      try {
+        win.velmMenuExtras(menu, target, model, { close: closeMenu });
+      } catch (error) {
+        console.error(error);
+      }
     }
   }
 
@@ -1454,25 +1500,50 @@ export function mountTools(
   /// out an export was partial by opening the file. The status line is already the page's one
   /// channel for this — it is what says `Starting…` and what the render proof writes into —
   /// and it is looked at, because it is where the item count lives.
-  const say = (message) => {
+  ///
+  /// `tone: 'error'` marks a failure (`status.js` gives that toast the danger mark). It is set
+  /// or cleared before the words, because `status.js` reads both together and a plain message
+  /// must not inherit the last failure's.
+  const say = (message, tone = '') => {
     const line = doc.getElementById('velm-status');
     if (line) {
+      if (tone) line.dataset.velmTone = tone;
+      else delete line.dataset.velmTone;
       line.hidden = false;
       line.textContent = message;
+    } else if (tone === 'error') {
+      console.error(message);
     } else {
       console.log(message);
     }
   };
 
-  /// Hand the browser a file.
+  /// Hand a file over to be saved, and answer what can honestly be said of it — the same
+  /// protocol and answers as `export.js` `saveFile`, for the two rows this menu falls back to
+  /// when `export.js` is not on the page: `'saved'` (the host's `velm:file-saved` said so),
+  /// `'cancelled'` (the person closed the host's save panel) or `'handed'` (a download link was
+  /// clicked: a browser never says whether the person kept it, so nothing is claimed);
+  /// rejected with the host's reason when the save failed. A `velm:save-file` event goes out
+  /// first, so a host that saves files itself (`files: "host"`, a web view that drops
+  /// `<a download>`) gets these files too.
   ///
   /// ⚠ `URL.revokeObjectURL` is not optional housekeeping. A blob URL pins its bytes for the
   /// life of the *document*, and an SVG of a 1,300-item board is megabytes — so a session
   /// spent exporting would hold every export it ever made, in a tab whose linear memory never
   /// returns to the operating system anyway. The timeout is because revoking synchronously
   /// races the download the click just started.
-  const handOver = (text, name, media) => {
-    const url = URL.createObjectURL(new Blob([text], { type: media }));
+  const handOver = async (text, name, media) => {
+    const blob = new Blob([text], { type: media });
+    const event = new win.CustomEvent('velm:save-file', {
+      cancelable: true,
+      detail: { name, type: blob.type, blob },
+    });
+    if (!win.dispatchEvent(event)) {
+      const saving = event.detail && event.detail.saving;
+      if (!saving || typeof saving.then !== 'function') return 'handed';
+      return (await saving) === true ? 'saved' : 'cancelled';
+    }
+    const url = URL.createObjectURL(blob);
     const link = doc.createElement('a');
     link.href = url;
     link.download = name;
@@ -1481,6 +1552,7 @@ export function mountTools(
     link.click();
     link.remove();
     win.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    return 'handed';
   };
 
   /// Take what an export row answered and give it to the browser.
@@ -1496,18 +1568,25 @@ export function mountTools(
       say('Nothing came out. This board has nothing to export.');
       return;
     }
-    handOver(text, spec.name, spec.media);
+    // Read now: by the time a save panel answers, another export may have run.
     const missing = spec.warnsAboutPictures ? Number(invoke('export_placeholders') || 0) : 0;
-    // Said after the download rather than as a dialog before it: the file is the honest thing
-    // to hand over, and the caveat is about the pictures alone.
-    if (missing > 0) {
-      say(
-        `Downloaded. ${missing} picture${missing === 1 ? '' : 's'} exported as placeholders, because ` +
-        'a browser holds them as textures, not as bytes, so there are no pixels here to write.',
-      );
-    } else {
-      say(`Downloaded ${spec.name}.`);
-    }
+    // Said after the file rather than as a dialog before it: the file is the honest thing to
+    // hand over, and the caveat is about the pictures alone. "Exported" only once a host has
+    // said the file was saved; nothing when the person cancelled.
+    const note = missing > 0
+      ? `${missing} picture${missing === 1 ? ' was' : 's were'} exported as placeholders, because ` +
+        'a browser holds them as textures, not as bytes, so there are no pixels here to write.'
+      : '';
+    handOver(text, spec.name, spec.media).then(
+      (outcome) => {
+        if (outcome === 'saved') say(note ? `Exported ${spec.name}. ${note}` : `Exported ${spec.name}.`);
+        else if (outcome === 'handed' && note) say(note);
+      },
+      (error) => {
+        const reason = error && error.message ? String(error.message).replace(/\s+/g, ' ').trim() : '';
+        say(reason ? `Could not save ${spec.name}: ${reason}` : `Could not save ${spec.name}.`, 'error');
+      },
+    );
   };
 
   function openMenu(x, y) {
@@ -1982,6 +2061,9 @@ export function mountTools(
       // Storage refused — a private window, a sandboxed frame. The switch still holds for
       // this visit, which is all the page can promise without it.
     }
+    // For the settings store (`settings.js`: velmd's `library.json`, the desktop's keys) and
+    // the host's settings page. `detail` is `{ align, grid }` as now set.
+    win.dispatchEvent(new win.CustomEvent('velm:snapping', { detail: { ...next } }));
   };
 
   /**

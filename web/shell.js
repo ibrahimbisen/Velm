@@ -838,6 +838,10 @@ function boot(win = window, doc = document) {
         break;
       }
       default:
+        // Anything else a tab says is for a module mounted beside the shell (VP-VIEW's
+        // shell-extras.js: presentation, settings), as a window event. It has already passed
+        // `readMessage`: the protocol's envelope, from this tab's own frame, on this origin.
+        win.dispatchEvent(new win.CustomEvent('velm:tab-message', { detail: { tab: tab.id, data } }));
         break;
     }
   });
@@ -994,7 +998,9 @@ function boot(win = window, doc = document) {
           const relay = fileRelays.get(data.id);
           if (!relay) return;
           fileRelays.delete(data.id);
-          post(relay.tab, 'velm:file-saved', { id: relay.id, saved: data.saved === true });
+          // The host's reason travels with a failed save, one line of it (QA-2): the tab says it.
+          const error = typeof data.error === 'string' ? data.error.trim().slice(0, 300) : '';
+          post(relay.tab, 'velm:file-saved', { id: relay.id, saved: data.saved === true, ...(error ? { error } : {}) });
         });
         host.on('velm:visibility', (data) => {
           hostVisible = data.visible !== false;
@@ -1032,6 +1038,13 @@ function boot(win = window, doc = document) {
 
   drawStrip();
   arrange();
+  // VP-VIEW's palette, presentation and settings beside the shell, when that module is in this
+  // build. It reads `window.velmShell`, which is set once this function has returned.
+  import('./shell-extras.js')
+    .then((extras) => {
+      if (typeof extras.mountShellExtras === 'function') extras.mountShellExtras(win, doc);
+    })
+    .catch(() => {});
 
   return {
     get tabs() {
@@ -1047,6 +1060,18 @@ function boot(win = window, doc = document) {
     closeTab,
     activate,
     flushAll,
+    /** The host connection, or `null` standalone. */
+    get host() {
+      return host;
+    },
+    get hosted() {
+      return hosted;
+    },
+    /** A message to one board tab, in the protocol's envelope; nothing if it is not loaded. */
+    postToTab: (id, type, fields) => {
+      const tab = tabs.find((candidate) => candidate.id === id);
+      if (tab && tab.frame) post(tab, type, fields);
+    },
   };
 }
 

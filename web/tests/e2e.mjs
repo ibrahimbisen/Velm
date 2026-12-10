@@ -177,6 +177,8 @@ const HOST_PAGE = `<!doctype html>
   const frame = document.getElementById('velm');
   window.hostLog = [];
   window.savedFiles = [];
+  // What the host answers the next save with; a step changes it to cancel or fail one.
+  window.saveAnswers = [];
   window.hostInit = { apiBase: config.apiBase, token: config.token, theme: config.theme, files: config.files };
   window.hostSend = (type, fields = {}) =>
     frame.contentWindow.postMessage({ ...fields, type, protocol: 1 }, location.origin);
@@ -188,7 +190,7 @@ const HOST_PAGE = `<!doctype html>
     if (data.type === 'velm:hello') hostSend('velm:init', hostInit);
     if (data.type === 'velm:save-file') {
       savedFiles.push({ name: data.name, mime: data.mime, text: new TextDecoder().decode(data.bytes) });
-      hostSend('velm:file-saved', { id: data.id, saved: true });
+      hostSend('velm:file-saved', { id: data.id, ...(saveAnswers.shift() || { saved: true }) });
     }
   });
   frame.src = '/velm/boards.html?embed=1&debug=1';
@@ -324,9 +326,20 @@ async function serveLinkPage() {
   return { base, hits, close };
 }
 
+/**
+ * Bundle paths the static server answers late, in milliseconds: a slow machine on a cold load,
+ * made to order for the step that needs one (QA-6's paste while a board opens).
+ */
+const slow = new Map();
+
 function serveStatic(dist) {
   const root = path.resolve(dist);
   const server = http.createServer((request, response) => {
+    const late = slow.get(new URL(request.url, 'http://host.invalid').pathname);
+    if (late) setTimeout(() => serve(request, response), late);
+    else serve(request, response);
+  });
+  const serve = (request, response) => {
     const url = new URL(request.url, 'http://host.invalid');
     if (url.pathname === '/host.html') {
       response.writeHead(200, { 'content-type': TYPES['.html'], 'cache-control': 'no-store' });
@@ -357,7 +370,7 @@ function serveStatic(dist) {
       });
       response.end(body);
     });
-  });
+  };
   servers.add(server);
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
 }
@@ -950,6 +963,24 @@ async function hostedRun(cdp) {
     const saved = await run(page, `return savedFiles;`);
     check(saved.length === 1, JSON.stringify(saved));
     check(saved[0].name === 'My board.svg' && saved[0].mime === 'image/svg+xml' && saved[0].text === '<svg/>', JSON.stringify(saved[0]));
+    // A cancelled save answers false; a failed one rejects with the host's words, through the
+    // shell, one line of at most 300 characters (QA-2).
+    const save = (answer) => run(page, `
+      saveAnswers.push(${JSON.stringify(answer)});
+      const w = frontWindow();
+      const detail = { name: 'b.svg', type: 'image/svg+xml', blob: new w.Blob(['<svg/>'], { type: 'image/svg+xml' }) };
+      w.dispatchEvent(new w.CustomEvent('velm:save-file', { detail, cancelable: true }));
+      try { return { resolved: await detail.saving }; } catch (error) { return { rejected: error.message }; }`);
+    const cancelled = await save({ saved: false });
+    check(cancelled.resolved === false, `a cancel: ${JSON.stringify(cancelled)}`);
+    const failed = await save({ saved: false, error: '  The disk is full.  ' });
+    check(failed.rejected === 'The disk is full.', `a failure: ${JSON.stringify(failed)}`);
+    const long = await save({ saved: false, error: 'x'.repeat(400) });
+    check(long.rejected === 'x'.repeat(300), `a long reason is cut to 300: ${JSON.stringify(long).length}`);
+    const blank = await save({ saved: false, error: '   ' });
+    check(blank.resolved === false, `a blank reason is a cancel: ${JSON.stringify(blank)}`);
+    const odd = await save({ saved: true, error: 'ignored' });
+    check(odd.resolved === true, `saved wins over a reason: ${JSON.stringify(odd)}`);
   });
 
   await step('hosted: velm:flush answers velm:flushed, nothing unsaved', async () => {
@@ -1337,6 +1368,148 @@ async function hostedRun(cdp) {
     check(near(light[0].rgb, ink), `in light the stroke keeps its own ink, #1A1D1F: rgb(${light[0].rgb})`);
     check(light[1].ratio >= 3 && light[1].rgb.every((v, i) => v < light[1].ground[i]), `in light the border keeps its dark ink: rgb(${light[1].rgb})`);
     await screenshot(page, 'hosted-ink-light');
+  });
+
+  await step('hosted: a paste while a board opens is held, and lands once the board can take it (QA-6)', async () => {
+    if (!tabBooted) {
+      console.log('     (skipped: no board booted here; WebGPU is checked in a headed run)');
+      return;
+    }
+    const held = await api('POST', '/api/v1/boards', 'Held', 'text/plain');
+    const words = 'held while the board was opening';
+    const inHeld = (body) => `const f = ${frameOf(held.id)}; const w = f && f.contentWindow; ${body}`;
+    // tools.js answered late, as on a slow machine's cold load (QA-6 saw 400 ms): the board
+    // draws, and for those seconds cannot take an edit.
+    slow.set('/velm/tools.js', 3000);
+    try {
+      await run(page, `hostSend('velm:open-board', { id: ${JSON.stringify(held.id)} }); return true;`);
+      await until('Held drawn, its editing tools not there yet', () => run(page, inHeld(`
+        if (!w || !w.velmReports) return false;
+        const boot = w.velmReports.boot();
+        return Boolean(boot) && boot.state === 'ready' && !w.document.querySelector('.velm-tools');`)), { timeout: 60000 });
+      check((await run(page, `return ${tabOf(held.id)}.state;`)) === 'loading', 'the tab said velm:ready before it could take an edit');
+      check(await run(page, inHeld(`return w.velmReports.held().mode === 'holding';`)), 'nothing is holding input while the board opens');
+      // A real paste event at the board, as ⌘V makes one.
+      const taken = await run(page, inHeld(`
+        const data = new w.DataTransfer();
+        data.setData('text/plain', ${JSON.stringify(words)});
+        const event = new w.ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true });
+        w.document.dispatchEvent(event);
+        return event.defaultPrevented;`));
+      check(taken, 'the paste was left to the browser: lost');
+      check((await run(page, inHeld(`return w.velmReports.held();`))).size === 1, 'the paste is not held');
+    } finally {
+      slow.delete('/velm/tools.js');
+    }
+    await until('Held ready', () => run(page, `const t = ${tabOf(held.id)}; return Boolean(t) && t.state === 'ready';`), { timeout: 30000 });
+    check(await run(page, inHeld(`return Boolean(w.document.querySelector('.velm-tools'));`)), 'ready went out before the tools were mounted');
+    const after = await until('the hold released', () => run(page, inHeld(`const h = w.velmReports.held(); return h.mode === 'released' ? h : false;`)));
+    check(after.size === 0, `still held after the release: ${JSON.stringify(after)}`);
+    // The paste made its sticky, which the board pushes like any edit.
+    await until('the pasted words on the server', async () => (await boardNamed('Held')).items === 1, { timeout: 20000 });
+    const found = await until('found by velmd search', async () => {
+      const answer = await api('GET', `/api/v1/search?q=${encodeURIComponent(words)}`);
+      return answer.results.find((hit) => hit.board === held.id) || false;
+    }, { timeout: 20000 });
+    console.log(`     landed: ${found.where}`);
+    // Nothing was said: everything held was taken.
+    const line = await run(page, inHeld(`return w.document.getElementById('velm-status').textContent;`));
+    check(!/could not be added|not added/.test(line), `the board says: ${line}`);
+    await screenshot(page, 'hosted-held-paste');
+    await run(page, `velmWindow().velmShell.closeTab(${JSON.stringify(held.id)}); return true;`);
+  });
+
+  await step('hosted: every script draws in the machine\'s own faces — Arabic, Hebrew, Japanese, Korean, Chinese, Thai, Devanagari, emoji — with no missing glyph (QA-4)', async () => {
+    if (!tabBooted) {
+      console.log('     (skipped: no board booted here; WebGPU is checked in a headed run)');
+      return;
+    }
+    // A velmd built before VB2's font routes answers them 404, and the board could only draw boxes.
+    const route = await fetch(`${velmd.base}api/v1/fonts?chars=${encodeURIComponent('שלום')}`, { headers: { authorization: `Bearer ${velmd.token}` } });
+    check(route.status === 200, `velmd's font list answered ${route.status}: build velmd again (crates/velmd/src/fonts.rs)`);
+    const samples = [
+      { script: 'Arabic', text: 'مرحبا بالعالم' },
+      { script: 'Hebrew', text: 'שלום עולם' },
+      { script: 'Japanese', text: 'こんにちは、世界' },
+      { script: 'Korean', text: '안녕하세요 세계' },
+      { script: 'Chinese', text: '你好，世界' },
+      { script: 'Thai', text: 'สวัสดีชาวโลก' },
+      { script: 'Devanagari', text: 'नमस्ते दुनिया' },
+      // A red apple and a flag: red that only a colour glyph has; a family and a skin tone,
+      // each one glyph drawn from its whole sequence.
+      { script: 'Emoji', text: '🍎😀👍🏽👨‍👩‍👧🇯🇵' },
+    ];
+    const scripts = await api('POST', '/api/v1/boards', 'Scripts', 'text/plain');
+    await run(page, `hostSend('velm:set-theme', { theme: 'light' }); hostSend('velm:open-board', { id: ${JSON.stringify(scripts.id)} }); return true;`);
+    await until('Scripts ready in front', () =>
+      run(page, `const t = ${tabOf(scripts.id)}; return velmWindow().velmShell.active === ${JSON.stringify(scripts.id)} && Boolean(t) && t.state === 'ready' && Boolean(frontWindow());`),
+      { timeout: 60000 });
+    await until('the canvas light', () => run(page, `return frontWindow().velmReports.theme().startsWith('light');`));
+    await until('the font loop mounted', () => run(page, `const r = frontWindow().velmReports.fonts(); return r.mounted === true && r.live === true;`), { timeout: 15000 });
+    const before = await run(page, `return frontWindow().velmReports.fonts();`);
+    check(before.asked === 0 && before.loaded.length === 0, `an empty board asked for fonts: ${JSON.stringify(before)}`);
+
+    // One sticky per script, each pasted under the pointer: four across, two down.
+    const box = await run(page, `
+      const outer = document.getElementById('velm').getBoundingClientRect();
+      const frame = ${frameOf(scripts.id)}.getBoundingClientRect();
+      const canvas = frontWindow().document.getElementById('canvas').getBoundingClientRect();
+      return { x: outer.left + frame.left + canvas.left, y: outer.top + frame.top + canvas.top, w: canvas.width, h: canvas.height };`);
+    const spots = samples.map((sample, i) => ({
+      ...sample,
+      x: Math.round(box.x + box.w * [0.2, 0.4, 0.6, 0.8][i % 4]),
+      y: Math.round(box.y + box.h * [0.3, 0.72][Math.floor(i / 4)]),
+    }));
+    const pointer = (x, y) => page.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 }, page.sessionId);
+    for (const spot of spots) {
+      await pointer(spot.x, spot.y);
+      check(await run(page, `return paste(${JSON.stringify(spot.text)});`), `the ${spot.script} paste was not taken`);
+    }
+    // A click on the empty canvas below them: the last sticky's selection goes. (The board
+    // has no keyboard focus here, since nothing was clicked, so Escape would not reach it.)
+    const empty = { x: Math.round(box.x + box.w * 0.5), y: Math.round(box.y + box.h * 0.92) };
+    await pointer(empty.x, empty.y);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await page.cdp.send('Input.dispatchMouseEvent', { type, x: empty.x, y: empty.y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 }, page.sessionId);
+    }
+    await until('the eight on the server', async () => (await boardNamed('Scripts')).items === samples.length, { timeout: 20000 });
+
+    // Every block shaped with every glyph: the faces asked for, fetched once and loaded.
+    const fonts = await until('every block drawn with no missing glyph', async () => {
+      const r = await run(page, `const r = frontWindow().velmReports.fonts(); return { ...r, board: /^[{]/.test(r.board) ? JSON.parse(r.board) : r.board };`);
+      return r.off === false && r.out === 0 && r.queued === 0 && r.loaded.length > 0 && typeof r.board === 'object' && r.board.blocks >= samples.length && r.board.missing === 0 ? r : false;
+    }, { timeout: 90000 });
+    const megabytes = (bytes) => (bytes / 1e6).toFixed(2);
+    console.log(`     ${fonts.board.blocks} blocks, none missing; ${fonts.asked} list request${fonts.asked === 1 ? '' : 's'}, ${fonts.loaded.length} faces, ${megabytes(fonts.loaded.reduce((n, f) => n + f.bytes, 0))} MB:`);
+    console.log(`     ${fonts.loaded.map((f) => `${f.family}${f.drawn ? ' (metrics; drawn by the canvas)' : ''} ${megabytes(f.bytes)} MB`).join(', ')}`);
+    check(new Set(fonts.loaded.map((f) => f.id)).size === fonts.loaded.length, 'a face was fetched twice');
+    check(fonts.loaded.some((f) => f.drawn), 'no colour face came as metrics for the emoji');
+    check(fonts.loaded.every((f) => !f.drawn || f.bytes < 4e6), 'a colour face came whole, not as metrics');
+
+    // On screen: ink in every sticky, and the emoji in colour.
+    await until('nothing selected', () => run(page, `return Number(String(frontWindow().velm_edit_report_for_tests ? '' : '') || 0) === 0;`));
+    await page.cdp.send('Page.bringToFront', {}, page.sessionId);
+    await run(page, `await new Promise((done) => frontWindow().requestAnimationFrame(() => frontWindow().requestAnimationFrame(done))); return true;`);
+    const { data } = await page.cdp.send('Page.captureScreenshot', { format: 'png' }, page.sessionId);
+    const shot = decodePng(Buffer.from(data, 'base64'));
+    fs.writeFileSync(path.join(temp, 'hosted-scripts.png'), Buffer.from(data, 'base64'));
+    shots.push(path.join(temp, 'hosted-scripts.png'));
+    for (const spot of spots) {
+      let ink = 0;
+      let red = 0;
+      for (let y = spot.y - 110; y <= spot.y + 110; y += 1) {
+        for (let x = spot.x - 95; x <= spot.x + 95; x += 1) {
+          const [r, g, b] = shot.pixel(x, y);
+          if (r + g + b < 300) ink += 1;
+          if (r > 180 && g < 90 && b < 90) red += 1;
+        }
+      }
+      console.log(`     ${spot.script}: ${ink} dark pixels, ${red} red`);
+      check(ink >= 40 || spot.script === 'Emoji', `no ink where the ${spot.script} sticky is`);
+      if (spot.script === 'Emoji') check(red >= 40, `the emoji are not in colour (${red} red pixels)`);
+      else check(red < 10, `red in the ${spot.script} sticky (${red} pixels)`);
+    }
+    await run(page, `velmWindow().velmShell.closeTab(${JSON.stringify(scripts.id)}); return true;`);
   });
 
   await step('hosted: Import from Miro opens the desktop\'s four-step panel', async () => {

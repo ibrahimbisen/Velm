@@ -431,13 +431,20 @@ export function makeProgress(doc) {
 /**
  * Say something on the board's one message line. `status.js` turns what is written there into
  * a toast once the board is up — the same door `tools.js`'s `say()` uses, so every passing
- * message on the board looks the same.
+ * message on the board looks the same. `tone: 'error'` marks a failure: the line's
+ * `data-velm-tone` is set (or cleared) before the words, because `status.js` reads it with them.
  */
-export function say(doc, message) {
+export function say(doc, message, tone = '') {
   const line = doc && doc.getElementById ? doc.getElementById('velm-status') : null;
   if (line) {
+    if (line.dataset) {
+      if (tone) line.dataset.velmTone = tone;
+      else delete line.dataset.velmTone;
+    }
     line.hidden = false;
     line.textContent = message;
+  } else if (tone === 'error') {
+    console.error(message);
   } else {
     console.log(message);
   }
@@ -559,27 +566,42 @@ export function blobUrl(blobBase, hash, blobSuffix = '') {
 }
 
 /**
- * Hand the browser a file. Answers `'host'` (the host saved it), `'cancelled'` (the host was
- * asked and did not save it) or `'download'`.
+ * Hand a file over to be saved, and answer what can honestly be said of it:
+ *
+ * - `'saved'`: the host saved it — its `velm:file-saved` said so;
+ * - `'cancelled'`: the host asked the person, and they closed its save panel;
+ * - `'handed'`: a download link was clicked (or a listener took the file and promised nothing).
+ *   A browser tells the page nothing back — not whether the person kept the file, not whether
+ *   a web view dropped it (QA-2) — so nothing may be claimed of it.
+ *
+ * Throws when the host says the save failed: an `Error` whose message is the host's reason
+ * (`velm:file-saved` `error`), or empty when it gave none.
  *
  * A `velm:save-file` event goes out first, cancelable, with `{ name, type, blob }`
  * (`docs/embed/protocol.md` §7): a host that saves files its own way (a native save panel) takes
- * it, calls `preventDefault()` and sets `detail.saving` to a promise of whether the file was
- * saved — which is waited for, so "Exported" is never said of a file nobody kept. Otherwise a
- * download link is clicked. ⚠ The blob URL is revoked late, not at once: revoking synchronously
- * races the download the click just started.
+ * it, calls `preventDefault()` and sets `detail.saving` to a promise of `true` (saved) or `false`
+ * (cancelled), rejected when the save failed — which is waited for, so "Exported" is never said
+ * of a file nobody kept. Otherwise a download link is clicked. ⚠ The blob URL is revoked late,
+ * not at once: revoking synchronously races the download the click just started.
+ *
+ * ⚠ The File System Access picker (`showSaveFilePicker`) would let a Chromium browser confirm a
+ * save too, and is deliberately not used: it must open inside the click, before a PNG that can
+ * take seconds is drawn, and Chromium creates (or empties) the file it names as it is picked —
+ * a cancelled or failed export would leave an empty file where the person chose to save.
  */
 export async function saveFile({ win, doc, blob, name }) {
   const detail = { name, type: blob.type, blob };
   const event = new win.CustomEvent('velm:save-file', { cancelable: true, detail });
   if (!win.dispatchEvent(event)) {
     const saving = event.detail && event.detail.saving;
-    if (!saving || typeof saving.then !== 'function') return 'host';
+    if (!saving || typeof saving.then !== 'function') return 'handed';
+    let saved;
     try {
-      return (await saving) === true ? 'host' : 'cancelled';
-    } catch {
-      return 'cancelled';
+      saved = await saving;
+    } catch (error) {
+      throw saveError(error);
     }
+    return saved === true ? 'saved' : 'cancelled';
   }
   const url = win.URL.createObjectURL(blob);
   const link = doc.createElement('a');
@@ -590,7 +612,15 @@ export async function saveFile({ win, doc, blob, name }) {
   link.click();
   link.remove();
   win.setTimeout(() => win.URL.revokeObjectURL(url), 60_000);
-  return 'download';
+  return 'handed';
+}
+
+/** A host's failed save as an `Error` whose message is its reason, or empty. */
+function saveError(error) {
+  if (error instanceof Error) return error;
+  const out = new Error(typeof error === 'string' ? error : '');
+  out.name = 'SaveError';
+  return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────── pure parts
@@ -661,13 +691,43 @@ export function defaultScope(selected, asked = null) {
   return selected > 0 ? 'selection' : 'board';
 }
 
-/** The toast after an export, in the desktop's words ("Exported …", "Backed up to …"). */
+/** The toast after an export was saved, in the desktop's words ("Exported …", "Backed up to …"). */
 export function doneSentence(format, name, missing = 0) {
   const head = format === 'velm' ? `Backed up to ${name}.` : `Exported ${name}.`;
   if (!missing) return head;
-  const pictures = missing === 1 ? '1 picture' : `${missing} pictures`;
-  return `${head} ${pictures} could not be loaded, so ${missing === 1 ? 'a placeholder stands' : 'placeholders stand'} in for ${missing === 1 ? 'it' : 'them'}.`;
+  return `${head} ${pictureNote(missing)}.`;
 }
+
+const capitalise = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** "1 picture could not be loaded, so a placeholder stands in for it" — no full stop. */
+function pictureNote(missing, where = '') {
+  const pictures = missing === 1 ? '1 picture' : `${missing} pictures`;
+  const stands = missing === 1 ? 'a placeholder stands' : 'placeholders stand';
+  return `${pictures} could not be loaded, so ${stands} in for ${missing === 1 ? 'it' : 'them'}${where}`;
+}
+
+/**
+ * What to say once `saveFile` answered `outcome`, or `''` for nothing: the desktop's words when
+ * the host saved it, nothing when the person cancelled, and for a file handed to the browser —
+ * which never says whether it was kept — only what the person needs to know about the file
+ * itself (pictures that stand in as placeholders), never that it was exported.
+ */
+export function outcomeSentence(outcome, format, name, missing = 0) {
+  if (outcome === 'saved') return doneSentence(format, name, missing);
+  if (outcome === 'handed' && missing) return `${capitalise(pictureNote(missing, ` in ${name}`))}.`;
+  return '';
+}
+
+/** The toast when the host could not save a file: its reason, on one line, when it gave one. */
+export function failedSentence(name, error) {
+  const raw = error && typeof error === 'object' ? error.message : error;
+  let reason = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (Array.from(reason).length > 300) reason = `${Array.from(reason).slice(0, 299).join('').trimEnd()}…`;
+  if (!reason) return `Could not save ${name}.`;
+  return `Could not save ${name}: ${reason}${/[.!?…]$/.test(reason) ? '' : '.'}`;
+}
+
 
 /** The sentence a PDF of a scope without frames is refused with — the desktop's, as a sentence. */
 export const PDF_NEEDS_FRAMES = 'A PDF is one page per frame, and there are no frames here. Add a frame, or export a PNG or an SVG.';
@@ -1209,8 +1269,11 @@ async function openExportDialog(mod, ctx, request = {}) {
       // sentence waits for its answer.
       const missing = result.missing || 0;
       void saveFile({ win, doc, blob: result.blob, name }).then(
-        (outcome) => say(doc, outcome === 'cancelled' ? `${name} was not saved.` : doneSentence(format, name, missing)),
-        (error) => say(doc, errorText(error)),
+        (outcome) => {
+          const words = outcomeSentence(outcome, format, name, missing);
+          if (words) say(doc, words);
+        },
+        (error) => say(doc, failedSentence(name, error), 'error'),
       );
     } catch (error) {
       state.running = null;
@@ -1248,7 +1311,7 @@ export function mountExport(mod, { canvas, blobBase = null, blobSuffix = '', doc
   const ctx = { doc, win, blobBase, blobSuffix, dialog: null };
   const open = (request = {}) => {
     if (ctx.dialog) return;
-    openExportDialog(mod, ctx, request || {}).catch((error) => say(doc, errorText(error)));
+    openExportDialog(mod, ctx, request || {}).catch((error) => say(doc, errorText(error), 'error'));
   };
   let removeRow = () => {};
   let live = true;
