@@ -25,10 +25,12 @@
 //!
 //! # The font, which the desktop does not embed
 //!
-//! The desktop's PDF sets its words in Helvetica, and Helvetica in a PDF is WinAnsi: every
-//! character past U+00FF is written as `?`. A Turkish or Greek board comes out as question marks.
+//! The desktop's PDF sets its words in Helvetica, and Helvetica in a PDF is WinAnsi, which ends
+//! at U+00FF: the desktop draws every line with a character past it as a picture, its words
+//! invisible over it (`vellum_project::pictured`), so a Turkish or Greek board is pictures there.
 //! [`velm_export_info`] says when a scope holds such text (`wide_text`), and the dialog then
-//! embeds Inter — the bundle, `BundledFonts` — which the writer already supports.
+//! embeds Inter — the bundle, `BundledFonts` — which the writer already supports, so here those
+//! lines stay text.
 //!
 //! # Words no PDF font here can set, and words whose face has not come yet (QA-12)
 //!
