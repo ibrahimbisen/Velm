@@ -60,7 +60,8 @@ impl Needs {
         if let Some(fonts) = fonts {
             self.asked |= fonts.note(engine, text);
         }
-        self.wanted.extend(uncovered.iter().map(|wanted| (wanted.ch, wanted.bold)));
+        self.wanted
+            .extend(uncovered.iter().map(|wanted| (wanted.ch, wanted.bold)));
         if check {
             self.boxes.extend(boxes_in(engine, text));
         }
@@ -69,7 +70,11 @@ impl Needs {
     /// The characters wanted, each once, in code point order.
     pub fn wanted_chars(&self) -> String {
         let mut seen = BTreeSet::new();
-        self.wanted.iter().filter(|(ch, _)| seen.insert(*ch)).map(|(ch, _)| *ch).collect()
+        self.wanted
+            .iter()
+            .filter(|(ch, _)| seen.insert(*ch))
+            .map(|(ch, _)| *ch)
+            .collect()
     }
 
     /// The characters that would be boxes, each once, in code point order.
