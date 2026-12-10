@@ -2113,10 +2113,19 @@ mod against_the_desktop {
         }
     }
 
-    /// The scene the desktop's `export_vector` collects for this board — its `BlobAssets` over the
-    /// blob store and its own text engine (`TextCache::new`, the painter's), step for step — with
-    /// the bundled Inter offered as fonts when `inter`.
-    fn desktop_scene(dir: &Path, id: &str, inter: bool) -> vellum_export::Scene {
+    /// `work` over the source the desktop's `export_vector` builds for this board — its
+    /// `BlobAssets` over the blob store, shaped by its own text engine (`TextCache::new`, the
+    /// painter's), step for step — with the bundled Inter offered as fonts when `inter`; and over
+    /// that engine.
+    fn with_desktop_source<T>(
+        dir: &Path,
+        id: &str,
+        inter: bool,
+        work: impl FnOnce(
+            &vellum_project::export::BoardExport<'_, DesktopPictures<'_>>,
+            &mut vellum_text::TextEngine,
+        ) -> T,
+    ) -> T {
         let board = BoardDb::open(dir.join("boards").join(format!("{id}.vellum")))
             .unwrap()
             .load()
@@ -2135,19 +2144,64 @@ mod against_the_desktop {
         source.load_images();
         let mut text = vellum_app::text::TextCache::new().unwrap();
         source.shape_text(text.engine_mut());
-        vellum_export::Scene::collect(&source, &vellum_export::Scope::Board).unwrap()
+        work(&source, text.engine_mut())
+    }
+
+    /// The scene the desktop's `export_vector` collects for this board.
+    fn desktop_scene(dir: &Path, id: &str, inter: bool) -> vellum_export::Scene {
+        with_desktop_source(dir, id, inter, |source, _| {
+            vellum_export::Scene::collect(source, &vellum_export::Scope::Board).unwrap()
+        })
+    }
+
+    /// The PDF the desktop's `export_vector` writes for this board, through its door
+    /// (`vellum_project::pictured::pdf`): each line the writer cannot set drawn by the painter's
+    /// engine, its words invisible over the picture.
+    fn desktop_pdf(dir: &Path, id: &str, inter: bool) -> vellum_project::pictured::Written {
+        with_desktop_source(dir, id, inter, |source, engine| {
+            vellum_project::pictured::pdf(
+                source,
+                engine,
+                &vellum_export::Scope::Board,
+                &vellum_export::pdf::PdfOptions::new(),
+            )
+            .unwrap()
+        })
     }
 
     /// What the desktop writes for this board: its SVG, or its PDF.
     fn desktop_file(dir: &Path, id: &str, pdf: bool) -> Vec<u8> {
-        let scene = desktop_scene(dir, id, false);
         if pdf {
-            vellum_export::pdf::write(&scene, &vellum_export::pdf::PdfOptions::new()).unwrap()
+            desktop_pdf(dir, id, false).bytes
         } else {
-            vellum_export::svg::write(&scene, &vellum_export::svg::SvgOptions::default())
+            vellum_export::svg::write(&desktop_scene(dir, id, false), &vellum_export::svg::SvgOptions::default())
                 .unwrap()
                 .into_bytes()
         }
+    }
+
+    /// Every string a PDF's `/ToUnicode` maps maps a code to: what a reader copies, character
+    /// by character. The CMaps are not compressed (`vellum-export` deflates pictures only).
+    fn copied_characters(pdf: &[u8]) -> std::collections::BTreeSet<String> {
+        let text = String::from_utf8_lossy(pdf);
+        let mut found = std::collections::BTreeSet::new();
+        for line in text.lines() {
+            let Some((code, rest)) = line.split_once("> <") else { continue };
+            let (Some(code), Some(units)) = (code.strip_prefix('<'), rest.strip_suffix('>')) else { continue };
+            let hex = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit());
+            if !(hex(code) && hex(units) && (code.len() == 2 || code.len() == 4) && units.len() % 4 == 0) {
+                continue;
+            }
+            let units: Vec<u16> =
+                (0..units.len()).step_by(4).map(|at| u16::from_str_radix(&units[at..at + 4], 16).unwrap()).collect();
+            found.insert(String::from_utf16(&units).expect("a ToUnicode entry is UTF-16"));
+        }
+        found
+    }
+
+    /// How many times `needle` is in `haystack`.
+    fn count(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack.windows(needle.len()).filter(|window| *window == needle).count()
     }
 
     /// `actual == expected`, and on a failure where the two first part, rather than two
@@ -2231,16 +2285,15 @@ mod against_the_desktop {
     }
 
     /// The one place this route parts from the desktop, on purpose and as the tab's export does:
-    /// a PDF whose words go past Latin-1 embeds the bundled Inter, where the desktop's sets them
-    /// in Helvetica and they come out as question marks. Its SVG is still the desktop's.
+    /// a PDF whose words go past Latin-1 embeds the bundled Inter, so the words Inter can set stay
+    /// text; the desktop embeds no face and draws such lines as pictures, their words invisible
+    /// over them. Through the same door either way. Its SVG is still the desktop's.
     #[test]
-    fn a_pdf_with_words_past_latin1_embeds_inter_where_the_desktop_writes_question_marks() {
+    fn a_pdf_with_words_past_latin1_embeds_inter_where_the_desktop_embeds_no_face() {
         let dir = scratch("export-wide");
         export_fixture(&dir, "wide", "Çalışma planı");
         let desktop = desktop_file(&dir, "wide", true);
-        let with_inter =
-            vellum_export::pdf::write(&desktop_scene(&dir, "wide", true), &vellum_export::pdf::PdfOptions::new())
-                .unwrap();
+        let with_inter = desktop_pdf(&dir, "wide", true).bytes;
         let svg = desktop_file(&dir, "wide", false);
         let sidecar = Sidecar::start(&dir);
 
@@ -2253,6 +2306,66 @@ mod against_the_desktop {
         let got = sidecar.get("/api/v1/boards/wide/export?format=svg");
         assert_same_bytes(&got.body, &svg, "the wide SVG");
         assert!(words_in(&got.text()).contains("Çalışmaplanı"), "{}", words_in(&got.text()));
+    }
+
+    /// Words no PDF font here can set — Arabic, Japanese, Thai, emoji — are drawn by the server's
+    /// shaper where their lines go, with the words set invisibly over each picture, so the file
+    /// can be searched and copied: the desktop's door, byte for byte, with Inter offered as the
+    /// tab offers it. Turkish and Latin stay text in Inter; the desktop, with no face, pictures
+    /// the Turkish line too.
+    #[test]
+    fn a_pdf_draws_what_no_font_here_can_set_and_keeps_its_words() {
+        const PICTURED: [&str; 4] = ["مرحبا بالعالم", "東京へようこそ", "สวัสดีครับ", "🎉 🚀 👋🏽"];
+        const TURKISH: &str = "Çalışma planı";
+        let dir = scratch("export-scripts");
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        let mut board = Board::new();
+        board.set_title("Scripts").unwrap();
+        let frame = board
+            .add(NewItem::new(
+                ItemKind::Frame { title: StyledText::plain("Every script"), order: Some(1), speaker_notes: None },
+                Placement::new(0.0, 0.0, 1400.0, 700.0),
+            ))
+            .unwrap();
+        let words: Vec<&str> = PICTURED.iter().copied().chain([TURKISH, "Plain words"]).collect();
+        for (index, text) in words.iter().enumerate() {
+            let (column, row) = (index % 3, index / 3);
+            #[allow(clippy::cast_precision_loss)]
+            let at = Placement::new(-450.0 + 450.0 * column as f64, -160.0 + 320.0 * row as f64, 300.0, 240.0);
+            board.add(NewItem::new(sticky_kind(text, None), at).with_parent(frame)).unwrap();
+        }
+        let mut db = BoardDb::open(dir.join("boards").join("scripts.vellum")).unwrap();
+        db.save(&board).unwrap();
+        db.close().unwrap();
+        let with_inter = desktop_pdf(&dir, "scripts", true);
+        let desktop = desktop_pdf(&dir, "scripts", false);
+        let sidecar = Sidecar::start(&dir);
+
+        let got = sidecar.get("/api/v1/boards/scripts/export?format=pdf");
+        assert_eq!(got.status, 200, "{}", got.text());
+        assert_eq!(pages(&got.body), 1);
+        assert_same_bytes(&got.body, &with_inter.bytes, "the PDF of every script");
+        // A picture for each line Inter cannot set (a sticky fits its words, so one may wrap),
+        // each with its words over it, and no empty box.
+        assert!(with_inter.lines >= PICTURED.len(), "{} lines drawn as pictures", with_inter.lines);
+        assert_eq!(with_inter.boxes, 0, "a character no face on this machine has");
+        assert_eq!(with_inter.left, 0);
+        assert!(count(&got.body, b"/Subtype /Image") >= with_inter.lines, "a pictured line has no picture");
+        assert_eq!(count(&got.body, b"\n3 Tr\n"), with_inter.lines, "a picture without its invisible words");
+        // Every character of every sticky is something a reader can copy: the pictured lines'
+        // through the invisible fonts, the Turkish and Latin through Inter's map.
+        let copied = copied_characters(&got.body);
+        for text in &words {
+            let missing: Vec<char> =
+                text.chars().filter(|ch| !ch.is_whitespace() && !copied.contains(&ch.to_string())).collect();
+            assert!(missing.is_empty(), "{text:?}: {missing:?} cannot be copied from the PDF");
+        }
+        assert!(holds(&got.body, b"/FontFile2"), "Inter was not embedded for the Turkish line");
+        // The desktop: no face, so the Turkish line is a picture as well, and nothing is embedded.
+        assert!(desktop.lines > with_inter.lines, "the desktop pictured {} lines", desktop.lines);
+        assert!(!holds(&desktop.bytes, b"/FontFile2"));
+        let copied = copied_characters(&desktop.bytes);
+        assert!(TURKISH.chars().filter(|ch| !ch.is_whitespace()).all(|ch| copied.contains(&ch.to_string())));
     }
 
     /// The PNG is the SVG drawn on the CPU over the board's ground: the board's colour where it

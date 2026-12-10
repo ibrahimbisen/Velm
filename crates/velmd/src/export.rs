@@ -9,17 +9,28 @@
 //! `image::guess_format` exactly as the desktop's `BlobAssets` names them; its words are shaped
 //! by `TextEngine::new()` — the machine's fonts plus the bundled Inter, as the desktop's
 //! painter has them — so lines break where they break on the canvas; `Scene::collect` resolves
-//! the scope; and `SvgOptions::default()` / `PdfOptions::new()` write it. Two derivations of
-//! "what does this board look like on paper" would drift, so there is none here:
-//! `tests/sidecar.rs` holds this route to the desktop's own `BlobAssets` and text engine, byte
-//! for byte.
+//! the scope; `SvgOptions::default()` writes the SVG; and the PDF is written through
+//! `vellum_project::pictured::pdf` with `PdfOptions::new()`, the door the desktop and the tab
+//! write theirs through. Two derivations of "what does this board look like on paper" would
+//! drift, so there is none here: `tests/sidecar.rs` holds this route to the desktop's own
+//! `BlobAssets`, text engine and PDF door, byte for byte.
+//!
+//! # Words the PDF writer cannot set
+//!
+//! The PDF writer sets a line in one font, character by character and unshaped: Helvetica,
+//! which is WinAnsi and so ends at U+00FF, unless a face is embedded. A line it cannot set —
+//! Arabic, Hebrew, Thai, Devanagari, Japanese, Chinese, Korean, emoji, and in Helvetica anything
+//! past Latin-1 — is drawn by this server's shaper as a picture where the line goes (400 dpi on
+//! paper), with its words set invisibly over the picture, so the file can still be searched,
+//! selected and copied. The faces are the machine's (`TextEngine::new()`), so a server with no
+//! face for a script draws its characters as empty boxes, and says how many on stderr.
 //!
 //! **One deliberate difference, the tab's:** a PDF whose words hold a character past U+00FF
-//! embeds the bundled Inter. Without a font the PDF writer sets every word in Helvetica, which
-//! is WinAnsi, and a Turkish or Greek board comes out as question marks. The desktop still
-//! does that; the tab's export dialog embeds Inter for exactly this case (`wide_text` in
-//! `vellum-web`'s `download/vector.rs`), and so does this. A board in Latin-1 gets the
-//! desktop's bytes.
+//! embeds the bundled Inter, so the lines Inter can set (Turkish, Polish, Greek, Cyrillic) stay
+//! text, sharp at any zoom, and only the rest are pictures. The desktop embeds no face, so it
+//! draws every such line as a picture. The tab's export dialog embeds Inter for exactly this
+//! case (`wide_text` in `vellum-web`'s `download/vector.rs`), and so does this. A board in
+//! Latin-1 gets the desktop's bytes.
 //!
 //! # PNG, with no GPU
 //!
@@ -182,7 +193,8 @@ pub(crate) fn ask(query: &str) -> Result<Ask, &'static str> {
 /// a tab is sent are the ones the desktop would draw in.
 pub(crate) struct Kit {
     /// The desktop's shaper (`TextEngine::new()`). Behind a lock because shaping needs it
-    /// mutably; an export holds it for the shaping alone, not for the writing. Reached through
+    /// mutably; an export holds it for the shaping, and a PDF also while it draws the lines its
+    /// writer cannot set, but not while an SVG or a PNG is written. Reached through
     /// [`Kit::with_text`].
     text: Mutex<Option<TextEngine>>,
     /// The PNG rasteriser's fonts. Lazy inside: usvg loads the database the first time a
@@ -338,18 +350,34 @@ pub(crate) fn render(
             if scene.frames.is_empty() {
                 return Ok(Outcome::Nothing(NO_FRAMES));
             }
-            let scene = if wide(&scene, &projection) {
-                // Faces are gathered by `collect`, so the scene is collected again with the
-                // font seam open. The pictures are not read twice: `load_images` holds them.
-                embed.set(true);
-                match collect(&source)? {
-                    Some(scene) => scene,
-                    None => return Ok(Outcome::Nothing(NOTHING)),
+            // The tab's rule (module header): words past Latin-1 open the font seam, so the
+            // lines Inter can set stay text. The door collects the scene again, and `collect`
+            // is where a scene gathers its faces. The pictures are not read twice:
+            // `load_images` holds them.
+            embed.set(wide(&scene, &projection));
+            let written = kit.with_text(|engine| {
+                vellum_project::pictured::pdf(&source, engine, &scope, &PdfOptions::new())
+            })?;
+            let written = match written {
+                Ok(written) => written,
+                // As the first collect: a hidden frame is not there to export.
+                Err(ExportError::NothingToExport | ExportError::UnknownFrame(_)) => {
+                    return Ok(Outcome::Nothing(NOTHING));
                 }
-            } else {
-                scene
+                Err(error) => return Err(anyhow::Error::new(error)),
             };
-            Ok(Outcome::File(vellum_export::pdf::write(&scene, &PdfOptions::new())?))
+            // Counts only: a board's words are not the log's business.
+            if written.lines > 0 {
+                elog!(
+                    "export: a PDF with {} lines drawn as pictures, {} characters in them no face has",
+                    written.lines,
+                    written.boxes
+                );
+            }
+            if written.left > 0 {
+                elog!("export: {} lines of a PDF too large to draw, set as text", written.left);
+            }
+            Ok(Outcome::File(written.bytes))
         }
     }
 }
