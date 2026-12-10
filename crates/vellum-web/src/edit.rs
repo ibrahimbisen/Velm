@@ -74,8 +74,8 @@
 //! (`crates/vellum-web/tests/tools_logic.rs`), and is re-exported here as
 //! `crate::edit::grouped`, the name every caller already used. There used to be three copies
 //! that disagreed about a leaked group; see that module's header for which answer won and why
-//! it is the desktop's. `style::grouped` is the one copy left, in a file another stream owns;
-//! making it a wrapper over this one is an open request in `docs/embed/coordination.md`.
+//! it is the desktop's. `style::grouped` is a thin wrapper over this one that adds the
+//! reprojection, not a copy.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1397,15 +1397,12 @@ pub fn context_target(x: f64, y: f64) -> String {
 /// ending the session is its own rung.
 #[wasm_bindgen]
 pub fn velm_escape() -> bool {
-    // A kanban card or a table rule being dragged (`crate::caret::gesture_down`) is a gesture
-    // in flight too, and its widget is the lone selection — so without this rung the first
-    // Escape would drop the selection and leave the drag running, to land on release. Read
-    // before the borrow below, because the report borrows the viewer itself; its last field is
-    // the drag (`card`, `rule` or `-`).
-    let widget = crate::caret::velm_caret_report().rsplit(' ').next().is_some_and(|g| g != "-");
     let Some(held) = viewer() else { return false };
     let Ok(mut viewer) = held.try_borrow_mut() else { return false };
-    crate::caret::gesture_cancel(&mut viewer);
+    // A kanban card or a table rule being dragged (`crate::caret::gesture_down`) is a gesture
+    // in flight too, and its widget is the lone selection — so without this rung the first
+    // Escape would drop the selection and leave the drag running, to land on release.
+    let widget = crate::caret::gesture_cancel(&mut viewer);
     let grip = crate::handles::escape(&mut viewer);
     let tool = crate::tools::escape(&mut viewer);
     let crate::Viewer { edit, projection, .. } = &mut *viewer;

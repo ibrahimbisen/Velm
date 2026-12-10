@@ -956,6 +956,70 @@ impl Handles {
         Some((from, wiring.at))
     }
 
+    /// The grip the pointer's shape should name, with the radians its box is turned by:
+    /// the grip being dragged, else the resize or rotate grip a **mouse** press at `at` would
+    /// take. The `handle` half of native's `cursor_icon`.
+    ///
+    /// ⚠ **The press's own order, so the shape never promises what a press will not do.** A
+    /// selected connector's end and a port outrank a grip at a press ([`Handles::press`]), so
+    /// over either this answers `None`; so does a connector being drawn or re-attached.
+    pub(crate) fn cursor_grip(
+        &self,
+        at: Option<WorldPoint>,
+        edit: &EditState,
+        projection: &Projection,
+        zoom: f64,
+    ) -> Option<(Handle, f32)> {
+        if self.wire.is_some() {
+            return None;
+        }
+        let offered = self.offer_now(edit, projection);
+        let rotation = match offered {
+            Offer::One { rotation, .. } => rotation,
+            Offer::None | Offer::Group(_) => 0.0,
+        };
+        if let Some(drag) = self.drag.as_ref() {
+            let grip = match drag.mode {
+                Mode::Resize(grip) => grip,
+                Mode::Rotate => Handle::Rotate,
+            };
+            return Some((grip, rotation));
+        }
+        let at = at?;
+        if offered.is_none() {
+            return None;
+        }
+        let aim = Aim { coarse: false, device_ratio: 1.0 };
+        let dot = aim.dot_reach(zoom);
+        if connector_grips(edit, projection)
+            .is_some_and(|(_, from, to)| wire::grip_under(from, to, at, dot).is_some())
+        {
+            return None;
+        }
+        let on_port = ported_item(self.hovered_ports, edit, projection, false)
+            .and_then(|scene| projection.get(scene))
+            .is_some_and(|projected| {
+                handle::ports(&projected.item.placement, zoom)
+                    .iter()
+                    .any(|(_, place)| (place.x - at.x).hypot(place.y - at.y) <= dot)
+            });
+        if on_port {
+            return None;
+        }
+        let reach = aim.reach(zoom, offered.extent() * zoom);
+        nearest(&offered.positions(zoom), at, reach).map(|(grip, _)| (grip, rotation))
+    }
+
+    /// A grip is being dragged — a resize or a rotation.
+    pub(crate) const fn is_transforming(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// A connector is being drawn from a port, or one of its ends re-attached.
+    pub(crate) const fn is_wiring(&self) -> bool {
+        self.wire.is_some()
+    }
+
     /// `0` idle, `1` resizing, `2` rotating — for [`velm_handle_report`].
     fn mode_code(&self) -> u8 {
         match self.drag.as_ref().map(|drag| drag.mode) {

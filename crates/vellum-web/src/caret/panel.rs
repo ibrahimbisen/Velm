@@ -324,8 +324,8 @@ pub fn velm_link_wants() -> String {
 /// Locked cards are filled too, as native fills them: an answer is the page's metadata, not
 /// an edit somebody made.
 ///
-/// ⚠ **`"busy"` while a caret is open or the eraser is armed — and nothing is closed to make
-/// room.** Native's `busy_with_a_group` and its answer for background work: a command closes
+/// ⚠ **`"busy"` while a caret is open or an eraser sweep is in flight — and nothing is
+/// closed to make room.** Native's `busy_with_a_group` and its answer for background work: a command closes
 /// a gesture's group to serve the user, a fetch landing waits for it, because it must not end
 /// an edit somebody is in the middle of. The page keeps the batch and offers it again on its
 /// next tick, and a batch offered twice is harmless: a field already filled is not filled
@@ -385,12 +385,9 @@ fn fill_links(viewer: &mut crate::Viewer, answers: &[super::links::Fetched]) -> 
 }
 
 /// Whether a gesture holds an undo group open across calls, so a background write must wait:
-/// native's `ActiveState::busy_with_a_group`, `editing.is_some() || erasing`.
-///
-/// ⚠ **The eraser half is wider than native's.** The sweep's flag is private to `tools.rs`,
-/// which is another stream's, so this waits while the eraser is *armed*, not only while it
-/// sweeps. That is safe, never wrong: a card waits a little longer to fill in, and no sweep is
-/// split in two. `docs/embed/coordination.md` asks `tools.rs` for the exact flag.
+/// native's `ActiveState::busy_with_a_group`, `editing.is_some() || erasing`, exactly — the
+/// eraser half is the sweep's own flag, so an eraser that is armed but not sweeping does not
+/// hold a card back.
 fn holding_a_group(viewer: &crate::Viewer) -> bool {
-    viewer.caret.is_open() || viewer.tools.tool() == crate::tools::Tool::Eraser
+    viewer.caret.is_open() || viewer.tools.is_erasing()
 }

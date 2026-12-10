@@ -74,7 +74,13 @@ impl StrokeLayer {
         let ItemKind::Ink { color, thickness, points } = &projected.item.kind else {
             return false;
         };
-        let colour = color.map_or(stroke_colour, vellum_project::theme::convert);
+        // An explicit colour is the item's own ink and is drawn legible on a dark canvas —
+        // the pen's `#1A1D1F` and Miro's ink would otherwise vanish into `#1a1a1a` (QA-3).
+        // `theme_mode::on_canvas` is the identity in light mode, and so in exports, which
+        // paint in light (`download/raster.rs`). The theme's own ink is already the theme's.
+        let colour = color.map_or(stroke_colour, |explicit| {
+            crate::theme_mode::on_canvas(vellum_project::theme::convert(explicit))
+        });
         let opacity = projected.opacity();
         let band = lod_band(camera.zoom() * projected.item.placement.scale);
         let generation = projected.generation;
@@ -126,7 +132,10 @@ impl StrokeLayer {
     ) -> bool {
         let Some(projected) = projection.get(id) else { return false };
         let ItemKind::Connector { color, .. } = &projected.item.kind else { return false };
-        let colour = color.map_or(stroke_colour, vellum_project::theme::convert);
+        // Legible on a dark canvas, as `push_ink`'s explicit ink.
+        let colour = color.map_or(stroke_colour, |explicit| {
+            crate::theme_mode::on_canvas(vellum_project::theme::convert(explicit))
+        });
         let opacity = projected.opacity();
 
         let Some(routed) = vellum_project::connector::route(

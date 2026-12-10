@@ -22,6 +22,9 @@ mod blink;
 #[path = "../src/tools/catalogue.rs"]
 mod catalogue;
 
+#[path = "../src/tools/cursor.rs"]
+mod cursor;
+
 #[path = "../src/tools/erase.rs"]
 mod erase;
 

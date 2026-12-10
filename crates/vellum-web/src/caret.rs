@@ -1616,28 +1616,31 @@ pub fn velm_caret_notice() -> String {
 
 /// A press that may start a widget drag. `true` means the press is the drag's, and the
 /// caller must not also select or move.
-#[allow(dead_code)] // `input.rs` calls it once wired: docs/embed/coordination.md
 pub fn gesture_down(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
     widget::down(viewer, at)
 }
 
 /// A pointer move. `true` while a widget drag is in progress.
-#[allow(dead_code)] // `input.rs` calls it once wired: docs/embed/coordination.md
 pub fn gesture_move(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
     widget::drag(viewer, at)
 }
 
 /// The button came up. `true` if it ended a widget drag, which has then been written as one
 /// undo step (or was a no-op — a card dropped back into its own gap).
-#[allow(dead_code)] // `input.rs` calls it once wired: docs/embed/coordination.md
 pub fn gesture_up(viewer: &mut crate::Viewer) -> bool {
     widget::up(viewer)
 }
 
-/// A cancelled pointer, a second finger, a board switch: the drag ends and writes nothing.
-#[allow(dead_code)] // `input.rs` calls it once wired: docs/embed/coordination.md
-pub fn gesture_cancel(viewer: &mut crate::Viewer) {
-    widget::cancel(viewer);
+/// The pointer's shape for a widget drag held, or a table rule under `at`; `None` otherwise.
+/// See [`widget::cursor`].
+pub fn gesture_cursor(viewer: &mut crate::Viewer, at: Option<WorldPoint>) -> Option<&'static str> {
+    widget::cursor(viewer, at)
+}
+
+/// A cancelled pointer, a second finger, Escape, ⌘Z, editing switched off: the drag ends and
+/// writes nothing. Answers whether a drag was in flight — Escape's first rung needs to know.
+pub fn gesture_cancel(viewer: &mut crate::Viewer) -> bool {
+    widget::cancel(viewer)
 }
 
 /// One panel or drag edit to a widget, as **one undo step**: the board-side chokepoint for

@@ -48,8 +48,10 @@ pub fn velm_paste_board(bytes: &[u8]) -> String {
     if !viewer.edit.enabled() {
         return refusal("This board is not being edited here, so nothing was pasted.");
     }
-    // A text session's open group would otherwise swallow the paste (trap 11).
+    // A text session's or an eraser sweep's open group would otherwise swallow the paste
+    // (trap 11): settled first, as the desktop's `settle()` and `clip.rs` do.
     crate::caret::settle(&mut viewer);
+    crate::tools::settle_sweep(&mut viewer);
     {
         let crate::Viewer {
             edit, projection, ..
@@ -67,6 +69,8 @@ pub fn velm_paste_board(bytes: &[u8]) -> String {
         let crate::Viewer {
             board, projection, ..
         } = &mut *viewer;
+        // `style::grouped`: the crate's one undo pairing (`crate::edit::grouped`) plus the
+        // reprojection, so the new items have scene ids below.
         match crate::style::grouped(board, projection, |board| {
             Ok(vellum_io::paste::place(board, &items, dx, dy))
         }) {

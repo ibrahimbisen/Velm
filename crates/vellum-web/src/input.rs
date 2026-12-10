@@ -32,8 +32,15 @@
 //! `pointercancel`, which drops the finger here without counting as a tap. **Hover and
 //! modifiers** also come from the page (`velm_pointer_state`), because these listeners see
 //! only a press, its drag and its release.
+//!
+//! # The pointer's shape
+//!
+//! [`velm_cursor`] answers the CSS cursor for the canvas, and `web/tools.js` wears it. The
+//! rules are the desktop's `cursor_icon` (`crate::tools::cursor`); what only this module knows
+//! — whether a button is down on the board and whether the camera is being dragged — is
+//! mirrored into [`HELD`] by the contacts themselves, so no handler can forget to clear it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use wasm_bindgen::JsCast;
@@ -103,6 +110,56 @@ pub(crate) fn ratio() -> f64 {
     web_sys::window().map_or(1.0, |w| w.device_pixel_ratio()).max(1.0)
 }
 
+/// The CSS cursor for the board's canvas right now — `default`, `grab`, `grabbing`,
+/// `crosshair`, `move`, a resize arrow, `col-resize` or `row-resize`. `web/tools.js` asks once
+/// a frame after the pointer, a key or the tool changed, and sets it on the canvas.
+///
+/// `""` while a frame holds the viewer: keep the shape already shown. The rules, and the one
+/// difference from the desktop, are `crate::tools::cursor`'s.
+#[wasm_bindgen]
+pub fn velm_cursor() -> String {
+    let Some(held) = crate::edit::viewer() else { return String::new() };
+    let Ok(mut viewer) = held.try_borrow_mut() else { return String::new() };
+    let state = HELD.with(Cell::get);
+    let zoom = viewer.camera.zoom();
+    let at = crate::tools::pointer().over.map(|(x, y)| {
+        let ratio = ratio();
+        viewer.camera.screen_to_world(ScreenPoint::new(x * ratio, y * ratio))
+    });
+    let grip = viewer.handles.cursor_grip(at, &viewer.edit, &viewer.projection, zoom);
+    let facts = crate::tools::cursor::Facts {
+        grip,
+        grip_held: viewer.handles.is_transforming(),
+        // Only asked when no grip answered: the hover half lays a table out.
+        widget: if grip.is_some() { None } else { crate::caret::gesture_cursor(&mut viewer, at) },
+        panning: state.panning,
+        pressed: state.pressed,
+        marquee: viewer.edit.marquee().is_some(),
+        moving: viewer.edit.is_dragging() && viewer.edit.marquee().is_none(),
+        drawing: viewer.tools.is_placing() || viewer.tools.is_erasing() || viewer.handles.is_wiring(),
+        tool: viewer.tools.tool(),
+    };
+    crate::tools::cursor::shape(&facts).to_owned()
+}
+
+/// Whether a button is down on the board, and whether the camera is being dragged — for the
+/// pointer's shape ([`velm_cursor`]). Written by [`Contacts`] as contacts land and lift, and by
+/// the pan path; read nowhere else.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    pressed: bool,
+    panning: bool,
+}
+
+thread_local! {
+    static HELD: Cell<Held> = Cell::new(Held::default());
+}
+
+/// The camera is being dragged by this gesture — a one-finger pan or a pinch.
+fn mark_panning() {
+    HELD.with(|held| held.set(Held { pressed: true, panning: true }));
+}
+
 impl Contacts {
     /// A new contact, from `pointerdown` and nowhere else.
     fn press(&mut self, id: i32, x: f64, y: f64) {
@@ -110,7 +167,17 @@ impl Contacts {
             self.down.push(Contact { id, x, y, start_x: x, start_y: y, travelled: 0.0, drift: 0.0 });
             if self.down.len() >= 2 {
                 self.ever_multi = true;
+            } else {
+                // A fresh gesture: pressed, and not (yet) a pan.
+                HELD.with(|held| held.set(Held { pressed: true, panning: false }));
             }
+        }
+    }
+
+    /// The mirror's other half: nothing down means nothing pressed and nothing panning.
+    fn released(&self) {
+        if self.down.is_empty() {
+            HELD.with(|held| held.set(Held::default()));
         }
     }
 
@@ -163,6 +230,7 @@ impl Contacts {
         if self.down.is_empty() {
             self.ever_multi = false;
         }
+        self.released();
     }
 
     /// Remove a contact and report it, with whether this gesture was ever multi-touch.
@@ -173,6 +241,7 @@ impl Contacts {
         if self.down.is_empty() {
             self.ever_multi = false;
         }
+        self.released();
         Some((contact, multi))
     }
 
@@ -350,6 +419,7 @@ pub fn attach(canvas: &web_sys::HtmlCanvasElement, viewer: Rc<RefCell<Viewer>>) 
                                 ScreenPoint::new(mid.0 * ratio, mid.1 * ratio);
                             viewer.camera.zoom_by(is / was, anchor);
                         }
+                        mark_panning();
                         // Then the pan, because a pinch that also travels is two motions.
                         // `zoom_by` pins the **old** midpoint exactly, so the natural
                         // composition is: zoom about where the fingers were, then move the
@@ -392,6 +462,7 @@ pub fn attach(canvas: &web_sys::HtmlCanvasElement, viewer: Rc<RefCell<Viewer>>) 
                         if from.id != event.pointer_id() {
                             return;
                         }
+                        mark_panning();
                         viewer.camera.pan_by_screen_delta(
                             (event.client_x() as f64 - from.x) * ratio,
                             (event.client_y() as f64 - from.y) * ratio,

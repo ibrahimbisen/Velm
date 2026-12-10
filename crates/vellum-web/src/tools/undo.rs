@@ -14,10 +14,9 @@
 //! edit, so the user's action was dropped once per leak; `style.rs`'s refuses without closing,
 //! which leaves a leaked group open until some other edit happens to close it; `caret.rs`'s
 //! closed it and carried on. [`grouped`] is the single answer — the caret's — re-exported as
-//! `crate::edit::grouped`, and `edit.rs`, `tools.rs`, `handles.rs` and `caret.rs` use it.
-//! `style.rs` belongs to another stream and still has its own copy (`clip.rs` and
-//! `download/miro.rs` call it); making it a wrapper over this one is an open request in
-//! `docs/embed/coordination.md`.
+//! `crate::edit::grouped`, and `edit.rs`, `tools.rs`, `handles.rs`, `caret.rs` and `clip.rs`
+//! use it. `style::grouped` is a thin wrapper over it that adds the reprojection (the style
+//! and transform exports and `download/miro.rs` call that one), so there is no second pairing.
 //!
 //! # The answer, and why it is the desktop's
 //!

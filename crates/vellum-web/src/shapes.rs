@@ -117,7 +117,12 @@ impl ShapeLayer {
         // `inspect::stroke_home` in the desktop app is where that split is named. Neither is
         // the item's own ink: a shape merely *has* an outline where a pen stroke *is* one.
         let fill = projected.item.style.fill.map_or(theme.surface, theme::convert);
-        let border = projected.item.style.stroke.map_or(theme.border, theme::convert);
+        // An explicit outline is ink, drawn legible on a dark canvas like a pen stroke's
+        // (`theme_mode::on_canvas`; QA-3): an outline-only shape in Miro's dark border would
+        // otherwise vanish. The identity in light mode; the theme's own border is left alone.
+        let border = projected.item.style.stroke.map_or(theme.border, |explicit| {
+            crate::theme_mode::on_canvas(theme::convert(explicit))
+        });
         let border_width = projected.item.style.stroke_width.unwrap_or(HAIRLINE) as f32;
 
         if let Some(params) = shape.sdf_params(size) {

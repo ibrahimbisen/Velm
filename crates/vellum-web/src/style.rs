@@ -43,14 +43,17 @@
 //! open **for the rest of the session**, and every later grouped operation — every style
 //! edit, every move, every reorder — then fails with *"There is already an active undo
 //! group"*. `vellum-app` was bitten by this three separate times and fixed it once, at a
-//! chokepoint. There is no `Editor::edit` in this crate, so [`grouped`] is that chokepoint:
-//! it opens the group, runs the closure, and then closes the group and reprojects
-//! **unconditionally**, before it is allowed to look at whether the closure failed. No `?`
-//! appears between those two calls.
+//! chokepoint. There is no `Editor::edit` in this crate; its chokepoint is
+//! `crate::edit::grouped` (`tools/undo.rs`), the crate's **one** begin/end pairing, and this
+//! module's [`grouped`] is a thin wrapper over it that adds the reprojection and folds a
+//! fallible closure's error into the answer **after** the group has closed. No `?` can escape
+//! between begin and end, because the shared helper's closure has nothing to `?` on.
 //!
-//! Note what [`grouped`] deliberately does *not* do: if `begin_undo_group` itself fails, it
-//! returns without calling `end_undo_group`. A failure there means somebody else's group is
-//! already open, and closing it would commit their unfinished gesture as part of ours.
+//! A group found already open is a **leak** by the time a style edit runs: the callers settle
+//! the caret (and the eraser's sweep) first. The shared helper closes it, committing what it
+//! held as its own undo step, and runs this edit in a fresh group — the desktop's answer for
+//! something the user just asked for. This file used to refuse instead, which turned one leak
+//! into *"an edit is already in progress"* on every style edit for the rest of the session.
 //!
 //! # ⚠ Reproject after every change
 //!
@@ -751,38 +754,29 @@ fn from_rgba(rgba: Rgba) -> Color {
 // Summary → document
 // ---------------------------------------------------------------------------
 
-/// Runs `f` as **one undo step**, then closes the group and reprojects, whatever happened.
+/// Runs `f` as **one undo step**, then reprojects, whatever happened.
 ///
-/// ⚠ This is the chokepoint the module header is about, and the two rules it exists to keep
-/// are both about the way out:
+/// A thin wrapper over `crate::edit::grouped`, the crate's one begin/end pairing; see the
+/// module header. Two rules about the way out live here:
 ///
-/// - `end_undo_group` runs before anything is allowed to fail. Loro's undo manager has no
-///   depth count, `group_end` is the only thing that closes a group, and a group left open
-///   breaks **every** later grouped operation for the rest of the session — not merely the
-///   one that leaked. There is deliberately no `?` between the two calls.
+/// - The closure's error is looked at only **after** the shared helper has closed the group,
+///   so a failure part way cannot leave a group open (trap 11).
 /// - `Projection::rebuild` runs on the error path too. A closure that failed part way has
 ///   usually already changed the document, so skipping the rebuild would leave the scene, the
 ///   R-tree and the content bounds describing a board that no longer exists.
 ///
-/// If `begin_undo_group` fails there is already a group open — held by a text session
-/// mid-word, most likely — and this returns **without** closing it. Closing somebody else's
-/// group would commit their unfinished gesture as part of ours. The caller's job is to settle
-/// any live text session before dispatching a board-mutating command, which is the rule
-/// `vellum-app` arrived at after finding this same leak three separate times.
+/// Callers still settle a live caret and an eraser sweep before dispatching a board-mutating
+/// command, as `vellum-app` does: the shared helper's rescue is for a leak, and meeting a
+/// session that way would cost it an extra undo boundary.
 pub(crate) fn grouped<T>(
     board: &mut Board,
     projection: &mut Projection,
     f: impl FnOnce(&mut Board) -> vellum_doc::Result<T>,
 ) -> Result<T, String> {
-    if let Err(error) = board.begin_undo_group() {
-        return Err(format!("an edit is already in progress, so this one did not run ({error})"));
-    }
-    let outcome = f(board);
-    // Both unconditional, in this order, before the outcome is looked at at all.
-    board.end_undo_group();
+    let outcome = crate::edit::grouped(board, f);
     let reprojected = projection.rebuild(board);
 
-    let value = outcome.map_err(|error| format!("the edit failed: {error}"))?;
+    let value = outcome?.map_err(|error| format!("the edit failed: {error}"))?;
     reprojected
         .map_err(|error| format!("the board changed but could not be redrawn: {error}"))?;
     Ok(value)

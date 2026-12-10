@@ -656,6 +656,11 @@ pub fn style_selection(edit: String) -> String {
         let Ok(parsed) = serde_json::from_str::<style::StyleEdit>(&edit) else {
             return format!("that is not a style change: {edit}");
         };
+        // A command: a caret mid-word or an eraser sweep holding the board's one undo group is
+        // settled first, as the desktop settles before every `Editor::edit` (VWEB, 17:50) —
+        // otherwise the words typed after this change land outside any group.
+        caret::settle(viewer);
+        tools::settle_sweep(viewer);
         let selection = viewer.edit.selection().to_vec();
         let Viewer { board, projection, .. } = &mut *viewer;
         match style::apply_style(board, projection, &selection, parsed) {
@@ -676,6 +681,9 @@ pub fn transform_selection(change: String) -> String {
         let Ok(parsed) = serde_json::from_str::<style::Transform>(&change) else {
             return format!("that is not a transform: {change}");
         };
+        // Settled first, as `style_selection`.
+        caret::settle(viewer);
+        tools::settle_sweep(viewer);
         let selection = viewer.edit.selection().to_vec();
         let Viewer { board, projection, .. } = &mut *viewer;
         match style::apply_transform(board, projection, &selection, parsed) {

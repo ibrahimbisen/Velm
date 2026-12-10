@@ -17,11 +17,10 @@
 //! order, and each rectangle is the one `widgets.rs` hands the text pass — so the slot a
 //! session holds is the block its caret is measured against.
 //!
-//! ⚠ **The measurement below is a copy of `widgets.rs`'s**, because that file's helpers are
-//! private and belong to another worker this round (`docs/embed/coordination.md` asks for them
-//! to be made `pub(crate)` so this copy can be deleted). Until then the two must change
-//! together: padding, font sizes and the measuring rules are the numbers every card height and
-//! node box depends on, and a drift between them is a click that lands on the card above.
+//! There is **one** measurement and one layout: `widgets.rs`'s `lay_table`, `lay_mindmap`,
+//! `lay_kanban` and `kanban_runs`, which the painter's `ensure_*` call too. Padding, font
+//! sizes and the measuring rules are the numbers every card height and node box depends on,
+//! and a second copy that drifted would be a click that lands on the card above.
 //!
 //! # The two drags
 //!
@@ -34,36 +33,20 @@
 //!   functions `vellum-table` wrote for exactly this gesture. A guide shows where the rule
 //!   will be; nothing is written until release.
 //!
-//! Both are inert until `input.rs` offers them the pointer (`docs/embed/coordination.md`).
+//! `input.rs` offers them the pointer after `caret::press` and before `edit.rs`
+//! ([`super::gesture_down`] and its siblings); Escape, ⌘Z, a second finger, `pointercancel`
+//! and editing being switched off all cancel one ([`super::gesture_cancel`]).
 
-use vellum_flow::{CardId, Kanban, KanbanDrop, KanbanTarget, Point as FlowPoint, Rect as FlowRect};
-use vellum_mindmap::{
-    Layout as MindMapLayout, LayoutOptions, MindMap, NodeStyle, Point as MapPoint,
-    Size as NodeSize, Vec2,
-};
+use vellum_flow::{CardId, KanbanDrop, KanbanTarget, Point as FlowPoint};
+use vellum_mindmap::{Layout as MindMapLayout, NodeStyle, Point as MapPoint};
 use vellum_project::edit::EditPart;
 use vellum_project::project::Projection;
 use vellum_scene::{Camera, ItemId as SceneId, WorldPoint};
-use vellum_table::{
-    Fit, Intrinsic, Measure, MeasureCache, Orientation, Point as TablePoint,
-    StyledText as TableText, Table, TableLayout, TextStyle as TableTextStyle,
-};
-use vellum_text::{LayoutParams, StyledText, TextEngine};
+use vellum_table::{Orientation, Point as TablePoint, TableLayout};
+use vellum_text::TextEngine;
 
-use super::model::{MindMapModel, Widget, WidgetEdit};
-
-// ---------------------------------------------------------------------------------------
-// `widgets.rs`'s numbers. See the module header: these move together or not at all.
-// ---------------------------------------------------------------------------------------
-
-const CARD_PADDING: f64 = 10.0;
-const CARD_FONT_SIZE: f64 = 13.0;
-const HEADER_FONT_SIZE: f64 = 13.0;
-const TITLE_FONT_SIZE: f64 = 15.0;
-const NODE_PADDING_X: f64 = 14.0;
-const NODE_PADDING_Y: f64 = 8.0;
-const MIN_NODE_WIDTH: f64 = 56.0;
-const DEFAULT_MINDMAP_SIZE: (f64, f64) = (520.0, 260.0);
+use super::model::{Widget, WidgetEdit};
+use crate::widgets::{fit_scale, kanban_runs, lay_kanban, lay_mindmap, lay_table, slot_of};
 
 /// How close to a table's rule a press grabs it, in **device** pixels.
 ///
@@ -141,43 +124,24 @@ impl Laid {
                 Some(Self { fields, hit: Hit::Table(layout) })
             }
             Widget::Kanban(board) => {
-                let measured = measure_cards(board, engine, size);
-                let laid = measured.layout(FlowRect::new(0.0, 0.0, size.0, size.1));
-                let pad = CARD_PADDING;
-                let mut fields = Vec::new();
-                let mut next = 0usize;
-                let mut push = |part: EditPart, rect: FlowRect, font_size: f64| {
-                    fields.push((
-                        part,
-                        Spot {
-                            slot: slot_of(next),
-                            rect: boxed(rect.left(), rect.top(), rect.width(), rect.height()),
-                            font_size: font_size as f32,
-                            anchor: crate::layout::Anchor::TopLeft,
-                        },
-                    ));
-                    next += 1;
-                };
-                // ⚠ `widgets.rs`'s `kanban_slots`, run for run: the counter advances for every
-                // run whether or not it has words, which is what keeps a slot naming the same
-                // piece of the board every frame.
-                push(EditPart::KanbanTitle, laid.title.inset_by(pad), TITLE_FONT_SIZE);
-                for column in &laid.columns {
-                    push(
-                        EditPart::KanbanColumn(column.id),
-                        column.header.inset_by(pad * 0.5),
-                        HEADER_FONT_SIZE,
-                    );
-                    for card in &column.cards {
-                        let inner = FlowRect::new(
-                            card.rect.left() + pad,
-                            card.rect.top() + pad,
-                            (card.rect.width() - pad * 2.0).max(1.0),
-                            (card.rect.height() - pad * 2.0).max(1.0),
-                        );
-                        push(EditPart::KanbanCard(card.id), inner, CARD_FONT_SIZE);
-                    }
-                }
+                // `widgets.rs`'s runs, in its slot order: a run's index is its slot.
+                let (_, laid) = lay_kanban(board, size, engine);
+                let fields = kanban_runs(&laid)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, run)| {
+                        let rect = run.rect;
+                        (
+                            run.part,
+                            Spot {
+                                slot: slot_of(index),
+                                rect: boxed(rect.left(), rect.top(), rect.width(), rect.height()),
+                                font_size: run.font_size as f32,
+                                anchor: crate::layout::Anchor::TopLeft,
+                            },
+                        )
+                    })
+                    .collect();
                 Some(Self { fields, hit: Hit::Boxes })
             }
             Widget::MindMap(model) => {
@@ -245,168 +209,10 @@ fn boxed(x: f64, y: f64, w: f64, h: f64) -> [f64; 4] {
     [x, y, w.max(1.0), h.max(1.0)]
 }
 
-/// A slot index, saturating rather than wrapping. `widgets.rs`'s `slot_of`.
-fn slot_of(index: usize) -> u16 {
-    u16::try_from(index).unwrap_or(u16::MAX)
-}
-
 /// The item-local point under a world point: from the item's **unrotated** top-left, the
 /// convention the painter positions a widget's labels in (native `widget_part_under`).
 pub(crate) fn local_of(origin: WorldPoint, at: WorldPoint) -> (f64, f64) {
     (at.x - origin.x, at.y - origin.y)
-}
-
-// ---------------------------------------------------------------------------------------
-// Laying out, as `widgets.rs` does.
-// ---------------------------------------------------------------------------------------
-
-fn lay_table(table: &Table, size: (f64, f64), engine: &mut TextEngine) -> TableLayout {
-    let mut measure = ShapedMeasure { engine };
-    let mut cache = MeasureCache::default();
-    table.layout(&mut measure, &mut cache, Fit::Width(size.0), TablePoint::new(0.0, 0.0))
-}
-
-/// The map laid out at its natural size and moved so its top-left is the origin, the
-/// measured copy its labels come from, and its natural extent. `widgets.rs`'s
-/// `ensure_mindmap`.
-fn lay_mindmap(
-    model: &MindMapModel,
-    engine: &mut TextEngine,
-) -> (MindMapLayout, MindMap, (f64, f64)) {
-    let map = measure_nodes(&model.map, engine);
-    let options = LayoutOptions { kind: model.kind, ..LayoutOptions::default() };
-    let mut layout = map.layout(&options);
-    if let Some(bounds) = layout.bounds() {
-        layout.translate(Vec2::new(-bounds.min.x, -bounds.min.y));
-    }
-    let natural =
-        layout.bounds().map_or(DEFAULT_MINDMAP_SIZE, |b| (b.width().max(1.0), b.height().max(1.0)));
-    (layout, map, natural)
-}
-
-/// `widgets.rs`'s `fit_scale`.
-fn fit_scale(natural: (f64, f64), size: (f64, f64)) -> f64 {
-    let fit = (size.0 / natural.0).min(size.1 / natural.1);
-    if fit.is_finite() && fit > 0.0 { fit } else { 1.0 }
-}
-
-/// `widgets.rs`'s `ShapedMeasure`.
-struct ShapedMeasure<'a> {
-    engine: &'a mut TextEngine,
-}
-
-impl ShapedMeasure<'_> {
-    fn params(style: &TableTextStyle, max_width: Option<f32>) -> LayoutParams {
-        LayoutParams {
-            font_family: style.font_family.clone(),
-            font_size: style.font_size as f32,
-            line_height: style.line_height as f32,
-            align: vellum_text::TextAlign::Left,
-            max_width,
-        }
-    }
-}
-
-impl Measure for ShapedMeasure<'_> {
-    fn intrinsic(&mut self, content: &TableText, style: &TableTextStyle) -> Intrinsic {
-        let text = table_measure_text(content, style);
-        let max = self.engine.measure(&text, &Self::params(style, None));
-        let longest = content
-            .to_plain()
-            .split_whitespace()
-            .max_by_key(|word| word.chars().count())
-            .map(str::to_owned)
-            .unwrap_or_default();
-        let min = if longest.is_empty() {
-            0.0
-        } else {
-            let word = StyledText::plain(&longest);
-            f64::from(self.engine.measure(&word, &Self::params(style, None)).width)
-        };
-        Intrinsic { min_content: min, max_content: f64::from(max.width).max(min) }
-    }
-
-    fn height(&mut self, content: &TableText, style: &TableTextStyle, width: f64) -> f64 {
-        let text = table_measure_text(content, style);
-        let extent = self.engine.measure(&text, &Self::params(style, Some(width.max(1.0) as f32)));
-        let line = style.font_size * style.line_height;
-        f64::from(extent.height).max(line)
-    }
-}
-
-/// `widgets.rs`'s `table_measure_text`.
-fn table_measure_text(text: &TableText, style: &TableTextStyle) -> StyledText {
-    StyledText::from_spans(
-        text.spans()
-            .iter()
-            .map(|span| vellum_text::TextSpan {
-                text: span.text.clone(),
-                style: vellum_text::SpanStyle {
-                    bold: span.style.bold || style.bold,
-                    italic: span.style.italic || style.italic,
-                    underline: span.style.underline,
-                    strikethrough: span.style.strikethrough,
-                    link: span.style.link.clone(),
-                    color: None,
-                },
-            })
-            .collect::<Vec<_>>(),
-    )
-}
-
-/// `widgets.rs`'s `node_label`.
-fn node_label(text: &str, style: &NodeStyle) -> StyledText {
-    StyledText::from_spans(vec![vellum_text::TextSpan {
-        text: text.to_owned(),
-        style: vellum_text::SpanStyle { bold: style.bold, ..vellum_text::SpanStyle::default() },
-    }])
-}
-
-/// `widgets.rs`'s `measure_nodes`.
-fn measure_nodes(map: &MindMap, engine: &mut TextEngine) -> MindMap {
-    let mut out = map.clone();
-    for id in out.visible_nodes() {
-        let Some(node) = out.get(id) else { continue };
-        let style = node.style;
-        let text = node_label(&node.text, &style);
-        let params = LayoutParams {
-            font_size: style.font_size as f32,
-            max_width: None,
-            ..LayoutParams::default()
-        };
-        let extent = engine.measure(&text, &params);
-        let line = style.font_size * f64::from(LayoutParams::default().line_height);
-        let size = NodeSize::new(
-            (f64::from(extent.width) + NODE_PADDING_X * 2.0).max(MIN_NODE_WIDTH),
-            f64::from(extent.height).max(line) + NODE_PADDING_Y * 2.0,
-        );
-        if let Some(node) = out.get_mut(id) {
-            node.size = size;
-        }
-    }
-    out
-}
-
-/// `widgets.rs`'s `measure_cards`, which is `vellum_app::kanban::measured`.
-fn measure_cards(board: &Kanban, engine: &mut TextEngine, size: (f64, f64)) -> Kanban {
-    let probe = board.layout(FlowRect::new(0.0, 0.0, size.0, size.1));
-    let width = probe.columns.first().map_or(size.0, |column| column.body.width()).max(1.0);
-    let wrap = (width - CARD_PADDING * 2.0).max(1.0);
-    let mut out = board.clone();
-    let ids: Vec<CardId> =
-        out.columns().iter().flat_map(vellum_flow::kanban::Column::card_ids).collect();
-    for id in ids {
-        let Some(card) = out.card(id) else { continue };
-        let params = LayoutParams {
-            font_size: CARD_FONT_SIZE as f32,
-            max_width: Some(wrap as f32),
-            ..LayoutParams::default()
-        };
-        let extent = engine.measure(&StyledText::plain(card.label()), &params);
-        let height = (f64::from(extent.height) + CARD_PADDING * 2.0).max(out.metrics().card_height);
-        let _ = out.set_card_height(id, Some(height));
-    }
-    out
 }
 
 /// A world point in a widget's own space, **rotation undone**: `vellum_app::kanban::board_local`.
@@ -488,46 +294,55 @@ fn clamped(start: f64, after: Option<f64>, delta: f64) -> f64 {
 /// reading that leaves the press's other meaning intact: on an unselected widget a press
 /// selects it, and a drag moves it, exactly as it does every other item.
 pub(crate) fn down(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
-    if !viewer.edit.enabled() || viewer.caret.gesture.is_some() {
+    if viewer.caret.gesture.is_some() {
         return false;
     }
-    let &[scene] = viewer.edit.selection() else { return false };
+    let Some(gesture) = probe(viewer, at) else { return false };
+    viewer.caret.gesture = Some(gesture);
+    true
+}
+
+/// What a press at `at` would grab, if anything: a card of the lone-selected kanban or an
+/// interior rule of the lone-selected table. Starts nothing — [`down`] stores the answer, and
+/// the cursor asks the same question on hover ([`super::gesture_under`]), so the pointer
+/// changes shape exactly where a press would be taken and nowhere else.
+fn probe(viewer: &mut crate::Viewer, at: WorldPoint) -> Option<Gesture> {
+    if !viewer.edit.enabled() {
+        return None;
+    }
+    let &[scene] = viewer.edit.selection() else { return None };
     let hit = {
         let view: &Projection = &viewer.projection;
         view.scene().hit_test_where(at, |id| crate::edit::pickable(id, view))
     };
     if hit != Some(scene) {
-        return false;
+        return None;
     }
-    let Some(projected) = viewer.projection.get(scene) else { return false };
+    let projected = viewer.projection.get(scene)?;
     let doc = projected.doc_id;
     let placement = projected.item.placement;
     let size = placement.scaled_size();
-    let Ok(widget) = Widget::decode(&projected.item.kind) else { return false };
+    let widget = Widget::decode(&projected.item.kind).ok()?;
     let zoom = viewer.camera.zoom();
     let engine = viewer.text.engine_mut();
     let local = board_local(&placement, at);
 
     let gesture = match &widget {
         Widget::Kanban(board) => {
-            let laid =
-                measure_cards(board, engine, size).layout(FlowRect::new(0.0, 0.0, size.0, size.1));
+            let (_, laid) = lay_kanban(board, size, engine);
             match laid.hit_test(FlowPoint::new(local.0, local.1)) {
                 KanbanTarget::Card { card, .. } => Gesture::Card { scene, doc, card, drop: None },
-                _ => return false,
+                _ => return None,
             }
         }
         Widget::Table(table) => {
             let layout = lay_table(table, size, engine);
             let tolerance = if zoom.is_finite() && zoom > 0.0 { RULE_GRAB / zoom } else { 0.0 };
-            let Some((orientation, index)) =
-                layout.hit_test(TablePoint::new(local.0, local.1), tolerance).boundary()
-            else {
-                return false;
-            };
+            let (orientation, index) =
+                layout.hit_test(TablePoint::new(local.0, local.1), tolerance).boundary()?;
             // Boundary `i` has track `i - 1` before it. The leading edges resize nothing, and
             // a press there stays the table's own — a move — as anywhere else on its frame.
-            let Some(track) = index.checked_sub(1) else { return false };
+            let track = index.checked_sub(1)?;
             match orientation {
                 // ⚠ **A column rule takes from one neighbour and gives to the other.** The
                 // table is pinned to its item's width (`Fit::Width`), and pinning only the
@@ -543,7 +358,7 @@ pub(crate) fn down(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
                         layout.column_widths.get(index).copied(),
                         layout.column_offsets.get(index).copied(),
                     ) else {
-                        return false;
+                        return None;
                     };
                     Gesture::Rule {
                         scene,
@@ -565,7 +380,7 @@ pub(crate) fn down(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
                         layout.row_heights.get(track).copied(),
                         layout.row_offsets.get(index).copied(),
                     ) else {
-                        return false;
+                        return None;
                     };
                     Gesture::Rule {
                         scene,
@@ -582,10 +397,42 @@ pub(crate) fn down(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
                 }
             }
         }
-        _ => return false,
+        _ => return None,
     };
-    viewer.caret.gesture = Some(gesture);
-    true
+    Some(gesture)
+}
+
+/// The pointer's shape for a widget drag (`velm_cursor` in `input.rs`): `grabbing` while a
+/// kanban card is carried, and `col-resize` / `row-resize` while a table's rule is held **or
+/// under the pointer** — a rule is a grip, and a grip says so on hover as the item's own
+/// resize grips do. A card under the pointer keeps the arrow, as every item does (native
+/// `cursor_icon`: the cursor reports what is happening, never what could).
+///
+/// The hover half lays the table out, so it runs only for a lone-selected **table** — once per
+/// frame at most, and only while the pointer moves.
+pub(crate) fn cursor(viewer: &mut crate::Viewer, at: Option<WorldPoint>) -> Option<&'static str> {
+    let rule = |orientation: &Orientation| match orientation {
+        Orientation::Vertical => "col-resize",
+        Orientation::Horizontal => "row-resize",
+    };
+    if let Some(gesture) = viewer.caret.gesture.as_ref() {
+        return Some(match gesture {
+            Gesture::Card { .. } => "grabbing",
+            Gesture::Rule { orientation, .. } => rule(orientation),
+        });
+    }
+    let &[scene] = viewer.edit.selection() else { return None };
+    let table = viewer
+        .projection
+        .get(scene)
+        .is_some_and(|projected| matches!(projected.item.kind, vellum_doc::ItemKind::Table { .. }));
+    if !table {
+        return None;
+    }
+    match probe(viewer, at?)? {
+        Gesture::Rule { orientation, .. } => Some(rule(&orientation)),
+        Gesture::Card { .. } => None,
+    }
 }
 
 /// One pointer move of a widget drag. Answers whether a drag is in progress, so the caller
@@ -610,8 +457,7 @@ pub(crate) fn drag(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
                 viewer.caret.gesture = None;
                 return true;
             };
-            let laid = measure_cards(&board, viewer.text.engine_mut(), size)
-                .layout(FlowRect::new(0.0, 0.0, size.0, size.1));
+            let (_, laid) = lay_kanban(&board, size, viewer.text.engine_mut());
             // Asked with the card named as in flight, which is what makes the preview exact:
             // the gap drawn is the gap the card will occupy (native `drag_card_to`).
             *drop = laid.drop_target(FlowPoint::new(local.0, local.1), Some(*card));
@@ -673,8 +519,8 @@ pub(crate) fn up(viewer: &mut crate::Viewer) -> bool {
 }
 
 /// Abandons a widget drag without writing anything — a cancelled pointer, a second finger.
-pub(crate) fn cancel(viewer: &mut crate::Viewer) {
-    viewer.caret.gesture = None;
+pub(crate) fn cancel(viewer: &mut crate::Viewer) -> bool {
+    viewer.caret.gesture.take().is_some()
 }
 
 /// One mark a drag draws: a rectangle in device pixels, turned with its widget.

@@ -308,6 +308,7 @@ impl WidgetLayer {
     ) -> bool {
         let Some(projected) = projection.get(id) else { return false };
         let box_size = projected.item.placement.scaled_size();
+        let ground = dark_ground(projected, projection, theme);
 
         match &projected.item.kind {
             ItemKind::Table { model } => {
@@ -315,7 +316,7 @@ impl WidgetLayer {
                     return placeholder(list, camera, projected, theme);
                 }
                 let Some(cached) = self.tables.get(&id) else { return false };
-                draw_table(list, camera, projected, theme, &cached.layout);
+                draw_table(list, camera, projected, theme, ground, &cached.layout);
                 true
             }
             ItemKind::Chart { spec } => {
@@ -331,7 +332,7 @@ impl WidgetLayer {
                     return placeholder(list, camera, projected, theme);
                 }
                 let Some(cached) = self.mindmaps.get(&id) else { return false };
-                draw_mindmap(list, camera, projected, cached);
+                draw_mindmap(list, camera, projected, ground, cached);
                 true
             }
             ItemKind::Kanban { board } => {
@@ -360,14 +361,16 @@ impl WidgetLayer {
     pub fn text_slots(&self, id: SceneId, projection: &Projection, theme: &Theme) -> Vec<WidgetText> {
         let Some(projected) = projection.get(id) else { return Vec::new() };
         let (origin, size) = projected.rect();
+        let ground = dark_ground(projected, projection, theme);
         match &projected.item.kind {
-            ItemKind::Table { .. } => {
-                self.tables.get(&id).map_or_else(Vec::new, |c| table_slots(c, origin, theme))
-            }
+            ItemKind::Table { .. } => self
+                .tables
+                .get(&id)
+                .map_or_else(Vec::new, |c| table_slots(c, origin, theme, ground)),
             ItemKind::MindMap { .. } => self
                 .mindmaps
                 .get(&id)
-                .map_or_else(Vec::new, |c| mindmap_slots(c, origin, size)),
+                .map_or_else(Vec::new, |c| mindmap_slots(c, origin, size, ground)),
             ItemKind::Kanban { .. } => {
                 self.kanbans.get(&id).map_or_else(Vec::new, |c| kanban_slots(c, origin, theme))
             }
@@ -586,6 +589,7 @@ fn draw_table(
     camera: &Camera,
     projected: &Projected,
     theme: &Theme,
+    ground: Option<Rgba>,
     laid: &TableLayout,
 ) {
     let (position, size, rotation, opacity) = frame_of(camera, projected);
@@ -622,7 +626,9 @@ fn draw_table(
             Orientation::Vertical => (thickness, border.length()),
             Orientation::Horizontal => (border.length(), thickness),
         };
-        let colour = border.side.color.map_or(theme.border, table_colour);
+        // The palette's rule is already the theme's; an explicit one is an ink like any other,
+        // and in dark mode it is lifted until it reads on what is behind the table.
+        let colour = border.side.color.map_or(theme.border, |c| ink_on(table_colour(c), ground));
         list.push_quad(
             QuadInstance::solid(at(x, y), [w as f32, h as f32], colour)
                 .with_rotation(rotation)
@@ -711,7 +717,13 @@ fn draw_chart(list: &mut DrawList, camera: &Camera, projected: &Projected, geome
 ///
 /// Branches under the nodes: a link runs to a node's border, and a node with a fill should
 /// cover the last hairline of it rather than be cut by it.
-fn draw_mindmap(list: &mut DrawList, camera: &Camera, projected: &Projected, cached: &CachedMindMap) {
+fn draw_mindmap(
+    list: &mut DrawList,
+    camera: &Camera,
+    projected: &Projected,
+    ground: Option<Rgba>,
+    cached: &CachedMindMap,
+) {
     let (position, size, rotation, opacity) = frame_of(camera, projected);
     let scale = fit_scale(cached.natural, (f64::from(size[0]), f64::from(size[1])));
     let at = |x: f64, y: f64| [position[0] + x as f32, position[1] + y as f32];
@@ -733,7 +745,7 @@ fn draw_mindmap(list: &mut DrawList, camera: &Camera, projected: &Projected, cac
             .map(|p| [(p.x * scale) as f32, (p.y * scale) as f32])
             .collect();
         let mesh = ribbon(&points, ((style.connector_width * scale) as f32).max(MIN_BRANCH_WIDTH));
-        push_local_mesh(list, position, &mesh, tint(style.connector), rotation);
+        push_local_mesh(list, position, &mesh, ink_on(tint(style.connector), ground), rotation);
     }
 
     for placement in cached.layout.placements() {
@@ -755,7 +767,7 @@ fn draw_mindmap(list: &mut DrawList, camera: &Camera, projected: &Projected, cac
         .with_rotation(rotation)
         .with_opacity(opacity);
         let quad = if style.border.is_visible() {
-            quad.with_border(tint(style.border), (style.border_width * scale) as f32)
+            quad.with_border(ink_on(tint(style.border), ground), (style.border_width * scale) as f32)
         } else {
             quad
         };
@@ -925,6 +937,26 @@ fn frame_of(camera: &Camera, projected: &Projected) -> ([f32; 2], [f32; 2], f32,
     )
 }
 
+/// What a widget's explicit inks are drawn on, **in dark mode only**: the canvas, under the
+/// fills of the frames that hold the item (`theme_mode::backdrop`). `None` in light mode,
+/// where nothing here is restyled and a light board draws exactly as the desktop does.
+///
+/// A widget's own colours are the document's, not the theme's: a mind map's branches and
+/// labels and a table's explicit rules and words default to Miro's near-black, which is
+/// invisible on the dark canvas. `theme_mode`'s rule is the one every other ink follows —
+/// keep a colour that reads, lift one that does not, by just enough.
+fn dark_ground(projected: &Projected, projection: &Projection, theme: &Theme) -> Option<Rgba> {
+    (crate::theme_mode::mode() == crate::theme_mode::Mode::Dark).then(|| {
+        crate::theme_mode::backdrop(projected.parent, projection, *theme, crate::theme_mode::canvas())
+    })
+}
+
+/// A rule, a branch or an outline, legible on `ground` — itself when there is no ground (light
+/// mode) or when it already reads.
+fn ink_on(ink: Rgba, ground: Option<Rgba>) -> Rgba {
+    ground.map_or(ink, |g| crate::theme_mode::legible(ink, g, crate::theme_mode::MIN_INK_CONTRAST))
+}
+
 // ---------------------------------------------------------------------------------------
 // Text slots.
 // ---------------------------------------------------------------------------------------
@@ -940,7 +972,14 @@ fn frame_of(camera: &Camera, projected: &Projected) -> ([f32; 2], [f32; 2], f32,
 /// two values, and its `Centred` centres *both* axes — which for a top-aligned cell would
 /// move the words down as well as across. Left is the crate's own default and is right for
 /// the common case; a centred cell is set left in a tab and is the honest gap.
-fn table_slots(cached: &CachedTable, origin: WorldPoint, theme: &Theme) -> Vec<WidgetText> {
+fn table_slots(
+    cached: &CachedTable,
+    origin: WorldPoint,
+    theme: &Theme,
+    ground: Option<Rgba>,
+) -> Vec<WidgetText> {
+    // What every cell sits on before its own fill: the table's ground over what holds it.
+    let under = ground.map(|g| cached.layout.fill.map_or(g, |f| crate::theme_mode::over(table_colour(f), g)));
     let mut out = Vec::new();
     for (index, cell) in cached.layout.cells.iter().enumerate() {
         // The words live on the table and are reached by the cell's anchor; the layout
@@ -950,11 +989,17 @@ fn table_slots(cached: &CachedTable, origin: WorldPoint, theme: &Theme) -> Vec<W
         if text.to_plain().trim().is_empty() {
             continue;
         }
-        let colour = cell
-            .style
-            .text
-            .color
-            .map_or(theme.text, |c| Rgba::from_rgb8(c.r, c.g, c.b));
+        let explicit = cell.style.text.color.map(|c| Rgba::from_rgb8(c.r, c.g, c.b));
+        let colour = match under {
+            // Dark mode: the words are inked for the paper they are on — the cell's fill over
+            // the table's — as `lib.rs` inks a sticky's, so a light header row keeps dark words
+            // and an explicit near-black on the dark canvas is lifted until it reads.
+            Some(under) => {
+                let paper = cell.style.fill.map_or(under, |f| crate::theme_mode::over(table_colour(f), under));
+                crate::theme_mode::dark_text(explicit, false, paper)
+            }
+            None => explicit.unwrap_or(theme.text),
+        };
         out.push(WidgetText {
             slot: slot_of(index),
             rect: world_rect(
@@ -978,7 +1023,12 @@ fn table_slots(cached: &CachedTable, origin: WorldPoint, theme: &Theme) -> Vec<W
 /// [`Anchor::Centred`](crate::layout::Anchor) is exactly right here and nowhere else in this
 /// file: a node's box was *measured from* its label plus padding, so centring the words in
 /// it puts them where the measurement said they would be.
-fn mindmap_slots(cached: &CachedMindMap, origin: WorldPoint, size: (f64, f64)) -> Vec<WidgetText> {
+fn mindmap_slots(
+    cached: &CachedMindMap,
+    origin: WorldPoint,
+    size: (f64, f64),
+    ground: Option<Rgba>,
+) -> Vec<WidgetText> {
     let scale = fit_scale(cached.natural, size);
     let mut out = Vec::new();
     for (index, placement) in cached.layout.placements().iter().enumerate() {
@@ -1000,7 +1050,13 @@ fn mindmap_slots(cached: &CachedMindMap, origin: WorldPoint, size: (f64, f64)) -
             font_size: (node.style.font_size * scale) as f32,
             color: {
                 let c = node.style.text;
-                Rgba::from_rgb8(c.r, c.g, c.b).with_alpha(f32::from(c.a) / 255.0)
+                let ink = Rgba::from_rgb8(c.r, c.g, c.b).with_alpha(f32::from(c.a) / 255.0);
+                // Dark mode: on the node's own fill when it has one, else on what holds the map.
+                ground.map_or(ink, |g| {
+                    let f = node.style.fill;
+                    let fill = Rgba::from_rgb8(f.r, f.g, f.b).with_alpha(f32::from(f.a) / 255.0);
+                    crate::theme_mode::dark_text(Some(ink), false, crate::theme_mode::over(fill, g))
+                })
             },
             anchor: crate::layout::Anchor::Centred,
         });

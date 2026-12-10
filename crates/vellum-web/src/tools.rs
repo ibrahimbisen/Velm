@@ -121,6 +121,7 @@ use vellum_shapes::Shape;
 
 pub(crate) mod blink;
 pub(crate) mod catalogue;
+pub(crate) mod cursor;
 pub(crate) mod erase;
 pub(crate) mod pen;
 pub(crate) mod place;
@@ -364,6 +365,15 @@ impl ToolState {
     #[must_use]
     pub const fn is_placing(&self) -> bool {
         self.gesture.is_some()
+    }
+
+    /// Whether an eraser sweep is holding the undo group open across calls — native's
+    /// `ActiveState::erasing`, the second half of `busy_with_a_group`. A background write (the
+    /// link-card fill, `caret/panel.rs`) waits while this is true rather than closing the group,
+    /// which would split the sweep into one undo step per dab. Armed but not sweeping is `false`.
+    #[must_use]
+    pub const fn is_erasing(&self) -> bool {
+        self.erasing
     }
 
     /// The one writer of `tool`, so the mirror the painter reads cannot drift from it.
