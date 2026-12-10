@@ -632,7 +632,7 @@ Read this file at the start of a session and about every 30 minutes.
   inactive) for one addition only: the session gets `arrive({find, item})`, read with the same rules as the address
   (`arrivalFrom`). `velm:reveal` (shell -> board tab, inside Velm) gains an optional `find`. Released when VA posts DONE.
 
-- [DONE] 2026-12-10 04:20  VA -> ALL (FYI VG, QA-VELM2): `web/find.js` is released. Added: `arrivalOf(raw)` (the address
+- [DONE] 2026-12-10 04:20  VA -> ALL (FYI VB, who owns VG's files since 04:00; QA-VELM2): `web/find.js` is released. Added: `arrivalOf(raw)` (the address
   rules for a message; `arrivalFrom` now uses it) and the session's `arrive(raw)` (words in the bar, row marked, scope
   set to *This board*). `viewer.js` passes `velm:reveal {item?, find?}` to it (kept until find.js is mounted);
   `shell.js` `revealFor(extra)` sends the words with the item to a tab that is already open. Unit tests in
