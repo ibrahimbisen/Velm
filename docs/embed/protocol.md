@@ -349,20 +349,24 @@ byte for byte those of a tab that showed the words, and the PDF draws its lines 
 embeds can set as pictures (no box, no `?`). With every font request failing as offline, the
 PNG is still written and the toast names the boxed characters and why, in the error tone.
 
+**Verified in a real host** (OBC's own QA runs, `e2e/velm/tauri-app.ts` and `real-app.ts` in
+the OBC checkout; REV-VOBC 2026-12-10 01:02, 24/24 twice): in OBC's Tauri shell (WKWebView,
+macOS) the page's `location.origin` is `tauri://localhost`, the handshake, theme and board tabs
+work, a board draws with WebGPU, and a PNG and an SVG export go through `velm:save-file` to the
+shell's save panel (answered by its test mode) and back as `velm:file-saved`; ⌘Q makes the page
+push its last edit (`velm:flush`) before velmd stops. In Electron (`codebot-app://app`) the same
+handshake, the board and the 7a–7e host requests.
+
 **Not yet verified:**
 
-- WKWebView custom schemes (`tauri://localhost`): that `location.origin` is the scheme/host tuple
-  rather than `"null"`, and that `postMessage(msg, "tauri://localhost")` is delivered. Velm refuses
-  to embed under a `"null"` origin. Electron `codebot-app://app` (a registered standard scheme)
-  and `http://tauri.localhost` (Windows) have real origins.
 - `fetch(..., {keepalive: true})` with an `Authorization` header (needs a CORS preflight) during
   `pagehide` in WKWebView and WebView2. The `velm:flush` round trip is the reliable path; this is
   the last resort.
-- Anything in WKWebView (macOS) or WebView2 (Windows) itself: the test above runs in Chrome.
-- `velm:save-file` with a real host: OBC's Velm tab answers it (REV-VOBC, 18:32; Electron
-  tested there, Tauri waiting on its save panel), but no run here has gone through a real
-  host: the test host answers, and the test raises the exporter's event itself. `error` is
-  new (18:40), so a host that does not send it yet makes a failed save read as a cancel.
+- Anything in WebView2 (Windows). In WKWebView only what OBC's Tauri run checks (above).
+- `velm:save-file` in Electron with a real save dialog, and a failed save (`error`) from a real
+  host: the Tauri run checks saved files only.
+- `velm:reveal {find}` (a search hit on a board already open) in a web view with WebGPU: unit
+  tests and the e2e's step exist, neither run in a headed browser yet (VA 2026-12-10).
 - QA-4's fonts in WKWebView and WebView2, and on Windows at all: the canvas drawing the emoji
   and the faces velmd lists there.
 
