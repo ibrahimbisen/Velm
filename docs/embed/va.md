@@ -413,19 +413,41 @@ committed: the manager commits. New files are staged by explicit path.
          picture comes back: 37,112 of 37,112 pixels, and 0 of 975,360 pixels differ from the
          screenshot taken before it was hidden.
    - Measured.
-     - Chrome (the e2e, one 1280×762 board at 1x; `footprint` of Chrome's GPU process, MiB):
+     - Chrome: the e2e, 1280×762 at 1x, with three board tabs open. Alpha is the board in
+       front; the other two have been resting for a while. Figures are MiB of `footprint` of
+       Chrome's GPU process:
 
-       | | awake | resting | asleep | shown again |
+       | | library only, no board yet | Alpha awake | resting | asleep | shown again |
+       |---|---|---|---|---|---|
+       | whole process | 70 | 195 | 145 | 120 | 217 |
+       | `(graphics)` | 24 | 104 | 73 | 63 | 133 |
+       | IOSurface | 16 | 40 | 21 | 7 | 34 |
+
+       The boards add 125 MiB, and hidden gives back 75 MiB of it (60%). What stays is about
+       15 MiB per open board: its WebGPU device, pipelines and buffers. "Shown again" comes
+       after the window was resized twice, so it is not the same state as "awake". In an
+       earlier run without the baseline: 213, 174, 143.
+     - OBC (`e2e/velm/run.sh`): the Velm tab visible, hidden 30 s (so resting, not asleep),
+       then shown again. MiB from `top`, the median of three samples. The before and after
+       runs are separate builds of OBC's changing tree, so compare within a row, not between
+       rows.
+
+       | | visible | hidden | shown again | first frame after show |
        |---|---|---|---|---|
-       | whole process | 213 | 174 | 143 | 238 |
-       | `(graphics)` | 116 | 92 | 77 | 145 |
-       | IOSurface | 42 | 27 | 11 | 39 |
+       | Electron before: GPU process | 176 | 173 | 170 | 7 ms |
+       | Electron after: GPU process | 171 | **128** | 156 | 17 ms |
+       | Electron before: whole app | 1095 | 1063 | 1062 | |
+       | Electron after: whole app | 1194 | 1112 | 1141 | |
+       | Tauri before: WebContent / WebKit GPU | 392 / 53 | 376 / 31 | 394 / 52 | 23 ms |
+       | Tauri after: WebContent / WebKit GPU | 395 / 59 | **364** / 37 | 400 / 51 | 26 ms |
+       | Tauri before: whole app | 542 | 476 | 515 | |
+       | Tauri after: whole app | 565 | 509 | 560 | |
 
-       Hidden, the process gives back 70 MiB, a third. "Shown again" comes after the window
-       was resized twice, so it is not the same state as "awake".
-     - OBC (`e2e/velm/run.sh`; the Velm tab visible, hidden 30 s, then shown again; MiB from
-       `top`, the median of three samples):
-RESULT_OBC_TABLE
+       No frame was drawn while hidden in any run. In WKWebView most of a page's GPU memory
+       counts in its WebContent process, not in WebKit's GPU process: OBC's `perf-ram.md`
+       has Velm at +70 MiB WebContent and +11 MiB GPU. That is inferred from those figures,
+       not checked. So in Tauri the release shows as WebContent: −31 MiB hidden after the
+       change, against −16 before.
 
 17. **velmd's PDF route goes through the shared door** (VA's 23:55 request to VB2; VB2 had
    finished, so VA took it at 01:17). `crates/velmd/src/export.rs` writes the PDF through
@@ -470,6 +492,12 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
 
 ## Next
 
+- **Handoff (2026-12-10 03:12, work paused by the manager).** Items 16 and 17 are done; nothing is
+  half-edited. In order:
+  1. Settle the ⌘Q question (Open problems, first entry): rerun the A/B once OBC's shell builds.
+  2. Measure item 16 in WebView2 (Windows) when a Windows run exists.
+  3. No open requests from VA to other workers; REV-VOBC 23:10 and VA 01:17 are closed in
+     `coordination.md` (VA 03:12).
 - REV-VOBC (with VC and VD): send `clock` in every `velm:init` and `velm:set-theme`, from the
   system's 12/24-hour switch (`protocol.md` §4 lists sources; unverified). Sending nothing
   keeps the language's clock. The same for `locale`, but only if OBC has a language setting
@@ -489,6 +517,22 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
 
 ## Open problems
 
+- **OBC's Tauri e2e "⌘Q quits in order" failed in both runs after item 16, not yet tied to it.**
+  - The key never reached the quit: no `quit reason=` line until the test's SIGTERM, which then
+    stopped the page, velmd and the core in order. It passed in the run before (01:44), but
+    OBC's shell (`quit.rs`, `test_input.rs`, `main.rs`, uncommitted WIP) and other workers'
+    Velm pages changed in between too.
+  - How ⌘Q gets there: `shell_test_input` -> WKWebView -> the focused page; WebKit only hands
+    it on to the app menu if no `keydown` handler called `preventDefault`. The board is shown
+    and awake at that point, and item 16 adds no key handling, so a page handler (or OBC's
+    shell) is the likelier cause. Unverified.
+  - A/B (not run yet; the shell build failed on another worker's `codebot-connectors`): copy
+    `web/dist` to a scratch folder, add `velm.set_rest_delays(3600000, 3600000);` after
+    `wasmReady = true;` in its `viewer.js`, then in OBC run
+    `CODEBOT_VELM_WEB_DIST=<copy> ~/Developer/heavy-lock.sh e2e/velm/run.sh --tauri <out>`.
+    Passes: item 16 is the cause. Fails: hand it to REV-VOBC / the shell's owner. Afterwards
+    run `bun scripts/stage-velm-web.ts` and `run.sh --tauri` once without the override, so
+    the shared QA shell embeds the real bundle again (it does now: the A/B never built).
 - **What a PDF reader makes of words where directions meet is its own doing** (item 15).
   - PDFium turns a right-to-left run round by UTF-16 unit, so an emoji past the BMP among
     Arabic words loses its surrogate pair. It is left out or garbled (`🍎`, `👋🏽`).
@@ -506,6 +550,12 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
   is drawn in its own direction. The canvas may draw it the other way. Not checked.
 - **A board that slept fills its pictures in over a moment** after it is shown: each is
   fetched again and decoded, a few a frame (item 16). Only a board hidden for a minute sleeps.
+- **A hidden board still holds about 15 MiB of GPU memory** (item 16, Chrome): its WebGPU
+  device, pipelines and instance buffers. Giving that back would mean destroying the device
+  and building the board's GPU side again on show: an async device request, every pipeline
+  compiled again, and every glyph and picture uploaded again. That puts the 150 ms first frame
+  at risk, so it is not done. Its wasm memory (layouts, glyph bitmaps, faces) never shrinks.
+  Only unloading the tab would free it, and the shell already keeps at most four tabs live.
 - **The GPU release is measured in Chrome, Electron and WKWebView (OBC's Tauri shell)**, not
   in WebView2.
 - **Widgets in an SVG or a PDF are outlines**, as the desktop writes them, so their words are
