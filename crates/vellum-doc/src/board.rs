@@ -33,11 +33,13 @@ use crate::item::{
     Routing, Style, ZIndex,
 };
 use crate::text::{self, StyledText};
+use loro::event::Diff;
 use loro::{
-    CommitOptions, Container, ExportMode, InnerUndoManager, LoroDoc, LoroError, LoroMap,
-    LoroResult, LoroText, LoroTree, LoroTreeError, LoroValue, TreeID, ValueOrContainer,
-    VersionVector,
+    CommitOptions, Container, ContainerTrait, ExportMode, Frontiers, LoroDoc, LoroError, LoroMap,
+    LoroResult, LoroText, LoroTree, LoroTreeError, LoroValue, TreeExternalDiff, TreeID,
+    TreeParentId, UndoManager, ValueOrContainer, VersionVector,
 };
+use std::collections::{HashMap, HashSet};
 
 /// Version of the document layout, stored in every board.
 ///
@@ -311,15 +313,10 @@ const FRACTIONAL_INDEX_JITTER: u8 = 0;
 /// split out at all.
 const SCAFFOLD_ORIGIN: &str = "vellum-scaffold";
 
-/// Origin of the commit that stamps a re-created node with the id it replaced — not an edit
-/// of the user's either, so it shares the scaffold prefix and stays out of the undo stack.
-/// See [`crate::identity`].
+/// Origin of the commit that stamps items written before ids were kept — not an edit of the
+/// user's either, so it shares the scaffold prefix and stays out of the undo stack. See
+/// `crate::identity`.
 const IDENTITY_ORIGIN: &str = "vellum-scaffold:identity";
-
-/// How many undo steps a board keeps. `loro::UndoManager::new` sets the same number; it is
-/// written out because the board builds Loro's inner manager, which has no limit of its own,
-/// to reach the hooks [`crate::identity`] needs.
-const MAX_UNDO_STEPS: usize = 100;
 
 /// A point in the document's history, used to export only what changed since a
 /// previous save.
@@ -348,8 +345,11 @@ pub struct Board {
     doc: LoroDoc,
     items: LoroTree,
     meta: LoroMap,
-    undo: InnerUndoManager,
-    /// Which tree node holds which item id. See [`crate::identity`].
+    undo: UndoManager,
+    /// Whether [`Board::begin_undo_group`] has a group open, during which nothing is
+    /// stamped: see [`Board::adopt_unstamped`].
+    grouped: bool,
+    /// Which tree node holds which item id. See `crate::identity`.
     identity: Identity,
 }
 
@@ -367,8 +367,8 @@ impl Board {
 
     fn assemble(doc: LoroDoc, items: LoroTree, meta: LoroMap) -> Self {
         let identity = Identity::attach(&doc, &items);
-        let undo = new_undo_manager(&doc, &identity);
-        Self { doc, items, meta, undo, identity }
+        let undo = new_undo_manager(&doc);
+        Self { doc, items, meta, undo, grouped: false, identity }
     }
 
     /// Loads a board from the bytes produced by [`Board::to_bytes`].
@@ -443,6 +443,7 @@ impl Board {
     }
 
     pub fn set_title(&mut self, title: &str) -> Result<()> {
+        self.adopt_unstamped()?;
         self.meta.insert(key::TITLE, title)?;
         self.doc.commit();
         Ok(())
@@ -466,6 +467,7 @@ impl Board {
     }
 
     pub fn set_background(&mut self, background: Background) -> Result<()> {
+        self.adopt_unstamped()?;
         put_color(&self.meta, key::BG_COLOR, background.color)?;
         // The default is written as an absence, so a board that never chose one
         // carries no key and an old file reads the same as a new one.
@@ -519,7 +521,7 @@ impl Board {
     /// "has this id ever existed".
     ///
     /// An item keeps its id through an undo, a redo or a restore that brings it back, even
-    /// though Loro re-creates the node underneath: see [`crate::identity`].
+    /// though Loro re-creates the node underneath: see `crate::identity`.
     pub fn contains(&self, id: ItemId) -> bool {
         self.alive(self.node(id))
     }
@@ -631,7 +633,7 @@ impl Board {
         self.identity.view(&self.items)
     }
 
-    /// The tree node that holds item `id` now. See [`crate::identity`].
+    /// The tree node that holds item `id` now. See `crate::identity`.
     fn node(&self, id: ItemId) -> TreeID {
         self.ids().node(id.tree_id())
     }
@@ -640,41 +642,127 @@ impl Board {
         matches!(self.items.is_node_deleted(&node), Ok(false))
     }
 
-    /// `node` and everything under it that does not carry its own id yet — items written
-    /// before [`identity::KEY`] existed. Read before a delete, for [`Board::remove`]'s probes.
-    fn unstamped_subtree(&self, node: TreeID) -> Vec<TreeID> {
-        let mut out = Vec::new();
-        let mut stack = vec![node];
-        while let Some(node) = stack.pop() {
-            if identity::stored(&self.items, node).is_none() {
-                out.push(node);
-            }
-            stack.extend(self.raw_children(Some(node)));
-        }
-        out
-    }
-
-    /// Stamps each node Loro re-created during the last undo or redo with the id it replaced,
-    /// so the item keeps its id from here on — across a save, on every other peer, and
-    /// through any number of further undos. Only items written before [`identity::KEY`]
-    /// existed ever reach this; see [`crate::identity`].
+    /// Stamps every live item that carries no id yet with its own — items written before
+    /// `identity::KEY` existed, or by a build that does not write it — so that whatever
+    /// re-creates it from here on, it keeps that id. See `crate::identity`.
+    ///
+    /// Called first by everything that edits the board, undoes, redoes or restores. One
+    /// flag to read on a board with nothing to stamp, which is every board after its first
+    /// edit in this build; one walk and one commit, once, on a board from before.
     ///
     /// Its own commit, excluded from the undo stack like [`Board::scaffold`]'s: stamping is
-    /// not an edit of the user's. An undo or redo is never inside a group, so the exclusion
-    /// cannot split one.
-    fn adopt_reborn(&mut self) -> Result<()> {
-        let reborn = self.identity.take_reborn();
+    /// not an edit of the user's, and the edit's undo must not take it off again. So it never
+    /// runs inside an undo group, where an excluded commit would split the group in two;
+    /// [`Board::begin_undo_group`] runs it before opening one.
+    fn adopt_unstamped(&mut self) -> Result<()> {
+        // Read anything that appeared since the table was last read, which sets the flag
+        // when one of them came without an id.
+        drop(self.ids());
+        if !self.identity.take_unstamped() {
+            return Ok(());
+        }
+        if self.grouped {
+            self.identity.still_unstamped();
+            return Ok(());
+        }
         let mut stamped = false;
-        for (was, now) in reborn {
-            if !self.alive(now) || identity::stored(&self.items, now).is_some() {
-                continue;
+        for node in self.raw_walk(None) {
+            if identity::stored(&self.items, node).is_none() {
+                self.items.get_meta(node)?.insert(identity::KEY, node.to_string())?;
+                stamped = true;
             }
-            self.items.get_meta(now)?.insert(identity::KEY, was.to_string())?;
-            self.identity.note(now, was);
-            stamped = true;
         }
         if stamped {
             self.doc.commit_with(CommitOptions::new().origin(IDENTITY_ORIGIN));
+        }
+        Ok(())
+    }
+
+    /// Puts the board back the way it was at `target`, as new edits — Loro's
+    /// [`LoroDoc::revert_to`] — with every item it brings back under the id it had.
+    ///
+    /// Loro re-creates an item deleted since `target` the way an undo does, as a new tree
+    /// node. An item stamped with its id (`identity::KEY`) brings the stamp along and needs
+    /// nothing more. One deleted before ids were kept has no stamp in any version, and Loro
+    /// keeps to itself which new node stands for which old one — but the diff it applies says
+    /// it all the same: each node is re-created under the same parent (itself re-created, or
+    /// not) at the same stacking key. So the pairs are read off those two, and each new node
+    /// is stamped, in the revert's own commit, with the id it replaced.
+    ///
+    /// One commit: inside an open undo group it is part of that step, and on its own it is a
+    /// step of its own. See `crate::identity`.
+    pub fn revert_to(&mut self, target: &Frontiers) -> Result<()> {
+        self.adopt_unstamped()?;
+        let now = self.doc.state_frontiers();
+        if now == *target {
+            return Ok(());
+        }
+        // What the revert re-creates: nodes alive at `target` and not alive now, in the order
+        // Loro creates them, a parent before its children.
+        let mut wanted: Vec<(TreeID, TreeParentId, String)> = Vec::new();
+        let items = self.items.id();
+        for (container, change) in self.doc.diff(&now, target)?.iter() {
+            let (true, Diff::Tree(tree)) = (*container == items, change) else { continue };
+            for change in &tree.diff {
+                if let TreeExternalDiff::Create { parent, position, .. } = &change.action
+                    && !self.alive(change.target)
+                {
+                    wanted.push((change.target, *parent, position.to_string()));
+                }
+            }
+        }
+        let mut before: HashSet<TreeID> = HashSet::new();
+        if !wanted.is_empty() {
+            before.extend(self.raw_walk(None));
+        }
+
+        let reverted = self.doc.revert_to(target);
+        let stamped = match reverted {
+            Ok(()) if !wanted.is_empty() => self.stamp_restored(wanted, &before),
+            _ => Ok(()),
+        };
+        // Whatever happened is committed, never left pending for the next edit to carry.
+        self.doc.commit();
+        reverted?;
+        stamped
+    }
+
+    /// [`Board::revert_to`]'s pairing: each node in `wanted` with the node the revert made
+    /// in its place, found by parent and stacking key among the nodes not in `before`.
+    fn stamp_restored(
+        &mut self,
+        wanted: Vec<(TreeID, TreeParentId, String)>,
+        before: &HashSet<TreeID>,
+    ) -> Result<()> {
+        let mut made: HashMap<(TreeParentId, String), TreeID> = HashMap::new();
+        for node in self.raw_walk(None) {
+            if before.contains(&node) {
+                continue;
+            }
+            if let (Some(parent), Some(position)) =
+                (self.items.parent(node), self.items.fractional_index(node))
+            {
+                made.insert((parent, position), node);
+            }
+        }
+        let mut renamed: HashMap<TreeID, TreeID> = HashMap::new();
+        for (was, parent, position) in wanted {
+            // Loro puts a child under its parent's new node; so does the lookup.
+            let parent = match parent {
+                TreeParentId::Node(old) => {
+                    TreeParentId::Node(renamed.get(&old).copied().unwrap_or(old))
+                }
+                other => other,
+            };
+            // Nothing stands there only if Loro placed it differently from its own diff; the
+            // item then comes back under a new id, as it did before any of this.
+            let Some(now) = made.remove(&(parent, position)) else { continue };
+            renamed.insert(was, now);
+            // A node re-created before brought its stamp along in its metadata.
+            // The table reads the stamp with the commit, as it reads every node's.
+            if identity::stored(&self.items, now).is_none() {
+                self.items.get_meta(now)?.insert(identity::KEY, was.to_string())?;
+            }
         }
         Ok(())
     }
@@ -696,6 +784,7 @@ impl Board {
     }
 
     fn insert(&mut self, item: NewItem, index: Option<usize>) -> Result<ItemId> {
+        self.adopt_unstamped()?;
         let parent = match item.parent {
             Some(parent) => {
                 let node = self.node(parent);
@@ -714,7 +803,8 @@ impl Board {
 
         let meta = self.items.get_meta(node)?;
         // The id travels with the item, so a node Loro re-creates — redoing this creation,
-        // undoing a later delete, a restore — is still this item. See [`crate::identity`].
+        // undoing a later delete, a restore, an undo across an import — is still this item.
+        // See `crate::identity`.
         meta.insert(identity::KEY, node.to_string())?;
         write_placement(&meta, &item.placement)?;
         write_style(&meta, &item.style)?;
@@ -733,24 +823,15 @@ impl Board {
     /// changes them.
     ///
     /// **Undoing it brings the item back under the same id**, and everything inside it under
-    /// theirs, so the dangling bindings above bind again. An item written before items
-    /// carried their id ([`identity::KEY`]) is followed through the undo by a probe in this
-    /// step; see [`crate::identity`].
+    /// theirs, so the dangling bindings above bind again. See `crate::identity`.
     pub fn remove(&mut self, id: ItemId) -> Result<()> {
+        self.adopt_unstamped()?;
         let node = self.node(id);
         if !self.alive(node) {
             return Err(DocError::NoSuchItem(id));
         }
-        let unstamped = self.unstamped_subtree(node);
         self.items.delete(node)?;
         self.doc.commit();
-        if !unstamped.is_empty() {
-            // The step that holds this delete is the top of the undo stack now — its own,
-            // or the open group's.
-            let mut meta = self.undo.top_undo_meta().unwrap_or_default();
-            identity::add_probes(&mut meta, &unstamped);
-            self.undo.set_top_undo_meta(meta);
-        }
         Ok(())
     }
 
@@ -789,6 +870,7 @@ impl Board {
     /// The whole sweep is one commit and therefore one undo step. `from` does not
     /// have to exist: repairing bindings after a delete is the point.
     pub fn rebind_connectors(&mut self, from: ItemId, to: Option<ItemId>) -> Result<usize> {
+        self.adopt_unstamped()?;
         if let Some(to) = to
             && !self.contains(to)
         {
@@ -862,6 +944,7 @@ impl Board {
     // ----- editing --------------------------------------------------------
 
     pub fn set_placement(&mut self, id: ItemId, placement: Placement) -> Result<()> {
+        self.adopt_unstamped()?;
         let meta = self.meta_of(id)?;
         write_placement(&meta, &placement)?;
         self.doc.commit();
@@ -870,6 +953,7 @@ impl Board {
 
     /// Moves an item to an absolute world position, leaving size and rotation alone.
     pub fn set_position(&mut self, id: ItemId, x: f64, y: f64) -> Result<()> {
+        self.adopt_unstamped()?;
         let meta = self.meta_of(id)?;
         meta.insert(key::X, x)?;
         meta.insert(key::Y, y)?;
@@ -880,6 +964,7 @@ impl Board {
     /// Moves an item by a delta. Dragging N items is N of these inside one
     /// [`Board::begin_undo_group`].
     pub fn translate(&mut self, id: ItemId, dx: f64, dy: f64) -> Result<()> {
+        self.adopt_unstamped()?;
         let meta = self.meta_of(id)?;
         let x = num_at(&meta, key::X).unwrap_or(0.0) + dx;
         let y = num_at(&meta, key::Y).unwrap_or(0.0) + dy;
@@ -892,6 +977,7 @@ impl Board {
     /// Replaces the item's content, including changing it to another kind. Keys
     /// belonging to the previous kind are removed rather than left as dead weight.
     pub fn set_kind(&mut self, id: ItemId, kind: ItemKind) -> Result<()> {
+        self.adopt_unstamped()?;
         let meta = self.meta_of(id)?;
         self.scaffold(&meta, &kind)?;
         write_kind(&meta, &kind)?;
@@ -944,6 +1030,7 @@ impl Board {
     }
 
     pub fn set_style(&mut self, id: ItemId, style: Style) -> Result<()> {
+        self.adopt_unstamped()?;
         let meta = self.meta_of(id)?;
         write_style(&meta, &style)?;
         self.doc.commit();
@@ -959,6 +1046,7 @@ impl Board {
     /// CRDT, so switching to incremental edits later is a change to this method, not to the
     /// format.
     pub fn set_text(&mut self, id: ItemId, text: StyledText) -> Result<()> {
+        self.adopt_unstamped()?;
         let meta = self.meta_of(id)?;
         match read_kind(&meta)? {
             ItemKind::Sticky { .. }
@@ -992,6 +1080,7 @@ impl Board {
     /// Placement is untouched: `x`/`y` are absolute world coordinates, so
     /// reparenting never makes an item jump.
     pub fn reparent(&mut self, id: ItemId, parent: Option<ItemId>) -> Result<()> {
+        self.adopt_unstamped()?;
         let node = self.node(id);
         if !self.alive(node) {
             return Err(DocError::NoSuchItem(id));
@@ -1038,6 +1127,7 @@ impl Board {
     }
 
     fn restack(&mut self, id: ItemId, other: ItemId, above: bool) -> Result<()> {
+        self.adopt_unstamped()?;
         let (node, beside) = (self.node(id), self.node(other));
         for (candidate, found) in [(id, node), (other, beside)] {
             if !self.alive(found) {
@@ -1073,6 +1163,7 @@ impl Board {
     }
 
     fn move_to_edge(&mut self, id: ItemId, front: bool) -> Result<()> {
+        self.adopt_unstamped()?;
         if !self.contains(id) {
             return Err(DocError::NoSuchItem(id));
         }
@@ -1091,11 +1182,11 @@ impl Board {
     /// **Items keep their ids.** Loro applies an inverse diff rather than rewinding, so an
     /// item an undo brings back — a deleted item, an ungrouped group — is a new tree node
     /// underneath, but the board still calls it by the id it had, and so does every
-    /// binding, selection and reference that held it. See [`crate::identity`].
+    /// binding, selection and reference that held it. See `crate::identity`.
     pub fn undo(&mut self) -> Result<bool> {
+        self.adopt_unstamped()?;
         let undone = self.undo.undo()?;
         self.doc.commit();
-        self.adopt_reborn()?;
         Ok(undone)
     }
 
@@ -1104,9 +1195,9 @@ impl Board {
     /// A creation redone is the same item again, under the same id, as [`Board::undo`]
     /// promises for a delete.
     pub fn redo(&mut self) -> Result<bool> {
+        self.adopt_unstamped()?;
         let redone = self.undo.redo()?;
         self.doc.commit();
-        self.adopt_reborn()?;
         Ok(redone)
     }
 
@@ -1121,13 +1212,17 @@ impl Board {
     /// Starts collapsing subsequent edits into a single undo step, for a gesture
     /// that spans many operations — dragging a selection, or an import.
     pub fn begin_undo_group(&mut self) -> Result<()> {
+        // Before the group, not inside it: see `adopt_unstamped`.
+        self.adopt_unstamped()?;
         self.undo.group_start()?;
+        self.grouped = true;
         Ok(())
     }
 
     /// Ends the group opened by [`Board::begin_undo_group`].
     pub fn end_undo_group(&mut self) {
         self.undo.group_end();
+        self.grouped = false;
     }
 
     /// Milliseconds within which consecutive edits fuse into one undo step.
@@ -1195,17 +1290,13 @@ fn configure(doc: &LoroDoc) -> (LoroTree, LoroMap) {
     (items, doc.get_map(key::BOARD))
 }
 
-fn new_undo_manager(doc: &LoroDoc, identity: &Identity) -> InnerUndoManager {
-    // Loro's inner manager rather than the `loro::UndoManager` wrapper: the wrapper does not
-    // expose `set_top_undo_meta`, which is how a delete leaves the probe that keeps an older
-    // item's id through its undo (see `crate::identity`). Same manager, same behaviour.
-    let undo = InnerUndoManager::new(doc.inner());
-    undo.set_max_undo_steps(MAX_UNDO_STEPS);
+fn new_undo_manager(doc: &LoroDoc) -> UndoManager {
+    let mut undo = UndoManager::new(doc);
     undo.set_merge_interval(0);
     // Bringing a container into existence is not an edit the user made; see
-    // [`Board::scaffold`].
+    // [`Board::scaffold`]. Nor is stamping an older item with its id; see
+    // `crate::identity`.
     undo.add_exclude_origin_prefix(SCAFFOLD_ORIGIN);
-    undo.set_on_pop(Some(identity.on_pop()));
     undo
 }
 
@@ -2194,21 +2285,19 @@ mod tests {
         assert!(!board.can_redo());
     }
 
-    /// Loro undoes by applying an inverse diff, so a re-created item is a *new*
-    /// node. This is a real constraint on callers, so it is pinned by a test rather
-    /// than left to be discovered.
+    /// Loro undoes by applying an inverse diff, so a re-created item is a *new* node —
+    /// and the board still calls it by the id it was created under, so nothing holding
+    /// that id has to re-resolve it. More in `identity_tests`.
     #[test]
-    fn redoing_a_creation_yields_a_new_item_id() {
+    fn redoing_a_creation_keeps_the_item_id() {
         let mut board = Board::new();
         let original = board.add(sticky("note", 0.0, 0.0)).unwrap();
 
         board.undo().unwrap();
         board.redo().unwrap();
 
-        let ids = board.item_ids();
-        assert_eq!(ids.len(), 1);
-        assert_ne!(ids[0], original);
-        assert!(!board.contains(original));
+        assert_eq!(board.item_ids(), vec![original]);
+        assert!(board.contains(original));
     }
 
     #[test]
@@ -2686,21 +2775,18 @@ mod tests {
         assert!(!reloaded.contains(to));
     }
 
-    /// The fact that makes auto-unbinding pointless, and therefore the justification
-    /// for the dangling semantics: Loro's undo re-creates a deleted node under a new
-    /// id, so no binding held by id can survive a delete-then-undo whatever the
-    /// document does on delete.
+    /// What makes the dangling semantics right: the undo of a delete brings the item
+    /// back under its own id, so a binding left alone binds again by itself — where an
+    /// auto-unbinding would have had to be undone too.
     #[test]
-    fn undoing_a_deletion_restores_the_item_under_a_new_id() {
+    fn undoing_a_deletion_restores_the_item_under_its_own_id() {
         let mut board = Board::new();
         let original = board.add(sticky("note", 0.0, 0.0)).unwrap();
         board.remove(original).unwrap();
         board.undo().unwrap();
 
-        let ids = board.item_ids();
-        assert_eq!(ids.len(), 1);
-        assert_ne!(ids[0], original);
-        assert!(!board.contains(original));
+        assert_eq!(board.item_ids(), vec![original]);
+        assert!(board.contains(original));
     }
 
     #[test]
@@ -2791,8 +2877,10 @@ mod tests {
         assert_eq!(start.anchor, (1.0, 0.5), "cutting loose must keep the anchor");
     }
 
+    /// A delete and its undo need no repair: the binding is live again by itself. Rebinding
+    /// stays the tool for a deliberate change of target.
     #[test]
-    fn rebinding_repairs_a_dangling_binding_after_a_delete_and_undo() {
+    fn a_binding_needs_no_repair_after_a_delete_and_undo() {
         let mut board = Board::new();
         let from = board.add(sticky("from", 0.0, 0.0)).unwrap();
         let to = board.add(sticky("to", 800.0, 0.0)).unwrap();
@@ -2809,16 +2897,13 @@ mod tests {
         board.remove(to).unwrap();
         board.undo().unwrap();
 
-        // The item is back under a different id, so the binding is still dangling.
-        let restored = *board.item_ids().iter().find(|id| **id != from && **id != line).unwrap();
-        assert_ne!(restored, to);
-        assert_eq!(board.rebind_connectors(to, Some(restored)).unwrap(), 1);
-
         let ItemKind::Connector { end, .. } = board.item(line).unwrap().kind else {
             panic!("expected a connector")
         };
-        assert_eq!(end.target, Some(restored));
-        assert!(board.contains(end.target.unwrap()));
+        assert_eq!(end.target, Some(to));
+        assert!(board.contains(to));
+        assert_eq!(board.connectors_bound_to(to), vec![line]);
+        assert_eq!(board.rebind_connectors(to, Some(from)).unwrap(), 1);
     }
 
     #[test]

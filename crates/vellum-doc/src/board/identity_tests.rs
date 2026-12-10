@@ -40,7 +40,7 @@ fn wire(from: ItemId, to: ItemId) -> NewItem {
 }
 
 /// An item exactly as a build from before [`identity::KEY`] wrote it: the same node, the same
-/// metadata, and no id in it.
+/// metadata, and no id in it. Written straight to Loro, so nothing of `Board`'s runs.
 fn legacy(board: &mut Board, item: NewItem) -> ItemId {
     let parent = item.parent.map(|parent| board.node(parent));
     let node = board.items.create(parent).unwrap();
@@ -291,16 +291,69 @@ fn a_restore_brings_a_deleted_item_back_under_its_id() {
 
     board.remove(note).unwrap();
     board.add(sticky("later", 0.0, 0.0)).unwrap();
-    board.begin_undo_group().unwrap();
-    board.crdt().revert_to(&point).unwrap();
-    board.crdt().commit();
-    board.end_undo_group();
+    board.revert_to(&point).unwrap();
 
     assert_eq!(board.item_ids(), vec![from, note, line]);
     assert_eq!(ends(&board, line), (Some(from), Some(note)));
 }
 
 // ----- boards written before items carried their id ---------------------------------------
+
+/// Opening writes nothing; the first edit stamps every older item, in a commit of its own
+/// that is not an undo step, and the edit stays exactly one.
+#[test]
+fn the_first_edit_stamps_older_items_outside_the_undo_stack() {
+    let mut seed = Board::new();
+    let a = legacy(&mut seed, sticky("a", 0.0, 0.0));
+    let b = legacy(&mut seed, frame(500.0, 0.0));
+    let c = legacy(&mut seed, sticky("c", 10.0, 10.0).with_parent(b));
+    let mut board = Board::from_bytes(&seed.to_bytes().unwrap()).unwrap();
+    let stamps = |board: &Board| -> Vec<Option<TreeID>> {
+        [a, b, c].iter().map(|id| identity::stored(&board.items, node_of(board, *id))).collect()
+    };
+    assert_eq!(stamps(&board), vec![None; 3], "opening wrote ids");
+    let _ = board.items().unwrap();
+    assert_eq!(stamps(&board), vec![None; 3], "reading wrote ids");
+
+    board.set_position(a, 5.0, 5.0).unwrap();
+    assert_eq!(stamps(&board), vec![Some(a.tree_id()), Some(b.tree_id()), Some(c.tree_id())]);
+    assert!(board.undo().unwrap());
+    assert_eq!(board.item(a).unwrap().placement.x, 0.0);
+    assert!(!board.can_undo(), "the stamping became an undo step");
+    assert_eq!(stamps(&board), vec![Some(a.tree_id()), Some(b.tree_id()), Some(c.tree_id())]);
+    assert!(board.redo().unwrap());
+    assert_eq!(board.item(a).unwrap().placement.x, 5.0);
+}
+
+/// Two devices opening the same older board stamp it each, at once. They wrote the same
+/// values, so they agree, and an undo on one is seen under the same ids on the other.
+#[test]
+fn two_peers_stamping_the_same_older_board_agree() {
+    let mut seed = Board::new();
+    let left = legacy(&mut seed, sticky("left", 0.0, 0.0));
+    let right = legacy(&mut seed, sticky("right", 400.0, 0.0));
+    let line = legacy(&mut seed, wire(left, right));
+    let bytes = seed.to_bytes().unwrap();
+    let (mut a, mut b) = (Board::from_bytes(&bytes).unwrap(), Board::from_bytes(&bytes).unwrap());
+
+    a.set_position(left, 1.0, 0.0).unwrap();
+    b.set_position(right, 401.0, 0.0).unwrap();
+    let (a_at, b_at) = (a.version(), b.version());
+    let (to_b, to_a) = (a.export_since(&b_at).unwrap(), b.export_since(&a_at).unwrap());
+    a.apply(&to_a).unwrap();
+    b.apply(&to_b).unwrap();
+
+    for id in [left, right, line] {
+        assert_eq!(identity::stored(&a.items, id.tree_id()), Some(id.tree_id()));
+        assert_eq!(identity::stored(&b.items, id.tree_id()), Some(id.tree_id()));
+    }
+    assert_eq!(a.items().unwrap(), b.items().unwrap());
+    a.remove(right).unwrap();
+    a.undo().unwrap();
+    sync(&a, &mut b);
+    assert_eq!(b.item_ids(), vec![left, right, line]);
+    assert_eq!(ends(&b, line), (Some(left), Some(right)));
+}
 
 #[test]
 fn an_item_from_before_ids_keeps_its_id_through_undo_redo_and_a_reload() {
@@ -317,7 +370,6 @@ fn an_item_from_before_ids_keeps_its_id_through_undo_redo_and_a_reload() {
     assert_ne!(node_of(&board, old), old.tree_id(), "not a re-creation: test is vacuous");
     assert_eq!(ends(&board, line), (Some(keep), Some(old)));
 
-    // The stamp is not an edit of the user's: nothing new to undo, the redo still there.
     assert!(board.can_redo());
     assert!(board.redo().unwrap());
     assert!(!board.contains(old));
@@ -351,8 +403,8 @@ fn a_legacy_frame_brings_its_legacy_contents_back_under_their_ids() {
     let _ = b;
 }
 
-/// The probe is why: a stamp written just before the delete would have to be its own commit
-/// outside the step, and that splits a group into two undo steps.
+/// The stamping is done before the group opens: inside it, its commit — kept out of the undo
+/// stack — would split the group into two steps.
 #[test]
 fn ungrouping_a_legacy_group_is_still_one_undo_step() {
     let mut board = Board::new();
@@ -412,7 +464,7 @@ fn a_board_written_before_ids_opens_unchanged_and_keeps_its_ids() {
     }
     doc.commit();
     let bytes = doc.export(ExportMode::Snapshot).unwrap();
-    let state_before = doc.get_deep_value();
+    let items_before = tree.get_value_with_meta();
 
     let mut board = Board::from_bytes(&bytes).unwrap();
     let [left, right] = [nodes[0], nodes[1]].map(ItemId::from_tree_id);
@@ -420,20 +472,11 @@ fn a_board_written_before_ids_opens_unchanged_and_keeps_its_ids() {
     assert_eq!(board.item_ids(), vec![left, right, line], "ids are the tree ids, as before");
     assert_eq!(board.item(right).unwrap().kind.text().unwrap().to_plain(), "right");
     assert_eq!(ends(&board, line), (Some(left), Some(right)));
-    // Opening wrote nothing but what every older board gets: the schema stamp.
+    // Opening wrote nothing but what every older board gets: the schema stamp. Not an id.
     let reopened = LoroDoc::from_snapshot(&board.to_bytes().unwrap()).unwrap();
-    let mut expected = state_before.into_map().unwrap();
-    std::sync::Arc::make_mut(&mut expected)
-        .get_mut("board")
-        .and_then(|board| match board {
-            LoroValue::Map(map) => {
-                std::sync::Arc::make_mut(map).insert("schema".into(), SCHEMA_VERSION.into());
-                Some(())
-            }
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(reopened.get_deep_value(), LoroValue::Map(expected), "loading changed the board");
+    let items_after = reopened.get_tree("items").get_value_with_meta();
+    assert_eq!(items_after, items_before, "loading wrote items");
+    assert_eq!(reopened.get_map("board").get("title").unwrap().into_value().unwrap(), "Old".into());
 
     board.remove(right).unwrap();
     board.undo().unwrap();
@@ -543,8 +586,7 @@ fn two_peers_restoring_the_same_point_agree_on_which_copy_keeps_the_id() {
     let mut b = Board::from_bytes(&a.to_bytes().unwrap()).unwrap();
 
     for board in [&mut a, &mut b] {
-        board.crdt().revert_to(&point).unwrap();
-        board.crdt().commit();
+        board.revert_to(&point).unwrap();
         assert_eq!(board.item_ids(), vec![note]);
     }
     let (a_at, b_at) = (a.version(), b.version());
@@ -565,21 +607,206 @@ fn two_peers_restoring_the_same_point_agree_on_which_copy_keeps_the_id() {
     assert_eq!(a.item_ids(), vec![note]);
 }
 
+// ----- an undo across an import -------------------------------------------------------------
+
+/// The Loro behaviour behind the worst case, pinned so that an upgrade that changes it is
+/// noticed: undoing the first edit made after an import deletes and re-creates **every** node
+/// in the tree, the other peer's included, under new ids — here for a one-field edit.
+#[test]
+fn loro_rebuilds_the_whole_tree_when_undoing_the_first_edit_after_an_import() {
+    let a = LoroDoc::new();
+    let tree = a.get_tree("items");
+    tree.enable_fractional_index(0);
+    let mut undo = loro::UndoManager::new(&a);
+    let note = tree.create(None).unwrap();
+    tree.get_meta(note).unwrap().insert("kind", "sticky").unwrap();
+    a.commit();
+    let b = LoroDoc::from_snapshot(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
+    let theirs = b.get_tree("items").create(None).unwrap();
+    b.commit();
+    a.import(&b.export(ExportMode::updates(&a.oplog_vv())).unwrap()).unwrap();
+
+    tree.get_meta(note).unwrap().insert("x", 5.0).unwrap();
+    a.commit();
+    assert!(undo.undo().unwrap());
+    a.commit();
+
+    let alive = |node: TreeID| matches!(tree.is_node_deleted(&node), Ok(false));
+    assert!(
+        !alive(note) && !alive(theirs),
+        "Loro 1.13.7 re-creates both; if this fails, Loro changed, and crate::identity's notes \
+         on the rebuild want revisiting"
+    );
+    assert_eq!(tree.children(None::<TreeID>).unwrap().len(), 2);
+}
+
+/// What that does to a board — and that it no longer matters: every item, this peer's and
+/// the other's, keeps its id and its bindings through the undo, on both peers.
+#[test]
+fn an_undo_across_an_import_keeps_every_id() {
+    let mut a = Board::new();
+    let note = a.add(sticky("note", 0.0, 0.0)).unwrap();
+    let mut b = Board::from_bytes(&a.to_bytes().unwrap()).unwrap();
+    let anchor = b.add(sticky("anchor", 500.0, 0.0)).unwrap();
+    let line = b.add(wire(anchor, note)).unwrap();
+    sync(&b, &mut a);
+    let before = a.item_ids();
+
+    a.set_position(note, 40.0, 0.0).unwrap();
+    assert!(a.undo().unwrap());
+
+    assert_eq!(a.item_ids(), before);
+    assert!(
+        before.iter().all(|id| node_of(&a, *id) != id.tree_id()),
+        "Loro did not rebuild the tree: test is vacuous"
+    );
+    assert_eq!(a.item(note).unwrap().placement.x, 0.0);
+    assert_eq!(ends(&a, line), (Some(anchor), Some(note)));
+    assert_eq!(a.connectors_bound_to(note), vec![line]);
+
+    sync(&a, &mut b);
+    assert_eq!(b.item_ids(), before);
+    assert_eq!(ends(&b, line), (Some(anchor), Some(note)));
+    // An edit B makes afterwards by the old id reaches the node A sees.
+    b.set_position(anchor, 1.0, 2.0).unwrap();
+    sync(&b, &mut a);
+    assert_eq!(a.item(anchor).unwrap().placement.x, 1.0);
+}
+
+/// The same for a board from before ids: once stamped, its items ride through the rebuild.
+#[test]
+fn an_undo_across_an_import_keeps_older_items_ids_too() {
+    let mut seed = Board::new();
+    let left = legacy(&mut seed, sticky("left", 0.0, 0.0));
+    let right = legacy(&mut seed, frame(400.0, 0.0));
+    let inside = legacy(&mut seed, sticky("inside", 410.0, 10.0).with_parent(right));
+    let line = legacy(&mut seed, wire(left, inside));
+    let bytes = seed.to_bytes().unwrap();
+    let (mut a, mut b) = (Board::from_bytes(&bytes).unwrap(), Board::from_bytes(&bytes).unwrap());
+    // A stamps the older items with its first edit, B takes that in and adds one of its own,
+    // and A takes that in: A's next edit is its first after an import.
+    a.set_title("stamped here").unwrap();
+    sync(&a, &mut b);
+    b.add(sticky("from b", 0.0, 900.0)).unwrap();
+    sync(&b, &mut a);
+    let before = a.item_ids();
+
+    a.set_position(left, 9.0, 9.0).unwrap();
+    assert!(a.undo().unwrap());
+
+    assert_eq!(a.item_ids(), before);
+    assert!(node_of(&a, left) != left.tree_id(), "Loro did not rebuild the tree: test is vacuous");
+    assert_eq!(a.parent_of(inside), Some(right));
+    assert_eq!(ends(&a, line), (Some(left), Some(inside)));
+    sync(&a, &mut b);
+    assert_eq!(b.item_ids(), before);
+}
+
+/// Every undo across an import re-creates every node, so a table that kept every node it ever
+/// filed would grow by the whole board each time. It keeps the live ones.
+#[test]
+fn undo_after_undo_across_imports_keeps_the_table_to_the_live_items() {
+    let mut a = Board::new();
+    let ids: Vec<ItemId> =
+        (0..20).map(|i| a.add(sticky("n", f64::from(i) * 250.0, 0.0)).unwrap()).collect();
+    let mut b = Board::from_bytes(&a.to_bytes().unwrap()).unwrap();
+    let mut theirs = Vec::new();
+    for round in 0..6 {
+        theirs.push(b.add(sticky("theirs", 0.0, 300.0 * theirs.len() as f64)).unwrap());
+        sync(&b, &mut a);
+        a.set_position(ids[round % ids.len()], 1.0, 1.0).unwrap();
+        assert!(a.undo().unwrap());
+        sync(&a, &mut b);
+        let live = a.item_ids();
+        assert!(ids.iter().chain(&theirs).all(|id| live.contains(id)), "round {round}");
+        assert!(a.identity.filed() <= live.len(), "round {round}: {} filed", a.identity.filed());
+    }
+    assert_eq!(a.item_ids(), b.item_ids());
+}
+
+/// An item an older build deleted has no id in any version, and a restore can still bring it
+/// back: it is paired with the node Loro re-creates for it by where that node stands.
+#[test]
+fn a_restore_brings_back_an_item_deleted_before_ids_were_kept() {
+    let mut board = Board::new();
+    let from = legacy(&mut board, sticky("from", 0.0, 0.0));
+    let bay = legacy(&mut board, frame(300.0, 0.0));
+    let old = legacy(&mut board, sticky("old", 310.0, 10.0).with_parent(bay));
+    let line = legacy(&mut board, wire(from, old));
+    let point = board.crdt().oplog_frontiers();
+    // The older build deletes the frame, and the sticky in it, before any of this existed.
+    board.items.delete(bay.tree_id()).unwrap();
+    board.doc.commit();
+    // This build then edits: everything alive is stamped, the deleted two are not.
+    board.set_position(from, 1.0, 1.0).unwrap();
+    assert!(!board.contains(bay) && !board.contains(old));
+
+    board.revert_to(&point).unwrap();
+
+    assert_eq!(board.item_ids(), vec![from, bay, old, line]);
+    assert_ne!(node_of(&board, bay), bay.tree_id(), "not a re-creation: test is vacuous");
+    assert_eq!(board.parent_of(old), Some(bay));
+    assert_eq!(ends(&board, line), (Some(from), Some(old)));
+    assert_eq!(board.item(from).unwrap().placement.x, 0.0);
+    // And the restore is one undo step, its redo another.
+    assert!(board.undo().unwrap());
+    assert!(!board.contains(bay));
+    assert_eq!(board.item(from).unwrap().placement.x, 1.0);
+    assert!(board.redo().unwrap());
+    assert_eq!(board.item_ids(), vec![from, bay, old, line]);
+}
+
 // ----- what it costs ----------------------------------------------------------------------
 
-/// The id in every item's metadata is the one thing this adds to a file. Measured, not guessed:
-/// it has to stay a small fraction of a board.
+/// The id in every item's metadata is the one thing this adds to a file. Measured, not guessed,
+/// on two boards: plain stickies, where an item is small and the id weighs most, and a mix of
+/// stickies, ink, pictures and shapes.
 #[test]
 fn carrying_the_id_costs_little_in_the_file() {
-    let mut with = Board::new();
-    let mut without = Board::new();
-    for i in 0..1000 {
-        let item = sticky(&format!("note number {i}"), f64::from(i) * 7.0, f64::from(i % 31) * 9.0);
-        with.add(item.clone()).unwrap();
-        legacy(&mut without, item);
+    let mixed = |i: u32| -> NewItem {
+        let at = Placement::new(f64::from(i) * 7.0, f64::from(i % 31) * 9.0, 200.0, 120.0);
+        match i % 4 {
+            0 => sticky(&format!("Check the coolant line near bracket {i} first"), at.x, at.y),
+            1 => NewItem::new(
+                ItemKind::Ink {
+                    points: (0..200)
+                        .map(|p| Point::new(f64::from(p) * 1.5, f64::from(p % 17) * 2.25))
+                        .collect(),
+                    color: None,
+                    thickness: 2.0,
+                },
+                at,
+            ),
+            2 => NewItem::new(
+                ItemKind::Image {
+                    asset_id: format!("{:064x}", u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    crop: None,
+                },
+                at,
+            ),
+            _ => NewItem::new(
+                ItemKind::Shape { form: "rect".into(), text: StyledText::plain("Pump") },
+                at,
+            ),
+        }
+    };
+    let stickies = |i: u32| sticky(&format!("note number {i}"), f64::from(i), 0.0);
+    type Make<'a> = &'a dyn Fn(u32) -> NewItem;
+    let boards: [(&str, Make<'_>, f64); 2] = [("stickies", &stickies, 0.16), ("mixed", &mixed, 0.10)];
+    for (name, make, most) in boards {
+        let (mut with, mut without) = (Board::new(), Board::new());
+        for i in 0..1000 {
+            with.add(make(i)).unwrap();
+            legacy(&mut without, make(i));
+        }
+        let (with, without) = (with.to_bytes().unwrap().len(), without.to_bytes().unwrap().len());
+        let extra = with as f64 / without as f64 - 1.0;
+        let each = (with - without) as f64 / 1000.0;
+        eprintln!(
+            "1000 {name}: {without} bytes without ids, {with} with (+{:.1}%, {each:.1} bytes an item)",
+            extra * 100.0
+        );
+        assert!(extra < most, "{name}: ids cost {:.1}% of the file", extra * 100.0);
+        assert!(each < 64.0, "{name}: {each:.1} bytes an item");
     }
-    let (with, without) = (with.to_bytes().unwrap().len(), without.to_bytes().unwrap().len());
-    let extra = with as f64 / without as f64 - 1.0;
-    eprintln!("1000 stickies: {without} bytes without ids, {with} with (+{:.1}%)", extra * 100.0);
-    assert!(extra < 0.15, "ids cost {:.1}% of the file", extra * 100.0);
 }

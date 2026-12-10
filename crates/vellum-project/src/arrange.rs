@@ -1044,17 +1044,17 @@ mod tests {
         assert_eq!(board.item_count(), 3);
         assert_eq!(board.redo().ok(), Some(true));
         assert_eq!(board.item_count(), 4);
+        // The redo brings back the same group: an item keeps its id through undo and redo.
+        assert!(board.contains(g), "redo brought the group back under another id");
+        assert_eq!(board.children(Some(g)), vec![a, b]);
+        let wrapped = board.item_ids();
 
         // Ungroup: the children come back to the group's parent and the group goes.
         let projection = projection_of(&board);
-        let Some(g) = board.item_ids().into_iter().find(|id| item(&board, *id).kind == ItemKind::Group)
-        else {
-            panic!("redo did not bring the group back");
-        };
         let selection = scene(&projection, &[g]);
         let freed = grouped(&mut board, |board| ungroup(board, &projection, &selection));
         let Ok(freed) = freed else { panic!("ungrouping failed: {freed:?}") };
-        assert_eq!(freed.len(), 2);
+        assert_eq!(freed, vec![a, b]);
         assert!(!board.contains(g));
         assert_eq!(board.item_count(), 3);
         for id in &freed {
@@ -1062,16 +1062,20 @@ mod tests {
         }
         assert_eq!(board.undo().ok(), Some(true), "ungroup is one step");
         assert_eq!(board.item_count(), 4);
-        // The wrap is back whole: a group, where it was, around the same two. Loro's undo
-        // re-creates a deleted tree node rather than reviving it, so the group comes back under a
-        // new id — as undoing any delete does, here and on the desktop alike.
-        let Some(back) = board.item_ids().into_iter().find(|id| item(&board, *id).kind == ItemKind::Group)
-        else {
-            panic!("undo did not bring the group back");
-        };
-        assert_eq!(board.children(Some(back)), freed);
-        assert_eq!(item(&board, back).placement, Placement::new(225.0, 150.0, 550.0, 400.0));
-        assert_eq!(board.parent_of(back), None);
+        // The wrap is back whole: the same group, where it was, around the same two. Loro's undo
+        // re-creates a deleted tree node rather than reviving it, and the board still calls it
+        // by its id (`vellum_doc` `identity`), so a selection or a line holding it holds on.
+        assert!(board.contains(g), "undo brought the group back under another id");
+        assert_eq!(item(&board, g).kind, ItemKind::Group);
+        assert_eq!(board.children(Some(g)), freed);
+        assert_eq!(item(&board, g).placement, Placement::new(225.0, 150.0, 550.0, 400.0));
+        assert_eq!(board.parent_of(g), None);
+        assert_eq!(board.item_ids(), wrapped);
+        // And again: redo the ungroup, undo it, still the same ids.
+        assert_eq!(board.redo().ok(), Some(true));
+        assert!(!board.contains(g));
+        assert_eq!(board.undo().ok(), Some(true));
+        assert_eq!(board.item_ids(), wrapped);
     }
 
     #[test]

@@ -13,11 +13,12 @@ use std::str::FromStr;
 /// collide. It is `Copy` and cheap to hash, so selection sets and the spatial index
 /// can key on it directly.
 ///
-/// One sharp edge, verified against Loro 1.13: **undoing an item's creation and
-/// then redoing it produces a new `ItemId`.** Loro's undo replays an inverse diff
-/// rather than resurrecting the original node, so anything holding an `ItemId`
-/// across an undo/redo — a selection, a hover target — must re-resolve it. See
-/// [`Board::undo`](crate::Board::undo).
+/// **It survives undo, redo and restore.** Loro never revives a deleted node — its undo,
+/// its redo and its `revert_to` re-create one, under a new `TreeID`, and so does any undo
+/// of the first edit after an import, for every node on the board — but the board keeps
+/// calling the item by the id it was created under, on every peer and after a reload. A
+/// selection, a binding or an agent's handle held across an undo still names the item.
+/// See `crate::identity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemId(TreeID);
 
@@ -536,11 +537,11 @@ impl ItemKind {
 /// to it, and reading one back returns the id it was written with even after that id
 /// is gone. Three reasons, in order of weight:
 ///
-/// 1. **Loro's undo re-creates a deleted node under a *new* [`ItemId`]** — verified,
-///    and pinned by a test in [`board`](crate::board). So auto-unbinding would
-///    destroy the binding on delete and *still* not restore it on undo, while also
-///    undoing its own rewrite and leaving `target` pointing at the dead id anyway.
-///    It pays an operation for a strictly worse outcome.
+/// 1. **Undoing the delete brings the target back under the same [`ItemId`]**, so the
+///    dangling binding binds again by itself, with no write at all. Auto-unbinding
+///    would rewrite the line on delete and need its rewrite undone too — two more
+///    writes, each one a chance of the conflict in reason 2 — to arrive where leaving
+///    it alone already is.
 /// 2. **A CRDT cannot cascade referential updates.** One peer deleting the target
 ///    while another drags the connector would produce two conflicting rewrites of
 ///    the same field, with no correct merge. A binding that is inert data has no

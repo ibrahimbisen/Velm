@@ -1,78 +1,79 @@
-//! Item ids that survive undo, redo and restore.
+//! Item ids that survive undo, redo, restore and sync.
 //!
 //! # The problem
 //!
-//! An [`ItemId`](crate::ItemId) is a Loro `TreeID`. Loro's undo does not revive a deleted
-//! tree node: it applies an inverse diff, and the inverse of a delete is a *create*, so the
-//! node comes back with its box, its words and its place — under a **new** `TreeID`
+//! An [`ItemId`](crate::ItemId) is a Loro `TreeID`. Loro never revives a deleted tree node:
+//! whatever brings one back applies a diff, and the diff of a delete is a *create*, so the
+//! node returns with its box, its words and its place under a **new** `TreeID`
 //! (`loro-internal` 1.13.7, `handler.rs` `apply_diff`, the `TreeExternalDiff::Create` arm).
-//! The same happens when a creation is undone and then redone, and when a restore
-//! (`LoroDoc::revert_to`) brings back something deleted since the point.
+//! That happens on:
 //!
-//! Everything that held the old id then pointed at nothing: a connector's binding, a
+//! - the undo of a delete, and the redo of a creation;
+//! - a restore, `LoroDoc::revert_to`, of anything deleted since the point;
+//! - **any undo of the first edit made after an import.** Loro computes that undo by
+//!   checking the document out between two versions on different peers, and its tree diff
+//!   for such a checkout deletes and re-creates *every* node, the other peer's too — for a
+//!   one-field edit, a move, anything (`identity_tests`
+//!   `loro_rebuilds_the_whole_tree_when_undoing_the_first_edit_after_an_import`). A tab
+//!   that polls its sidecar is in that state after every poll that brought a change.
+//!
+//! Everything that held an old id then pointed at nothing: a connector's binding, a
 //! selection, an agent tool's handle on a node, a link to an item, the restore's own
 //! bookkeeping. Undoing an Ungroup gave the group a new id; undoing a Delete left the
-//! connectors drawn to the restored item dangling.
+//! connectors drawn to the restored item dangling; one ⌘Z after a sync could unbind them all.
 //!
-//! # The fix: the id an item was created under travels in the item
+//! # The fix: the id travels in the item
 //!
-//! - [`Board::add`](crate::Board::add) writes the node's own id into its metadata, under
-//!   [`KEY`]. Loro re-creates a node *with* its metadata, so a node re-created by an undo, a
-//!   redo or a restore still says which item it is.
-//! - This table maps the two ways round: an item's id → the node that holds it now, and a
-//!   node → the item id it holds. [`crate::Board`] translates at its edges, so no caller ever
-//!   sees a re-created node's `TreeID`: the item keeps its id.
-//! - It learns about new nodes from a Loro subscription on the item tree, so every path that
-//!   creates one — an undo, a redo, an import from another peer, a restore through
-//!   [`Board::crdt`](crate::Board::crdt) — is seen, not only the ones `Board` drives.
+//! [`crate::Board::add`] writes the node's own id into its metadata, under [`KEY`]. Loro
+//! re-creates a node *with* its metadata, so whatever re-created it — any of the above, on
+//! this peer or another — the new node still says which item it is. The table here maps both
+//! ways — item id → the node that holds it now, node → the item id it holds — and
+//! [`crate::Board`] translates at its edges, so no caller ever sees a re-created node's
+//! `TreeID`. The table learns about every node that appears, by any path, from a Loro
+//! subscription on the item tree, and reads the stamps once when a board opens.
+//!
+//! The cost is the key itself, a fixed amount per item: measured on 1000-item boards
+//! (`identity_tests` `carrying_the_id_costs_little_in_the_file`), 18 bytes an item (+13 %) on
+//! a board of short stickies, the worst case, and 44 (+8 %) on a mixed one. Nothing
+//! accumulates: no trash, no tombstones beyond Loro's own, nothing to collect.
 //!
 //! # Boards written before the key existed
 //!
-//! Their items carry no [`KEY`], and nothing is written to them on load: an item without the
-//! key is simply its own `TreeID`, which is what it always was. The one moment such an item
-//! could lose its id is the undo of its deletion, so [`crate::Board::remove`] leaves a
-//! *probe* in the undo step — a Loro cursor on the node's metadata container, with no
-//! position. When the step is undone, Loro rewrites the probe through its own container remap
-//! (`undo.rs` `transform_cursor`), the `on_pop` hook hands it here, and the board stamps the
-//! re-created node with the id it replaced. From then on the key carries it.
+//! Opening one writes nothing. Its items are their own `TreeID`s, as they always were, and
+//! read as such. Before the first edit, undo, redo or restore that the board makes,
+//! [`crate::Board`] stamps every item still without a key, in one commit kept out of the undo
+//! stack: from then on every item is covered. Two devices doing it at once write the same
+//! values, so they agree. It is not done while an undo group is open (an excluded commit
+//! there would split the group in two), and an edit outside a group is always the first.
 //!
-//! Why a probe and not a stamp written just before the delete: a stamp has to be outside the
-//! undo step (or the undo removes it again), and an excluded commit in the middle of a group
-//! splits the group into two undo steps (`undo.rs` `push_with_merge` only extends a span that
-//! is contiguous). An Ungroup would have become two presses of ⌘Z.
+//! An item deleted *before* that, under an older build, has no key in any version. A
+//! restore can bring it back, so [`crate::Board::revert_to`] pairs each node Loro re-creates
+//! with the one it replaces by parent and stacking key — exactly where Loro puts it — and
+//! stamps it in the restore's own commit.
 //!
 //! # Two nodes claiming one id
 //!
-//! Only concurrency can do this — two peers restoring the same point both re-create the
-//! deleted item. The original node wins while it is alive; otherwise the smallest live
-//! holder, so every peer picks the same one. The other holders are shown under their own
-//! `TreeID`s, which is what the board would have shown without this table.
+//! Only concurrency can do this: two peers restoring the same point, or undoing across the
+//! same import, both re-create the item. The original node wins while it is alive; otherwise
+//! the smallest live holder, so every peer picks the same one. The other holders are shown
+//! under their own `TreeID`s, which is what the board would have shown without this table.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use loro::event::{Diff, DiffEvent};
-use loro::undo::{OnPop, UndoItemMeta};
 use loro::{
     ContainerID, ContainerTrait, ContainerType, LoroDoc, LoroTree, LoroValue, Subscription,
     TreeExternalDiff, TreeID, TreeParentId, ValueOrContainer,
 };
 
-/// The metadata key holding the id an item was created under, as `counter@peer`.
+/// The metadata key an item keeps the id it was created under in, as `counter@peer` — the
+/// form a connector's binding writes too.
 ///
-/// File format. Absent on items written before it existed, and on items an older build
-/// creates; such an item is its own `TreeID`.
+/// File format. Absent on items written before it existed until the board's first edit
+/// stamps them; such an item is its own `TreeID`.
 pub(crate) const KEY: &str = "id";
-
-/// What the two Loro callbacks have seen and the table has not yet taken in.
-#[derive(Default)]
-struct Inbox {
-    /// Nodes that appeared — created, re-created, or revived — in any commit or import.
-    created: Vec<TreeID>,
-    /// `(old node, the node Loro re-created it as)`, from undo probes.
-    reborn: Vec<(TreeID, TreeID)>,
-}
 
 /// Which node holds which item id. See the module header.
 #[derive(Default)]
@@ -85,9 +86,14 @@ struct Table {
 }
 
 pub(crate) struct Identity {
-    inbox: Arc<Mutex<Inbox>>,
-    /// Set by either callback, so the common path — nothing new — is one atomic load.
+    /// Nodes that appeared — created, re-created, revived — or had [`KEY`] written, in any
+    /// commit or import, and that the table has not yet read.
+    inbox: Arc<Mutex<Vec<TreeID>>>,
+    /// Set with the inbox, so the common path — nothing new — is one atomic load.
     dirty: Arc<AtomicBool>,
+    /// Whether a live node may lack [`KEY`]. Set by the scan on open and by any unstamped
+    /// node the table reads; cleared by [`Identity::take_unstamped`].
+    unstamped: AtomicBool,
     table: Mutex<Table>,
     _subscription: Subscription,
 }
@@ -122,9 +128,9 @@ fn node_of(container: &ContainerID) -> Option<TreeID> {
 }
 
 impl Identity {
-    /// Watches `items` from now on, and takes in every live node already there.
+    /// Watches `items` from now on, and reads every live node already there.
     pub(crate) fn attach(doc: &LoroDoc, items: &LoroTree) -> Self {
-        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let inbox = Arc::new(Mutex::new(Vec::new()));
         let dirty = Arc::new(AtomicBool::new(false));
         let subscription = {
             let (inbox, dirty) = (Arc::clone(&inbox), Arc::clone(&dirty));
@@ -133,20 +139,25 @@ impl Identity {
                 Arc::new(move |event: DiffEvent<'_>| {
                     let mut seen = Vec::new();
                     for container in &event.events {
-                        let Diff::Tree(tree) = &container.diff else { continue };
-                        for change in &tree.diff {
-                            // A move is taken too: a node moved out of a deleted subtree by a
-                            // peer is a node that has come back.
-                            if matches!(
-                                change.action,
-                                TreeExternalDiff::Create { .. } | TreeExternalDiff::Move { .. }
-                            ) {
-                                seen.push(change.target);
+                        match &container.diff {
+                            Diff::Tree(tree) => seen.extend(tree.diff.iter().filter_map(|change| {
+                                // A move is taken too: a node moved out of a deleted subtree
+                                // by a peer is a node that has come back.
+                                matches!(
+                                    change.action,
+                                    TreeExternalDiff::Create { .. } | TreeExternalDiff::Move { .. }
+                                )
+                                .then_some(change.target)
+                            })),
+                            // A stamp that arrives after its node: another peer's adoption.
+                            Diff::Map(map) if map.updated.contains_key(KEY) => {
+                                seen.extend(node_of(container.target));
                             }
+                            _ => {}
                         }
                     }
                     if !seen.is_empty() {
-                        lock(&inbox).created.extend(seen);
+                        lock(&inbox).extend(seen);
                         dirty.store(true, Ordering::Release);
                     }
                 }),
@@ -156,111 +167,71 @@ impl Identity {
         let identity = Self {
             inbox,
             dirty,
+            unstamped: AtomicBool::new(false),
             table: Mutex::new(Table::default()),
             _subscription: subscription,
         };
         {
             let mut table = lock(&identity.table);
+            let mut any_unstamped = false;
             let mut stack: Vec<TreeID> = items.children(None::<TreeID>).unwrap_or_default();
             while let Some(node) = stack.pop() {
-                table.learn(items, node);
+                any_unstamped |= !table.learn(items, node);
                 stack.extend(items.children(Some(node)).unwrap_or_default());
             }
+            identity.unstamped.store(any_unstamped, Ordering::Release);
         }
         identity
     }
 
-    /// The hook the undo manager calls after each undo or redo step it applies.
-    ///
-    /// Each probe left by [`crate::Board::remove`] arrives with its container rewritten to
-    /// the re-created node's metadata, when Loro re-created it. Nothing is done here but
-    /// note the pair: the callback runs inside Loro's undo, where the document must not be
-    /// written.
-    pub(crate) fn on_pop(&self) -> OnPop {
-        let (inbox, dirty) = (Arc::clone(&self.inbox), Arc::clone(&self.dirty));
-        Box::new(move |_kind, _span, meta: UndoItemMeta| {
-            // The probes' original nodes ride in the meta's value, index for index: Loro
-            // rewrites a cursor's container, never the value. A step whose cursors were
-            // swapped in by Loro's selection bookkeeping carries no such list and is skipped.
-            let LoroValue::List(origins) = &meta.value else { return };
-            if origins.len() != meta.cursors.len() {
-                return;
-            }
-            let reborn: Vec<(TreeID, TreeID)> = meta
-                .cursors
-                .iter()
-                .zip(origins.iter())
-                .filter_map(|(probe, origin)| {
-                    let LoroValue::String(origin) = origin else { return None };
-                    let was = TreeID::try_from(origin.as_str()).ok()?;
-                    let now = node_of(&probe.cursor.container)?;
-                    (was != now).then_some((was, now))
-                })
-                .collect();
-            if !reborn.is_empty() {
-                lock(&inbox).reborn.extend(reborn);
-                dirty.store(true, Ordering::Release);
-            }
-        })
+    /// Whether a live node may lack [`KEY`], clearing the answer: the caller stamps them all,
+    /// or calls [`Identity::still_unstamped`].
+    pub(crate) fn take_unstamped(&self) -> bool {
+        self.unstamped.swap(false, Ordering::AcqRel)
     }
 
-    /// Re-created nodes the undo manager reported since the last call. For
-    /// [`crate::Board`] to stamp, outside the callback.
-    pub(crate) fn take_reborn(&self) -> Vec<(TreeID, TreeID)> {
-        std::mem::take(&mut lock(&self.inbox).reborn)
+    /// Puts back what [`Identity::take_unstamped`] took, when the stamping had to wait.
+    pub(crate) fn still_unstamped(&self) {
+        self.unstamped.store(true, Ordering::Release);
     }
 
-    /// Records that `node` now holds `stable`, after the board stamped it.
-    pub(crate) fn note(&self, node: TreeID, stable: TreeID) {
-        lock(&self.table).hold(node, stable);
+    /// How many nodes the table files, for the tests that keep it from growing.
+    #[cfg(test)]
+    pub(crate) fn filed(&self) -> usize {
+        let table = lock(&self.table);
+        table.held.len().max(table.holders.values().map(Vec::len).sum())
     }
 
-    /// The table, brought up to date with every node created since it was last read.
+    /// The table, brought up to date with every node that appeared since it was last read.
     pub(crate) fn view<'a>(&'a self, items: &'a LoroTree) -> View<'a> {
         let mut table = lock(&self.table);
         if self.dirty.swap(false, Ordering::AcqRel) {
-            let created = std::mem::take(&mut lock(&self.inbox).created);
-            for node in created {
-                table.learn(items, node);
+            let seen = std::mem::take(&mut *lock(&self.inbox));
+            let mut any_unstamped = false;
+            for node in seen {
+                any_unstamped |= !table.learn(items, node) && alive(items, node);
+            }
+            if any_unstamped {
+                self.still_unstamped();
             }
         }
         View { table, items }
     }
 }
 
-/// Adds a probe for each node in `nodes` to `meta`. See the module header.
-pub(crate) fn add_probes(meta: &mut UndoItemMeta, nodes: &[TreeID]) {
-    let mut origins: Vec<LoroValue> = match std::mem::take(&mut meta.value) {
-        LoroValue::List(list) if list.len() == meta.cursors.len() => (*list).clone(),
-        // A value that is not ours, or a list out of step with the cursors: start again, and
-        // drop the cursors it described so the two stay index for index.
-        _ => {
-            meta.cursors.clear();
-            Vec::new()
-        }
-    };
-    for node in nodes {
-        origins.push(LoroValue::from(node.to_string()));
-        meta.add_cursor(&loro::cursor::Cursor::new(
-            None,
-            node.associated_meta_container(),
-            loro::cursor::Side::Middle,
-            0,
-        ));
-    }
-    meta.value = LoroValue::from(origins);
-}
-
 impl Table {
-    /// Reads `node`'s [`KEY`] and files it.
-    fn learn(&mut self, items: &LoroTree, node: TreeID) {
+    /// Reads `node`'s [`KEY`] and files it. Whether it has one.
+    fn learn(&mut self, items: &LoroTree, node: TreeID) -> bool {
         match stored(items, node) {
-            Some(stable) if stable != node => self.hold(node, stable),
-            _ => {}
+            Some(stable) => {
+                self.hold(items, node, stable);
+                true
+            }
+            None => false,
         }
     }
 
-    fn hold(&mut self, node: TreeID, stable: TreeID) {
+    fn hold(&mut self, items: &LoroTree, node: TreeID, stable: TreeID) {
         if node == stable {
             return;
         }
@@ -271,6 +242,18 @@ impl Table {
             list.retain(|holder| *holder != node);
         }
         let list = self.holders.entry(stable).or_default();
+        // A holder that is gone costs a lookup on every read of this id, and every undo
+        // across an import makes one per item, so the dead are dropped as a new one arrives.
+        // One that comes back — moved out of a deleted subtree by a peer — arrives through
+        // the subscription again and is filed again.
+        let held = &mut self.held;
+        list.retain(|holder| {
+            let keep = *holder == node || alive(items, *holder);
+            if !keep {
+                held.remove(holder);
+            }
+            keep
+        });
         if let Err(at) = list.binary_search(&node) {
             list.insert(at, node);
         }

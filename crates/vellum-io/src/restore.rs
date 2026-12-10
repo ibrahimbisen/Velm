@@ -156,10 +156,14 @@ pub fn restore(board: &mut Board, point: &[u8]) -> Result<Restored, RestoreError
 }
 
 /// The revert and the schema re-stamp, inside the caller's undo group.
-fn revert(board: &Board, target: &Frontiers) -> Result<(), RestoreError> {
-    let doc = board.crdt();
-    doc.revert_to(target)
+///
+/// `Board::revert_to` is Loro's `revert_to` with every item it brings back kept under the id
+/// it had, so selections, links and agent handles on a restored item still name it.
+fn revert(board: &mut Board, target: &Frontiers) -> Result<(), RestoreError> {
+    board
+        .revert_to(target)
         .map_err(|error| RestoreError::Write(error.to_string()))?;
+    let doc = board.crdt();
     // A point older than the current format brings its old schema marker back with it. The
     // content is old too, so the marker is not *wrong* — but the next edit in this build can
     // write what that format cannot hold, and an older build would then open the board and
@@ -173,13 +177,13 @@ fn revert(board: &Board, target: &Frontiers) -> Result<(), RestoreError> {
     Ok(())
 }
 
-/// Points connectors at the items a revert had to re-create.
+/// Points connectors at the items a revert had to re-create, if any came back under a new id.
 ///
-/// **Loro re-creates a deleted tree node under a new id** — the same thing its undo does, and
-/// `vellum_doc::ConnectorEnd`'s own documentation records it. So an item deleted since the
-/// point comes back with a fresh [`ItemId`], while a connector the point bound to it comes
-/// back still naming the old one: a line drawn from the right place to nowhere. That would
-/// make a restore *look* complete and not be, so the bindings are repaired here, inside the
+/// Loro re-creates a deleted tree node as a new node, and an item whose id changed would
+/// leave a connector the point bound to it naming the old one: a line drawn from the right
+/// place to nowhere. **`Board::revert_to` keeps every item's id**, so on a board this build
+/// wrote this finds nothing to do; it stays as the net for an item `Board::revert_to` could
+/// not pair (one Loro placed somewhere other than its own diff says), repaired inside the
 /// same undo group, exactly as `Board::rebind_connectors` would.
 ///
 /// Which new id belongs to which old one is read off **paint order**: the revert re-creates
@@ -264,7 +268,7 @@ pub struct Changes {
     /// On both, and different in any field — where, how it looks, what it says, what it is in,
     /// what it connects.
     pub changed: usize,
-    /// On both and identical — counting an item a restore re-created under a new id.
+    /// On both and identical — counting an item that is back under a new id.
     pub same: usize,
     /// Whether the board's name differs.
     pub retitled: bool,
@@ -280,10 +284,11 @@ impl Changes {
 /// Compares `point` with `current`, item by item, as a person looking at both would.
 ///
 /// First by [`ItemId`]. Then, for what is left on each side, by **what the item is** — kind,
-/// place, look and content — because an item a restore brought back is not under its old id:
-/// Loro re-creates a deleted node under a new one (see [`rebind_recreated`]). Matched by id
-/// alone, a board just restored from a point read as *"brings back 4 items and removes 4
-/// items added since"* against that same point, when nothing on it would change. A match by
+/// place, look and content — because an item can be the same and not under the same id: one
+/// deleted and drawn again exactly, or one a restore by an older build brought back under a
+/// new id (see [`rebind_recreated`]). Matched by id alone, such a board read as *"brings back
+/// 4 items and removes 4 items added since"* against that same point, when nothing on it
+/// would change. A match by
 /// content then has its references — the frame it is in, what its ends attach to — read
 /// through the ids the matching found, so an item inside a re-created frame, or a line to a
 /// re-created sticky, is "the same" exactly when it is.
@@ -507,11 +512,11 @@ mod tests {
             "an item that was only edited keeps its id"
         );
 
-        // Field for field the point's items, the deleted sticky included — although Loro
-        // re-created it under a new id, which is what a comparison by id alone tripped on.
+        // Field for field the point's items, the deleted sticky included — back under its own
+        // id, although Loro re-created it as a new node.
         assert!(
-            !board.contains(doomed),
-            "Loro re-creates a deleted item under a new id"
+            board.contains(doomed),
+            "a deleted item comes back under its own id"
         );
         let restored = read_point(&point).expect("point");
         let changes = compare(&board, &restored);
@@ -565,6 +570,7 @@ mod tests {
 
         restore(&mut board, &point).expect("restore");
         let b_now = find(&board, "b").id;
+        assert_eq!(b_now, b, "back under its own id");
         match board.item(wire).expect("line").kind {
             ItemKind::Connector { start, end, .. } => {
                 assert_eq!((start.target, end.target), (Some(a), Some(b_now)));
@@ -612,14 +618,14 @@ mod tests {
         let frame = find(&board, "Bay");
         let child = find(&board, "inside");
         assert_eq!(child.parent, Some(frame.id));
-        assert_ne!(frame.id, bay, "re-created");
+        assert_eq!(frame.id, bay, "back under its own id");
         assert_eq!(
             compare(&board, &read_point(&point).expect("point")),
             Changes {
                 same: 2,
                 ..Changes::default()
             },
-            "both re-created, and the child still inside the frame it was in"
+            "both back, and the child still inside the frame it was in"
         );
     }
 
