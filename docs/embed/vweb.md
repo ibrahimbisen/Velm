@@ -1,7 +1,7 @@
 # VWEB: the web client's pointer, widgets, tools and design system after VF1, VH, VF2 and VG
 
 Worker VWEB, 2026-12-09, from about 17:30. VWEB took over the web-client files of VF1 and VH,
-and at 17:50 also VF2's and VG's (`style.rs`, `download/miro.rs`, `caret*`, `clip.rs`, and the
+at 17:50 also VF2's and VG's (`style.rs`, `download/miro.rs`, `caret*`, `clip.rs`, and the
 export, history, import, search and find scripts). Browser checks: Chrome for Testing
 158.0.8127.107, headless, WebGPU, against a standalone velmd with a throwaway HOME and data
 folder (never the user's boards). Nothing was committed by VWEB; the manager commits in batches.
@@ -21,20 +21,30 @@ folder (never the user's boards). Nothing was committed by VWEB; the manager com
 | Dark mode, mind maps and tables | A mind map's branches and words (Miro's near-black) were invisible on the dark canvas; so were a table's explicit dark rules and words | `theme_mode`'s rule, as every other ink: kept when it reads, lifted just enough when not, words inked for the paper under them (a cell's or node's fill over the frames that hold the item). Light mode unchanged | `widgets.rs` (`dark_ground`, `ink_on`) |
 | Inspector CSS | `STRUCT_CSS` beside `CSS`, and a dead `:has(> .velm-inspect-num)` rule | Folded into `CSS`; the dead rule replaced by the working `.velm-inspect-cell` rules | `web/inspect.js` (CSS only) |
 | `?debug=0` | Showed the raw status line (any `debug` counted) | Means off, as `viewer.js` already read it | `web/status.js` |
+| **"Exported" for a file nobody kept (QA-2, Velm's half)** | "Exported X." whenever a download link was clicked, which no browser confirms — in OBC's Tauri app the download is dropped and the board still said it | `saveFile` answers `'saved'` (the host said so), `'cancelled'` or `'handed'` (a download: nothing comes back), and throws when the host says the save failed. "Exported X." / "Backed up to X." only for `'saved'`; nothing for a cancel or a plain download (or only the picture-placeholder note); a failure says "Could not save X: <the host's reason>." The Chromium file picker was weighed and left out: it must open inside the click, before a PNG is drawn, and Chromium creates or empties the chosen file as it is picked | `web/export.js` (`saveFile`, `outcomeSentence`, `failedSentence`) |
+| A failure looked like any other message | One toast style for "Exported" and for "could not" | `say(doc, words, 'error')` marks the line (`data-velm-tone`); the toast wears the error card's "!" badge, is read out assertively and stays 10 s. Export, history and Miro-import failures use it | `web/export.js`, `web/tools.js`, `web/status.js`, `history.js`, `import.js` |
+| The same message twice was shown once | `status.js` ignored a write equal to the last one, so a second identical export or tool notice made no toast | Every write after boot is a message | `web/status.js` |
+| The menu's own download rows | *Download as SVG / spreadsheet* (shown only without `export.js`) went straight to `<a download>` and said "Downloaded" | The same `velm:save-file` protocol and wording as the dialog, so a `files: "host"` host saves them too | `web/tools.js` |
+| **Menu Copy did not reach the clipboard** | Menu *Copy* / *Cut* filled only the tab's clipboard, so a ⌘V afterwards pasted whatever the system clipboard held from elsewhere | They raise a real `copy` event, as ⌘C does, so `pictures.js` writes the words and the page's marker; *Cut* then cuts as before. A stale DOM selection in the caret's hidden field (which took a script's copy) is cleared first | `web/tools.js` |
+| Hooks for VP-ARRANGE and VP-VIEW | — | `chrome.js` `addViewAction` (view-island toggle, first as on the Mac, `aria-pressed`, `refreshViewActions`) and `addZoomAction` (zoom-menu row after *Zoom to fit*, greyed with a reason); `tools.js` rows carry `data-row`, `velmMenuExtras(menu, target, model, {close})` before placement, and a `velm:snapping` event; `clip.rs` `held`/`hold`/`generation` for the clipboard shared by tabs; `ICONS.minimap` | `web/chrome.js`, `web/tools.js`, `clip.rs`, `web/icons.js` (+ its generator list) |
 
 `velm_escape` no longer parses `velm_caret_report`: `caret::gesture_cancel` answers whether a
 drag was in flight. VF2's four `#[allow(dead_code)]` are gone.
 
 ## Tests
 
+Final run, on the last bundle (`scripts/build-web.sh`):
+
 | Command | Result |
 |---|---|
 | `cargo clippy --locked --target wasm32-unknown-unknown -p vellum-web -- -D warnings` | clean |
 | `cargo clippy --locked -p vellum-web --all-targets -- -D warnings` | clean |
-| `cargo test --locked -p vellum-web` | all pass (`tools_logic` 59, incl. 4 new cursor tests) |
-| `node web/tests/tools.e2e.mjs --velmd … --chrome …` | see the last run below |
+| `cargo test --locked --workspace --no-fail-fast` | 3,035 pass, 1 fail: `vellum-render` `glass_budget::the_flat_fallback_is_cheaper_than_the_material` (GPU timing reads 0.0 µs on this Mac; fails at HEAD too, VB 16:57) |
+| `node --test web/tests/*.test.mjs` | 165 pass, 0 fail, 2 todo (QA-VELM's reproductions of the open QA-5 and QA-6) |
+| `node web/tests/tools.e2e.mjs --velmd … --chrome …` | 35/35 |
 | `node web/tests/structured.e2e.mjs …` | 17/17 |
-| `node web/tests/io.e2e.mjs …` | 13/13 |
+| `node web/tests/io.e2e.mjs …` | 14/14 |
+| `node web/tests/e2e.mjs …` | all pass |
 
 New browser steps in `web/tests/tools.e2e.mjs`, each with real CDP input:
 
@@ -46,15 +56,35 @@ New browser steps in `web/tests/tools.e2e.mjs`, each with real CDP input:
 - Cursor: arrow on an empty board and over an item; Right/Bottom/TopLeft/TopRight/Rotate grips; a held resize keeps its arrow; move; marquee; Hand grab/grabbing; Select back; table column and row rules; arrow inside a cell.
 - A dialog owns the keyboard: Escape closes Export without leaving the board; Delete and a tool letter there do nothing (A/B: fails without the guard, "left the board for /boards.html").
 - Dark: a mind map's ink is light on the dark canvas (2,658 light pixels after, ~0 before).
+- Menu download rows without `export.js`: a download says nothing, a cancel nothing, a host's save "Exported board.csv.", a failure "Could not save board.csv: The disk is full." in the error tone, and the tone does not stick.
+- Hooks for other modules: the view-island toggle (first, rule after, pressed look, flipped from outside), the zoom-menu row (greyed with its reason, then run), removal, canvas-menu extras inside the placed menu, the `velm:snapping` events.
+- Selection menu Copy and Cut fill the system clipboard as ⌘C does (the page's marker), so a ⌘V pastes the items; ⌘Z twice restores.
+
+Harness: `tools.e2e.mjs` and `structured.e2e.mjs` send every key as `keyDown` (a `rawKeyDown`
+Escape the page leaves alone opens chrome://settings/help in headless Chrome 158 on macOS, VA
+18:26) and fail a DevTools command after 90 s, so a stuck page cannot hold `velm-lock.sh`.
+
+New in `web/tests/io.e2e.mjs`: the real Export dialog against a stand-in host — a download
+(nothing said), a cancel (nothing), saved twice (said twice), a failure (the reason, `aria-live`
+assertive, the "!" badge), then saved (the error tone gone). New unit tests in
+`export.test.mjs`: the four outcomes, the sentences, the tone on the line.
 
 ## Requests to others (in `coordination.md`)
+
+- **QA-2, VA (protocol.md, shell.js, viewer.js) and REV-VOBC (the host)**: to tell a failed save
+  from a cancel, `velm:file-saved` gets an optional `error` (one line, the host's words); the
+  shell relays it; `viewer.js` rejects `detail.saving` with it. OBC sends `files: "host"` and
+  answers `saved: true` only after the write. Until then a failed save says nothing — never
+  "Exported".
 
 - **VA (lib.rs)**: `style_selection` and `transform_selection` should call `caret::settle` and
   `tools::settle_sweep` first. Now that `style::grouped` closes an open group instead of
   refusing, a panel style edit made mid-word ends the caret's group; the words typed after it
   are then written outside any group.
-- **Owner of `strokes.rs`** (QA-VELM's QA-3, not VWEB's): committed pen ink skips
-  `theme_mode::on_canvas` and is invisible in dark mode. Seen in the polish pass too.
+- **Owner of `strokes.rs`** (QA-VELM's QA-3): committed pen ink skipped `theme_mode::on_canvas`
+  in dark mode. Fixed by VA at 18:04.
+- **VP-ARRANGE**: delete the three `#[allow(dead_code)]` on `clip.rs` `held`/`hold`/`generation`
+  once `arrange.rs` calls them.
 - **boards.js (VA)**: the grid-view toggle wears the frame glyph, which reads as `#`.
 
 ## Known gaps

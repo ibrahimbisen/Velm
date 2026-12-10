@@ -91,7 +91,7 @@ Every message, both directions:
 | `velm:error` | `code`, `message`, `fatal: boolean` | When something the host should show went wrong. `fatal: true` means the library itself cannot work (the host should show its own error state); `fatal: false` is one board tab failing (Velm shows it inside the tab, the host may ignore it). |
 | `velm:open-link` | `url` (http/https only) | Instead of `window.open`, which the host may deny. The host opens it in the system browser. |
 | `velm:flushed` | `id`, `unsaved: boolean` | Answer to `velm:flush`. `unsaved: false` = every edit in every tab was acknowledged by velmd. |
-| `velm:save-file` | `id: string`, `name: string`, `mime: string`, `bytes: ArrayBuffer` | **Only to a host whose `velm:init` said `files: "host"`.** A file to save (an export): show a save dialog offering `name` and write `bytes`. Answer `velm:file-saved` with the same `id`. `name` is already cleaned (no folder, no character Windows or macOS refuses, at most 200 characters); `mime` is a bare MIME type (named `mime` because the envelope owns `type`); `bytes` is at most 512 MiB. |
+| `velm:save-file` | `id: string`, `name: string`, `mime: string`, `bytes: ArrayBuffer` | **Only to a host whose `velm:init` said `files: "host"`.** A file to save (an export): show a save dialog offering `name` and write `bytes`. Answer `velm:file-saved` with the same `id` **once the write has finished** (or the person cancelled, or the write failed). `name` is already cleaned (no folder, no character Windows or macOS refuses, at most 200 characters); `mime` is a bare MIME type (named `mime` because the envelope owns `type`); `bytes` is at most 512 MiB. |
 
 Error codes (`velm:error.code`):
 
@@ -110,14 +110,14 @@ Error codes (`velm:error.code`):
 
 | Type | Fields | When |
 |---|---|---|
-| `velm:init` | `token: string`, `apiBase: string`, `theme: "dark" \| "light"`, `colors?`, `font?`, `clock?: "12" \| "24"`, `files?: "host"` | Answer to every `velm:hello`. **Send it again at any time** when velmd restarts with a new port or token: Velm applies it without a reload (open boards keep their unsent edits and resume syncing against the new address). `files: "host"` says the host saves files itself (`velm:save-file`) — for a web view that drops `<a download>`; leave it out and Velm uses the browser's own download. |
+| `velm:init` | `token: string`, `apiBase: string`, `theme: "dark" \| "light"`, `colors?`, `font?`, `clock?: "12" \| "24"`, `files?: "host"`, `settings?: "host"` | Answer to every `velm:hello`. **Send it again at any time** when velmd restarts with a new port or token: Velm applies it without a reload (open boards keep their unsent edits and resume syncing against the new address). `files: "host"` says the host saves files itself (`velm:save-file`) — for a web view that drops `<a download>`; leave it out and Velm uses the browser's own download. `settings: "host"` says the host shows Velm's settings in its own settings page (VP-VIEW's `shell-extras.js` answers for them); leave it out and Velm shows its own *Settings* dialog. Any other value of either is read as left out. |
 | `velm:set-theme` | `theme`, `colors?`, `font?`, `clock?` | On every host theme change, and when the system's 12/24-hour switch changes. Applied live, no reload. |
 | `velm:open-board` | `id: string`, `item?: string`, `find?: string` | Open the board in a tab (or bring its tab to the front). Optional, as for a search hit: `item` (a document id, `42@7`) is put on screen, and `find` (words, at most 256 characters) opens a new tab's find bar on them. A malformed `item` or `find` is dropped and the board still opens. |
 | `velm:new-board` | `title?: string` | Make a board through velmd (`POST /api/v1/boards`; default title "Untitled") and open it in a tab. |
 | `velm:show-library` | — | Bring the library tab to the front. |
 | `velm:visibility` | `visible: boolean` | When the host hides or shows the Velm tab. Hidden: every board stops rendering (syncing continues). |
 | `velm:flush` | `id: any` | Before the host stops velmd or quits. Velm pushes every pending edit and answers `velm:flushed` with the same `id` within **6 s**; wait for it (7 s at most). |
-| `velm:file-saved` | `id`, `saved: boolean` | Answer to `velm:save-file`: `saved: false` when the person cancelled or the write failed. |
+| `velm:file-saved` | `id`, `saved: boolean`, `error?: string` | Answer to `velm:save-file`, sent **only once the write has finished**: `saved: true` once the bytes are written; `saved: false` and no `error` when the person cancelled; `saved: false` with `error` — one line in the host's own words, such as the system's error — when the write failed. The board says "Exported X." only for `saved: true`, nothing for a cancel, and "Could not save X: <error>." in its error tone for a failure. Velm shows at most 300 characters of `error`; a blank one counts as a cancel, and `error` beside `saved: true` is ignored. |
 
 `colors` (all optional, `#rgb`, `#rrggbb` or `#rrggbbaa`; anything else is dropped):
 `canvas, surface, raised, border, text, muted, accent, accentText, onAccent, danger`.
@@ -162,7 +162,8 @@ same envelope under the same trust rules, with the shell in the host's place:
   sent again on a rename), `links: "host" | "window"` (hand links up, or open them itself when
   no host is above), `files: "host" | "page"` — and `velm:set-theme`, `velm:visibility` (only
   the board in front is visible, and only while the host shows Velm), `velm:flush {id}`,
-  `velm:file-saved`, `velm:reveal {item}`. `velm:init` and `velm:set-theme` carry the host's
+  `velm:file-saved {id, saved, error?}` (the host's answer under the tab's own id, its `error`
+  trimmed to one line of at most 300 characters and left out when blank), `velm:reveal {item}`. `velm:init` and `velm:set-theme` carry the host's
   `clock` when it named one, so every tab — and one opened later — shows the same clock.
 - A hit from the library's search inside boards opens its board with `item` (a document id,
   `<peer>@<counter>`) and `find` (the words) in the tab's address; `find.js` reads both. When the
@@ -234,18 +235,51 @@ colours). A new velmd port changes nothing (the iframe origin is the host's).
 - To save a file, raise a cancelable `velm:save-file` event on `window` with
   `detail: {name, type, blob}` before falling back to `<a download>`. If it was taken
   (`defaultPrevented`), the host is saving it and `detail.saving` is a promise of `true`
-  (saved) or `false` (cancelled or failed).
+  (saved) or `false` (cancelled — or no answer in ten minutes, when nobody knows, so say
+  nothing), **rejected with an `Error` whose message is the host's `error`** when the save
+  failed (`'the file could not be read'` when the blob's bytes could not be read). `export.js`
+  `saveFile` turns these into its words: "Exported X.", nothing, or "Could not save X: …".
 - Library thumbnails are fetched with the token and shown as `blob:` URLs.
 - With `?debug=1` a board page has `window.velmReports` — read-only `boot()`, `theme()`,
   `camera()` (`camera_report`: device zoom, centre, and the zoom a person reads in CSS pixels),
   `view()` (`view_report`: the camera, the content bounds and the fit inset, as JSON),
   `push()`, `sync()`, `paused()`, `links()` (VF2's link-card fill, `links.js`: whether it is
-  mounted, its counters, and how many cards on screen still lack something) — for
+  mounted, its counters, and how many cards on screen still lack something), `fonts()` (the
+  font loop, `fonts.js`: its counters, the faces loaded with their sizes, and `board`, the
+  `velm_font_report` JSON `{"blocks","missing"}` — blocks shaped now, and how many still hold a
+  missing glyph) and `held()` (the input held while the board opens: `{mode, size}`) — for
   `web/tests/e2e.mjs`. Nothing in it changes a board.
 - A board that can be edited fills its link cards in from velmd's `GET /api/v1/link-preview`
   (`links.js`, mounted by `viewer.js`; sidecar mode only — a server without the route answers
   404 and the loop stops asking). Its requests go through the authorising `fetch`, like
   every other, and it asks nothing while the tab is behind another (`velm:visibility`).
+  Settings ▸ *Fetch link previews* (`velm:link-previews` on `window`, `detail: {on}`, raised by
+  VP-VIEW's `board-extras.js`) stops the loop, and turning it on again starts a fresh one.
+- Every board fetches the machine's own fonts for the characters its bundled fonts cannot draw
+  (QA-4; `fonts.js`, mounted by `viewer.js` for every board, editable or not). The text engine
+  notes each block it shapes; four times a second the loop takes what it still lacks
+  (`velm_font_wants`), asks velmd once per set of characters and weight
+  (`GET /api/v1/fonts?chars=…&bold=0|1`), fetches each face it has not claimed yet once
+  (`GET /api/v1/fonts/{id}`), and hands the bytes to `velm_font_add`, which drops every shaped
+  block so the next frame draws with the face. At most two requests are out at a time; a
+  failure is tried three times (2 s, then 4 s) and then given back (`velm_font_failed`,
+  `velm_font_release`); a 404 from the list, or a 401 or 403 from either route, stops the
+  loop for good (a shared server has no font routes), and a face that is gone (404) is given
+  back; nothing is asked while the tab is hidden. A colour face (emoji) arrives as metrics
+  only (`drawn: true`), and the board draws each of its glyphs with a 2D canvas (`text.rs`
+  `CanvasDrawer`) into the colour atlas. A Latin board asks nothing.
+- **Nothing pasted or dropped while a board opens is lost** (QA-6). `viewer.js` installs
+  `pictures.js` `holdInput(window)` before anything else: until the board can take an edit, a
+  paste outside a field and a drop on the page are claimed (`preventDefault` and
+  `stopImmediatePropagation` in the capture phase at the window) and kept, up to 20. Once the
+  editing tools are mounted they are handed back in order — each paste dispatched again as a
+  `ClipboardEvent` carrying a copy of its data at the document, so every listener that would
+  have seen it does (Miro's import first), and each drop to `pictures.js` `placeDrop` where it
+  fell — one at a time, after each picture has finished sending. What nothing took is said
+  once, as is what was over the limit. On a board that cannot be edited the held input is said
+  to be lost ("This board cannot be edited, …"), and so is every later paste or drop; if the
+  board never opened, the hold goes away and the console notes what it held. `velm:ready` follows the editing mounts, so a
+  host's first edit after it never needs the hold.
 
 ## 8. Verified, and not yet
 

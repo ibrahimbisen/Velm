@@ -54,8 +54,124 @@ the snap include in `vellum-web`, and (at the manager's request) the SVG font fa
   the Miro SVG-oracle comparison re-run, and the reference captures are not on this machine.
 - The HUD's ZOOM line and the timing log still print the camera's device zoom: they are
   diagnostics of what the renderer does.
-- **QA-4** (Arabic, Hebrew, CJK and emoji draw as NO GLYPH in the tab) needs fonts delivered
-  to the browser, a decision for the manager (coordination.md, VNATIVE 17:55, with the
-  measured face sizes and three options). `TextEngine::load_font` already adds a face to a live
-  engine correctly (cosmic-text clears its match cache on `db_mut`); nothing else is missing on
-  the engine side.
+
+## QA-4: the machine's fonts for the tab (the manager's decision, 18:00)
+
+Arabic, Hebrew, CJK and emoji drew as NO GLYPH boxes in the tab, because its engine holds Inter
+and nothing else. Velm must work offline, and the RAM a tab uses matters, so velmd (the local
+sidecar) now serves the machine's own fonts, one face at a time, and only when a board needs
+one. The logic is in `vellum-text`. The route (VB2) and the tab's glue (VA, and the owner of
+`vellum-web/src/text.rs`) are specified in coordination.md, VNATIVE 18:29.
+
+| Piece | Where | What it does |
+|---|---|---|
+| Resolution (velmd) | `fallback.rs`: `TextEngine::fallback_faces`, `fallback_face_file` | Shapes the wanted characters with the desktop engine and lists every face it drew a script with. A face it reached only as a last resort (Arial Unicode MS, 23 MB) is listed only for characters no listed face maps. Each face gets an id that is stable while its file is unchanged. |
+| Order (both) | `families.rs`: `Families`, `settle_weights` | The families tried for each script. The desktop uses cosmic-text's lists for its platform, with Han changed (below). The tab uses the macOS and Windows lists together, so among the faces velmd sent it picks the one the desktop drew with. |
+| Cutting (velmd) | `sfnt.rs` | One face of a `.ttc` as a standalone, checksummed font. For a colour face, only its metrics. |
+| Asking (tab) | `fallback.rs`: `TextEngine::uncovered`, `FallbackRequests`, `add_fallback_face` | Asks for each character it has not got the desktop's face for, once per character and weight (bold needs a bold face, because there is no synthetic bold), in chunks of 256. A face of another script that maps the character does not count: Chinese in the Korean face is still asked for. It retries after a failure and fetches each face once. |
+| Emoji (tab) | `drawn.rs`: `GlyphDrawer`, `set_glyph_drawer` | Shapes with the emoji face's metrics. A canvas then draws each glyph from the words it was shaped from: a whole cluster for one glyph, or its own character for each of several glyphs. |
+
+**Measured on this Mac:**
+
+| Script | Face sent | Size |
+|---|---|---|
+| Arabic | Geeza Pro | 0.30 MB |
+| Hebrew | Arial | 0.76 MB |
+| Chinese | Hiragino Sans GB W3 (bold: W6, 12.15 MB) | 11.62 MB |
+| Japanese | Hiragino Sans W4 for kana, Hiragino Sans GB W3 for kanji | 18.85 MB |
+| Korean | Apple SD Gothic Neo, one face of the 55 MB collection | 3.18 MB |
+| Thai | Ayuthaya | 0.30 MB |
+| Devanagari | Devanagari Sangam MN | 0.52 MB |
+| Emoji | Apple Color Emoji, metrics only (the face is 192 MB) | 0.62 MB |
+
+All eight QA scripts on one board come to 24.53 MB. The tab then draws every sample in the same
+face as the desktop, glyph by glyph, and a test checks that.
+
+### Chinese: the smallest correct face (the manager's decision, 18:40)
+
+The desktop drew Chinese in the 23.3 MB Arial Unicode MS, and bold Chinese in the Korean Apple SD
+Gothic Neo. The cause: cosmic-text names PingFang SC for Han, and fontdb cannot see PingFang,
+which ships inside a private framework. Measured on this Mac, one face each:
+
+| Face | Size | GB 2312 hanzi mapped |
+|---|---|---|
+| PingFang SC (one face of `PingFangUI.ttc`, whose 32 faces share one glyph set) | 59.43 MB | 6,763 of 6,763 |
+| Hiragino Sans GB W3 | 11.62 MB | 6,763 of 6,763 |
+| Hiragino Sans GB W6 (bold) | 12.15 MB | 6,763 of 6,763 |
+| Arial Unicode MS (before) | 23.27 MB | 6,763 of 6,763 |
+
+Hiragino Sans GB is the smaller face, so Han is now drawn with it on the desktop and in the tab.
+On Windows it is Microsoft YaHei, the document face of `msyh.ttc` (one face, cut the same way),
+then its UI face. That was not measured, because there is no Windows machine here.
+
+- **Two engines, one order.** `families.rs` puts Hiragino Sans GB (macOS) or Microsoft YaHei
+  (Windows) first for Han. The locale no longer chooses the Han face: a board is a document, so
+  it uses the same face on every machine and in a tab.
+- **Weights.** Hiragino Sans GB has W3 and W6 only (OS/2 weights 300 and 600). cosmic-text's
+  script fallback accepts a face only at exactly the weight asked for, so neither face was ever
+  chosen. Both engines register them at 400 and 700, the regular and bold pair that macOS and a
+  browser's font matching make of them.
+- **Japanese.** cosmic-text picks a face per word, and a CJK word is one character. Without the
+  text's language it cannot tell a kanji from a hanzi, so kanji are now drawn in Hiragino Sans GB
+  (before: Arial Unicode MS) and kana in Hiragino Sans. The tab is sent both faces, 18.85 MB, so
+  that it draws Japanese exactly as the desktop does. Drawing Japanese in one face would need the
+  text's language, which Velm's text does not record.
+
+**Bundled fonts: +0.00 MB.** No script lacks a face on a stock system:
+
+- Stock macOS has every script above, plus 102 Noto faces for minority scripts.
+- The base install of Windows 10 and 11 (not an optional font package) covers them all, per
+  Microsoft's font pages:
+  - Arabic and Hebrew: Segoe UI and Tahoma.
+  - CJK: Yu Gothic, YaHei, JhengHei and Malgun Gothic.
+  - Thai, Lao and Khmer: Leelawadee UI.
+  - The Indic scripts: Nirmala UI.
+  - Ethiopic: Ebrima.
+  - Syriac: Segoe UI Historic.
+  - Emoji: Segoe UI Emoji.
+
+**Emoji, the options measured.** The browser draws them, from 0.62 MB of metrics plus about 4 KB
+of atlas per emoji per zoom level. The other options were rejected:
+
+| Option | Why it was rejected |
+|---|---|
+| The 192 MB face in wasm | Far too much memory. |
+| A Noto COLRv1 subset | No copy exists offline, and swash 0.2.10 draws COLR v0 only (it reads base-glyph layer records, with no paint graph), so the emoji would come out blank. |
+| velmd rasterising each glyph | The same memory as the chosen option, plus a request per glyph and size, and an asynchronous glyph path in the tab. |
+
+CJK stays as outlines on purpose. A dense board would cost thousands of canvas read-backs at
+every zoom step. Also, a face the browser draws must never shape a joining script such as
+Arabic, which a canvas would draw letter by letter in isolated forms.
+
+**Windows:** the same path.
+
+- fontdb reads `C:\Windows\Fonts`.
+- A `.ttc` such as Yu Gothic or YaHei is cut to one face. Chinese is drawn in Microsoft YaHei.
+- Segoe UI Emoji is a `COLR` face, so it travels as metrics and WebView2 draws it. The `COLR` test
+  runs on any machine.
+- `cargo check --target x86_64-pc-windows-msvc -p vellum-text` is clean.
+
+**Tests (22 new):**
+
+- `sfnt` (5): table checksums; tables byte for byte; one face of Geeza Pro's collection; Apple
+  Color Emoji to metrics with every sequence still shaping alike; a COLR face; malformed files
+  refused without a panic.
+- `drawn` (5): each glyph's words; device size and slant; caching and forgetting; no drawer; a
+  malformed picture refused; emoji families, skin tones, flags and keycaps as one glyph each;
+  `TextEngine` stays `Send` for velmd.
+- `fallback` (9): which characters need no glyph; the tab asks once per weight; a regular face
+  does not cover bold; requests are chunked and retried; velmd's lists cover every character
+  with no more faces than the desktop used; ids survive a restart and nonsense is refused;
+  Chinese is drawn in one small face, regular and bold, on the desktop and in the tab; a Korean
+  face that maps Chinese does not stand in for the Chinese face; and QA-4 end to end. In that
+  test the bundle-only tab notes the words, asks velmd's engine, fetches and loads the faces,
+  and then every sample shapes with no NO GLYPH, every glyph draws ink (the emoji by the
+  drawer), and every glyph is drawn in the same face as on the desktop.
+- `families` (3): the copied lists equal cosmic-text's own on the platform they came from (Han
+  apart), for every script; the tab's lists are the macOS ones, then the Windows ones; Hiragino
+  Sans GB is registered at 400 and 700, once.
+
+**Not done here, and why:** the route and the glue belong to VB2 and to the vellum-web owners;
+both have since landed (velmd `fonts.rs`, vellum-web `text.rs`). Glyph subsetting was not done (see `sfnt.rs`):
+every new character would need a new cut, fontdb cannot swap a face in place, and a subset of
+an Arabic or Indic face needs the whole substitution closure.

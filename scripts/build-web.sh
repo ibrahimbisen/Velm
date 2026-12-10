@@ -98,10 +98,18 @@ for page in "${pages[@]}"; do
   fi
 done
 
-# Modules being written alongside this list (export, history, Miro import, search, PNG): shipped
-# when they exist, so the bundle does not fail to build before they land. Every page imports
-# them behind a check and works without them.
-optional=(export.js history.js import.js search.js png.js)
+# Modules being written alongside this list: shipped when they exist, so the bundle does not
+# fail to build before they land. Every page imports them behind a check and works without
+# them. VG's export, history, Miro import, search and PNG; VA's fonts.js (the machine's faces
+# for scripts and emoji Inter lacks, QA-4); VP-ARRANGE's arrange.js; VP-VIEW's palette,
+# minimap, presentation, start view, settings and their two mount points.
+optional=(
+  export.js history.js import.js search.js png.js
+  fonts.js
+  arrange.js
+  commands.js commands-table.js palette.js minimap.js present.js startview.js settings.js
+  board-extras.js shell-extras.js
+)
 for page in "${optional[@]}"; do
   if [ -f "web/$page" ]; then pages+=("$page"); fi
 done
