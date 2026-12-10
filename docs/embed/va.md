@@ -308,9 +308,65 @@ committed: the manager commits. New files are staged by explicit path.
      face at all), `web/tests/fonts_settle.test.mjs` (23: `settle`'s reasons, a cancel,
      `prepareGlyphs`, the order in `exportPng` and `exportVector`, the sentences), and the
      e2e's export run (item 13), which fails against the bundle from before the fix.
+15. **A pictured PDF line keeps its words: selectable, searchable, copyable** (the manager's
+   request after QA-12; claimed in `coordination.md` at 22:31 and 23:35). In the shared export
+   code, so the desktop has it too.
+   - One door: `vellum_project::pictured::pdf(source, engine, scope, options)` (new
+     `crates/vellum-project/src/pictured.rs`, moved from `vellum-web/src/glyphs.rs`) pictures the
+     lines the writer cannot set, with the engine's faces, and writes the file. The tab
+     (`download/vector.rs`) and the desktop (`vellum-app` `actions.rs` `export_vector`, PDF
+     branch only) both call it. The desktop used to write `?` for every character past Latin-1
+     (it embeds no face, so Helvetica); it now pictures those lines with the machine's faces. A
+     board the writer can set whole comes out byte for byte as before.
+   - The writer (`vellum-export` `pdf.rs`, *Words drawn as pictures*; `text.rs`
+     `TextLine::pictured`, `PicturedLine`, `Cluster`) sets each pictured line's words over its
+     picture as invisible text (rendering mode 3). The fonts are Type 3 with glyphs that paint
+     nothing. Each glyph declares a box (`d1`): its width by the font's ascent and descent. The
+     encoding is one byte a code, 254 codes a font. `/ToUnicode` is UTF-16, and glyph names
+     follow the Adobe Glyph List. Glyphs go in drawn order, and each cluster's width is shared
+     between its characters. Positions are corrected with `TJ`, so every glyph is within half a
+     thousandth of an em of its place. Each line is a `/Span` marked-content sequence of its
+     own. The page stream is otherwise untouched.
+   - Direction: a cluster that reads right to left (its bidi level from the shaper, now
+     `vellum-text` `PlacedGlyph::level` and `LaidOutLine::right_to_left`) is written with its
+     characters reversed, so a reader turning the run round gets them in order. That covers an
+     Arabic letter and its marks, lam-alef, and `❤️` or `👋🏽` among Arabic words. In a
+     document with right-to-left words, a line with no letter, or with letters of both
+     directions, starts with U+200E or U+200F at its left edge with no width.
+   - Found on the way: set text was drawn at its size times the page scale squared (since 1.0.0),
+     so it was half size on a frame twice A4's long side. It is now its size on the page.
+   - Tests: `vellum-export` `src/pdf.rs` (codes, widths, reversal, marks, a document with and
+     without right-to-left words) and `tests/pdf_words.rs` (9). The latter reads every line back
+     through a PDF reader written for the tests (`tests/pdf_reader/`, modelled on poppler's
+     reading order). Each character must be within half a thousandth of an em of where the
+     picture shows it, and removing the words must leave each page's operations and objects as
+     they were. `vellum-project` `tests/pictured.rs` (14) runs the desktop's engine and a tab's
+     for Arabic, Hebrew, an Arabic year, Japanese, Thai, emoji, emoji among Arabic, Latin
+     ending Arabic, and Arabic in Latin. It checks each cluster's direction against the shaper,
+     reads every line back, compares the page stream and the pictures with a file written
+     without words, and covers a selection, a line with no face at all, a byte-identical Latin
+     board, and the desktop's own sequence from a board. `vellum-web` `tests/export_glyphs.rs`
+     keeps the tab's 3 font-request tests. The e2e export step now also checks that the browser's
+     PDF has an invisible line over each picture and that every character of the stickies is in
+     its `/ToUnicode`.
+   - Measured in three real readers, on the tests' files and the browser's own PDF
+     (`web/tests/pdf_words.swift` for PDFKit, `pdf_words_pdfium.py` for PDFium,
+     `pdf_words_pdfjs.mjs` for pdf.js):
+     - PDFKit (Preview, Safari, WKWebView) reads every line as typed, including emoji among
+       Arabic and both mixed lines; find and select work.
+     - PDFium (Chrome, Edge) reads every line as typed, except an emoji past the BMP among
+       right-to-left words.
+     - pdf.js (Firefox) reads Arabic, Hebrew, the year, Japanese, Thai and the emoji line as
+       typed, but leaves out zero-width joiners. Open problems lists the rest.
+     - Each picture renders to the same pixels with and without its words (CoreGraphics, 0
+       pixels differ in 13 pairs, every page inked).
+     - pdftotext (poppler) is not installed here and was not run.
 
 New files: `web/{embed.js, shell.js, viewer.js, theme-early.js, filing.js, library-ui.js,
 fonts.js}`, `web/tests/{embed,filing,shell,fonts,hold,fonts_settle}.test.mjs`, `web/tests/e2e.mjs`,
+`web/tests/{pdf_words.swift, pdf_words_pdfium.py, pdf_words_pdfjs.mjs}`,
+`crates/vellum-export/tests/{pdf_words.rs, pdf_reader/mod.rs}`,
+`crates/vellum-project/{src,tests}/pictured.rs`,
 `crates/vellum-web/src/{theme_mode.rs, view.rs, words.rs, glyphs.rs}`,
 `crates/vellum-web/tests/{theme_mode.rs, view.rs, words.rs, export_glyphs.rs}`,
 `docs/embed/{protocol.md, va.md}`.
@@ -321,7 +377,11 @@ glue in `crates/vellum-web/src/text.rs` (claimed at 18:34), web-sys's
 `crates/vellum-web/src/{strokes.rs, shapes.rs}` (QA-3, claimed at 18:02).
 And one line of VG's `crates/vellum-web/src/download/paint.rs` (`text.shaper()`), given to VA
 for that change by the coordinator because VG is inactive. For QA-12 the coordinator gave VA
-VG's `crates/vellum-web/src/download/{raster.rs, vector.rs}` and `web/export.js`.
+VG's `crates/vellum-web/src/download/{raster.rs, vector.rs}` and `web/export.js`. For item 15
+(claimed at 22:31 and 23:35): `crates/vellum-export/src/{text.rs, pdf.rs, scene.rs, lib.rs}` (no
+owner listed); in VNATIVE's files, the `pub mod pictured;` line of
+`crates/vellum-project/src/lib.rs`, `export_vector`'s PDF branch in
+`crates/vellum-app/src/actions.rs`, and the two fields in `crates/vellum-text/src/layout.rs`.
 
 ## Next
 
@@ -344,10 +404,23 @@ VG's `crates/vellum-web/src/download/{raster.rs, vector.rs}` and `web/export.js`
 
 ## Open problems
 
-- **A PDF line the writer cannot set is a picture** (QA-12). It is sharp (400 dpi) but cannot
-  be selected, searched or copied. Selectable text in every script needs the PDF writer
-  (`vellum-export`) to embed the fallback faces and write shaped glyph ids, and `vellum-text`
-  to say which face each glyph came from. Owner not known; asked in `coordination.md` (22:03).
+- **What a PDF reader makes of words where directions meet is its own doing** (item 15).
+  - PDFium turns a right-to-left run round by UTF-16 unit, so an emoji past the BMP among
+    Arabic words loses its surrogate pair. It is left out or garbled (`🍎`, `👋🏽`).
+  - pdf.js takes emoji for left-to-right letters, so `❤️` or `👋🏽` among Arabic words comes out
+    with its characters reversed. It reads a line that is a third right to left wholly right
+    to left (`there مرحبا Hi`) and leaves out zero-width joiners. When an Arabic line's leftmost
+    letter has a vowel mark, it puts that mark in a text item of its own.
+  - Nothing in the file prevents these: pdf.js and PDFKit ignore `/ActualText`, and PDFium
+    garbles it (tried).
+  - poppler, Acrobat and WebView2's viewer were not run.
+  - PDFKit and PDFium copy the direction mark that a line with no letter, or with letters of
+    both directions, starts with (in a document with right-to-left words).
+- **A pictured line is laid out as a paragraph of its own** (`lay_line`). A wrapped line whose
+  own direction differs from its paragraph's, such as a line of only emoji in an Arabic sticky,
+  is drawn in its own direction. The canvas may draw it the other way. Not checked.
+- **velmd's PDF route still writes without pictures.** It sets wide text in Inter and does not
+  picture what Inter lacks. VB2 is asked to call the shared door (`coordination.md`, 23:55).
 - **Widgets in an SVG or a PDF are outlines**, as the desktop writes them, so their words are
   not in those files.
 - **Words too small to draw** (under 5 device pixels, drawn as grey bars) are still counted, so
@@ -393,6 +466,13 @@ cargo install --locked wasm-bindgen-cli --version 0.2.126   # once; must match C
 ~/Developer/velm-lock.sh node web/tests/e2e.mjs --velmd <path to velmd> [--keep] [--headed] [--only hosted|standalone|export]
 # QA-12's proof: the same export run against a copy of web/dist from before a change must fail.
 ~/Developer/velm-lock.sh node web/tests/e2e.mjs --velmd <path to velmd> --only export --dist <copy of an older web/dist>
+# Item 15: the PDF's words. The tests read them back themselves; VELM_PDF_WORDS_OUT keeps the files.
+VELM_PDF_WORDS_OUT=<folder> ~/Developer/velm-lock.sh cargo test --locked -p vellum-export --test pdf_words
+VELM_PDF_WORDS_OUT=<folder> ~/Developer/velm-lock.sh cargo test --locked -p vellum-project --test pictured
+swift web/tests/pdf_words.swift text <folder>/every-script-tab.pdf     # PDFKit; also find, select, sizes
+swift web/tests/pdf_words.swift same <folder>/door-tab-0-words.pdf <folder>/door-tab-0-before.pdf
+<venv>/bin/python -I web/tests/pdf_words_pdfium.py <folder>/*.pdf      # PDFium (pip install pypdfium2)
+PDFJS=<pdfjs-dist>/legacy/build node web/tests/pdf_words_pdfjs.mjs <folder>/every-script-tab.pdf
 ```
 
 The e2e needs Chrome (it is found at its usual install path, or pass `--chrome`) and Node 22 or
