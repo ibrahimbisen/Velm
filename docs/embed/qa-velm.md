@@ -451,8 +451,9 @@ the retries.
 - `POST /api/v1/library` over a `library.json` that will not parse writes the three filing keys
   over it (`merged` starts from empty), so keys only the desktop wrote (`start_views`, the
   switches) are lost with the corrupt file. Boards are untouched.
-- Purge (here and on the desktop) leaves the board's `start_views` entry; a new board later made
-  with the same name would open at the old camera.
+- ~~Purge (here and on the desktop) leaves the board's `start_views` entry; a new board later made
+  with the same name would open at the old camera.~~ Fixed by VB 2026-12-10 on both sides
+  (`library_api::unfile_in`, `Library::purge`), tested in their purge tests.
 - Not re-run by QA-VELM2: the WKWebView harness (`qa_wkwebview.mjs`). Re-run by VB on
   2026-12-10 (see the section below): QA-2 and QA-6 confirmed fixed in WebKit.
 

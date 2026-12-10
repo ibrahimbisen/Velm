@@ -1092,6 +1092,13 @@ fn unfile_in(value: &mut serde_json::Value, ids: &[String]) -> bool {
             }
         }
     }
+    // Its start view too (`prefs.rs`), as the desktop's `Library::purge` drops it: a board made
+    // later under the same name would otherwise open at the deleted one's camera.
+    if let Some(views) = value.get_mut("start_views").and_then(serde_json::Value::as_array_mut) {
+        let before = views.len();
+        views.retain(|view| !view.get("board").is_some_and(gone));
+        changed |= views.len() != before;
+    }
     changed
 }
 
@@ -1235,7 +1242,8 @@ mod tests {
                 "spaces":[{{"name":"Work","boards":["{gone}","{keep}"],"pinned":true}},
                           {{"name":"Empty","boards":[],"pinned":false}}],
                 "starred":["{gone}","{keep}"],
-                "trashed":[{{"path":"{gone}","at":5}},{{"path":"{old}","at":6}}]}}"#,
+                "trashed":[{{"path":"{gone}","at":5}},{{"path":"{old}","at":6}}],
+                "start_views":[{{"board":"{gone}","camera":[1,2,0.5]}},{{"board":"{keep}","camera":[3,4,1]}}]}}"#,
             gone = filed("gone"),
             keep = filed("keep"),
             old = filed("old"),
@@ -1252,6 +1260,7 @@ mod tests {
         assert_eq!(value["spaces"][1]["name"], "Empty");
         assert_eq!(value["starred"], serde_json::json!([filed("keep")]));
         assert_eq!(value["trashed"], serde_json::json!([{ "path": filed("old"), "at": 6 }]));
+        assert_eq!(value["start_views"], serde_json::json!([{ "board": filed("keep"), "camera": [3, 4, 1] }]));
 
         let before = std::fs::read(data.join(FILING_FILE)).unwrap();
         unfile(&data, &["nowhere".to_owned()]).unwrap();

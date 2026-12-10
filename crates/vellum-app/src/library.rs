@@ -760,6 +760,9 @@ impl Library {
         for space in &mut self.filing.spaces {
             space.boards.retain(|p| p != path);
         }
+        // Its start view goes too: a board made later under the same name would otherwise
+        // open at a camera that belonged to the deleted one (QA-VELM2, "Noted").
+        self.filing.start_views.retain(|view| view.board != path);
         self.persist();
         self.rescan();
         Ok(())
@@ -1119,6 +1122,7 @@ mod tests {
         assert!(library.create_space("Archive"));
         library.move_to_space(&path, Some("Archive"));
         library.set_starred(&path, true);
+        library.set_start_view(&path, [1.0, 2.0, 0.5]);
         library.trash(&path);
 
         library.purge(&path).unwrap();
@@ -1127,6 +1131,7 @@ mod tests {
         assert!(!library.is_starred(&path));
         assert!(!library.is_trashed(&path), "and it leaves the trash it was in");
         assert!(library.spaces()[0].boards.is_empty());
+        assert_eq!(library.start_view(&path), None, "its start view outlived it");
     }
 
     /// A space is a folder, not a bin. Deleting one must never take the work with it.
