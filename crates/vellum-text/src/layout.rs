@@ -1960,6 +1960,13 @@ pub(crate) mod tests {
             laid.glyphs().map(|glyph| (face_of(engine, glyph), glyph.flags)).collect::<Vec<_>>()
         };
         let bold_italic = SpanStyle { bold: true, italic: true, ..SpanStyle::default() };
+        // ⚠ **The machine may have Inter's own italic installed** (`InterVariable-Italic.ttf`
+        // from rsms.me is common, and this Mac has it). Then the family *has* a designed
+        // italic and the second half's rule applies to it: that face, unsheared. What must
+        // hold everywhere is the family, and one lean, never two and never none.
+        let installed_italic = engine.fonts.db().faces().any(|face| {
+            face.style == Style::Italic && face.families.iter().any(|(n, _)| n == BUNDLED_FAMILY)
+        });
         for family in [None, Some(BUNDLED_FAMILY)] {
             for style in [SpanStyle::italic(), bold_italic.clone()] {
                 let glyphs = shaped(&mut engine, family, style.clone());
@@ -1969,8 +1976,12 @@ pub(crate) mod tests {
                         families.iter().any(|name| name == BUNDLED_FAMILY),
                         "{family:?} {style:?} left the family for {families:?}"
                     );
-                    assert_eq!(face_style, Style::Normal);
-                    assert!(flags.contains(CacheKeyFlags::FAKE_ITALIC));
+                    if face_style == Style::Normal {
+                        assert!(flags.contains(CacheKeyFlags::FAKE_ITALIC), "{style:?} did not lean");
+                    } else {
+                        assert!(installed_italic, "an italic face with no {BUNDLED_FAMILY} italic installed");
+                        assert!(!flags.contains(CacheKeyFlags::FAKE_ITALIC), "the italic face was sheared twice");
+                    }
                 }
             }
         }
