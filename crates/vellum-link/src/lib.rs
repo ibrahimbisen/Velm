@@ -116,7 +116,7 @@ mod tests {
     fn fetched_metadata_only_ever_improves_the_offline_card() {
         let offline = LinkCard::offline("https://www.aliexpress.us/item/1.html");
         assert_eq!(offline.provider.as_deref(), Some("AliExpress"));
-        assert_eq!(offline.icon.as_deref(), Some("https://aliexpress.us/favicon.ico"));
+        assert_eq!(offline.icon.as_deref(), Some("https://www.aliexpress.us/favicon.ico"));
         assert_eq!(offline.title, None);
 
         // A response that carries only a title leaves everything else standing.

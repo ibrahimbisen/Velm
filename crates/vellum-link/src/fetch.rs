@@ -95,8 +95,11 @@ pub fn fetch(url: &str) -> Result<LinkCard, LinkError> {
 /// [`fetch`] with the limits spelled out.
 pub fn fetch_with(url: &str, options: FetchOptions) -> Result<LinkCard, LinkError> {
     // Only the head, which is where every tag a card needs lives. See `get_head`.
-    let html = get_head(url, options)?;
-    let mut found = meta::parse(&html, url);
+    let (html, page) = get_head(url, options)?;
+    // Relative to where the page *is*: after its redirects, which is where a browser resolves
+    // it. `http://x.com/post` answered from `https://www.x.com/post/` has its `cover.png` at
+    // `https://www.x.com/post/cover.png`.
+    let mut found = meta::parse(&html, &page);
 
     // A video's poster frame is usually only in its oEmbed response, not in its `<head>`.
     // Folded *under* what the page itself said, so the page keeps the last word.
@@ -108,7 +111,11 @@ pub fn fetch_with(url: &str, options: FetchOptions) -> Result<LinkCard, LinkErro
         found = merge_under(found, &embedded);
     }
 
-    Ok(LinkCard::offline(url).with_meta(&found))
+    // The card keeps the address that was pasted. Its icon to fall back on is the one at the
+    // root of the site the page was served from.
+    let mut card = LinkCard::offline(url);
+    card.icon = crate::provider::favicon_url(&page).or(card.icon);
+    Ok(card.with_meta(&found))
 }
 
 /// Fills gaps in `primary` from `extra` without overwriting anything.
@@ -164,7 +171,10 @@ pub fn get_bytes(url: &str, options: FetchOptions) -> Result<Vec<u8>, LinkError>
 /// player JavaScript for every card; stopping at `</head>` reads what is needed and no more.
 ///
 /// Falls back to the cap for a page with no `</head>` at all, which malformed pages manage.
-fn get_head(url: &str, options: FetchOptions) -> Result<String, LinkError> {
+///
+/// Answers the head and the address it was read from, which is the last one if the page
+/// redirected.
+fn get_head(url: &str, options: FetchOptions) -> Result<(String, String), LinkError> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(LinkError::NotHttp(url.to_owned()));
     }
@@ -181,6 +191,10 @@ fn get_head(url: &str, options: FetchOptions) -> Result<String, LinkError> {
     if !(200..300).contains(&status) {
         return Err(LinkError::Status { url: url.to_owned(), status });
     }
+    let page = {
+        use ureq::ResponseExt as _;
+        response.get_uri().to_string()
+    };
 
     let mut reader = response.into_body().into_reader().take(options.max_bytes as u64);
     let mut body: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -200,7 +214,7 @@ fn get_head(url: &str, options: FetchOptions) -> Result<String, LinkError> {
             break;
         }
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok((String::from_utf8_lossy(&body).into_owned(), page))
 }
 
 /// Lowercase because a page may spell it `</HEAD>`; the search folds case.
@@ -271,6 +285,58 @@ mod tests {
         assert!(options.max_bytes <= 2 * 1024 * 1024, "still a cap, not a crawler");
         assert!(options.timeout <= Duration::from_secs(15));
         assert!(options.follow_oembed, "a video's poster frame is only in its oEmbed response");
+    }
+
+    /// A page's pictures are where the page *landed*, on its own scheme and port: here plain
+    /// http on a loopback port, after a redirect into a directory. The old rule asked for
+    /// `https://127.0.0.1/cover.png` and `https://127.0.0.1/favicon.ico`, which are on another
+    /// scheme and another port. The pasted address took no part in resolving either, because
+    /// a browser resolves against the address it ends up on.
+    #[test]
+    fn a_redirected_pages_pictures_are_resolved_where_it_landed() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    line.clear();
+                }
+                let answer = match first.split(' ').nth(1) {
+                    Some("/moved") => "HTTP/1.1 301 Moved Permanently\r\nLocation: /blog/post/\r\n\
+                                       Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned(),
+                    Some("/blog/post/") => {
+                        let page = "<html><head><title>Landed</title>\
+                                    <meta property=\"og:image\" content=\"cover.png\"></head></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n{page}",
+                            page.len()
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                };
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+
+        let pasted = format!("http://127.0.0.1:{port}/moved");
+        let options = FetchOptions { follow_oembed: false, ..FetchOptions::default() };
+        let card = fetch_with(&pasted, options).expect("the loopback page answers");
+        assert_eq!(card.url, pasted, "the card keeps the address that was pasted");
+        assert_eq!(card.title.as_deref(), Some("Landed"));
+        let site = format!("http://127.0.0.1:{port}");
+        assert_eq!(card.image, Some(format!("{site}/blog/post/cover.png")));
+        assert_eq!(card.icon, Some(format!("{site}/favicon.ico")));
     }
 
     /// Filling gaps must never overwrite what the page itself said.

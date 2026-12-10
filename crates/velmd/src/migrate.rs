@@ -149,7 +149,7 @@ pub fn import(from: &Path, data: &Path) -> anyhow::Result<()> {
 /// cannot be re-imported.
 pub fn snapshot(board_path: &Path, out: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(board_path.is_file(), "{} is not a file", board_path.display());
-    let mut db = vellum_store::BoardDb::open(board_path)?;
+    let mut db = vellum_store::BoardDb::open_existing(board_path)?;
     let board = db
         .load()?
         .ok_or_else(|| anyhow::anyhow!("{} holds no snapshot", board_path.display()))?;
@@ -195,7 +195,7 @@ pub fn snapshot(board_path: &Path, out: &Path) -> anyhow::Result<()> {
 pub fn export_blobs(board_path: &Path, blobs: &Path, out: &Path) -> anyhow::Result<()> {
     use vellum_doc::ItemKind;
 
-    let mut db = vellum_store::BoardDb::open(board_path)?;
+    let mut db = vellum_store::BoardDb::open_existing(board_path)?;
     let board = db
         .load()?
         .ok_or_else(|| anyhow::anyhow!("{} holds no snapshot", board_path.display()))?;
@@ -349,7 +349,7 @@ fn check_boards(data: &Path) -> anyhow::Result<()> {
 
 /// Open one board, recover it if it was left unclean, and report its title and item count.
 fn inspect(path: &Path) -> anyhow::Result<(String, usize)> {
-    let mut db = vellum_store::BoardDb::open(path)?;
+    let mut db = vellum_store::BoardDb::open_existing(path)?;
 
     // A `-wal` left behind by the Mac means Velm did not shut down cleanly. Recovering here
     // is right: this is a copy, the recovery path is the same one the app runs on every

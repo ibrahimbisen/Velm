@@ -179,7 +179,7 @@ pub(crate) fn handle(
         let loaded = {
             let _guard =
                 server.boards.lock().map_err(|_| anyhow::anyhow!("board lock poisoned"))?;
-            BoardDb::open(&index.path).and_then(|mut db| db.load())
+            BoardDb::open_existing(&index.path).and_then(|mut db| db.load())
         };
         match loaded {
             Ok(Some(board)) => match build(&board) {

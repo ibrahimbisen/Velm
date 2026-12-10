@@ -39,7 +39,7 @@
 
 use crate::blob::Hash;
 use crate::error::{Result, StoreError};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vellum_doc::{Board, Version};
@@ -192,11 +192,34 @@ impl BoardDb {
     /// Opening never writes, so listing a library of a hundred boards cannot disturb
     /// any of them, and a crash mark survives until an editing session clears it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_with(path.as_ref(), OpenFlags::default())
+    }
+
+    /// [`BoardDb::open`] for a board that is already there: a missing file is
+    /// [`StoreError::NoSuchBoard`], never a new, empty board.
+    ///
+    /// ⚠ **For every board a caller found rather than made.** A board can be deleted for good
+    /// (the desktop's `Library::purge`, velmd's purge route) between the moment a caller
+    /// listed it and the moment it opens it. [`BoardDb::open`] would answer that with a fresh
+    /// database at the same path, so the deleted board would come back blank. [`list_boards`]
+    /// uses this, so a listing never creates a file.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        // `open`'s own flags, less the one that creates the file.
+        Self::open_with(path, OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE)).map_err(
+            |error| match error {
+                StoreError::Sqlite(_) if !path.exists() => StoreError::NoSuchBoard(path.to_path_buf()),
+                other => other,
+            },
+        )
+    }
+
+    fn open_with(path: &Path, flags: OpenFlags) -> Result<Self> {
+        let path = path.to_path_buf();
         // Sampled before the connection exists: opening in WAL mode creates the log
         // itself, which would make every board look like it had crashed.
         let log_left_behind = write_ahead_log_present(&path);
-        let conn = Connection::open(&path)?;
+        let conn = Connection::open_with_flags(&path, flags)?;
 
         // WAL so a save is one append plus one fsync rather than a rewrite of the
         // journal; `synchronous = FULL` so a committed save survives power loss
@@ -890,7 +913,10 @@ fn now_millis() -> i64 {
 ///
 /// Files that are not readable board databases are skipped rather than failing the
 /// whole listing: one damaged board must not blank the library. A caller that needs
-/// to know why a specific file did not appear should open it with [`BoardDb::open`].
+/// to know why a specific file did not appear should open it with [`BoardDb::open_existing`].
+///
+/// Each file is opened with [`BoardDb::open_existing`], so a board deleted between the
+/// directory read and its open is left out. It is not re-created as an empty file.
 pub fn list_boards(directory: impl AsRef<Path>) -> Result<Vec<BoardIndex>> {
     let mut boards = Vec::new();
     for entry in std::fs::read_dir(directory)? {
@@ -898,7 +924,7 @@ pub fn list_boards(directory: impl AsRef<Path>) -> Result<Vec<BoardIndex>> {
         if path.extension().is_none_or(|ext| ext != BOARD_EXTENSION) {
             continue;
         }
-        if let Ok(db) = BoardDb::open(&path)
+        if let Ok(db) = BoardDb::open_existing(&path)
             && let Ok(Some(index)) = db.index()
         {
             boards.push(index);
@@ -924,6 +950,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = BoardDb::open(dir.path().join(format!("board.{BOARD_EXTENSION}"))).unwrap();
         (dir, db)
+    }
+
+    /// A board found rather than made is opened without the power to create one. A path with
+    /// no file is refused and stays a path with no file, which is what keeps a board deleted
+    /// for good from coming back, blank, when something that listed it a moment earlier opens
+    /// it.
+    #[test]
+    fn opening_an_existing_board_never_creates_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("gone.{BOARD_EXTENSION}"));
+        let refused = BoardDb::open_existing(&path).err().expect("no file, no board");
+        assert!(matches!(&refused, StoreError::NoSuchBoard(at) if at == &path), "{refused}");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "the refusal wrote a file");
+        assert!(list_boards(dir.path()).unwrap().is_empty());
+
+        // And a board that is there opens as `open` opens it.
+        let mut db = BoardDb::open(&path).unwrap();
+        let mut board = Board::new();
+        board.add(sticky("kept")).unwrap();
+        db.save(&board).unwrap();
+        db.close().unwrap();
+        let mut found = BoardDb::open_existing(&path).unwrap();
+        assert_eq!(found.load().unwrap().expect("the saved board").item_count(), 1);
+        assert_eq!(list_boards(dir.path()).unwrap().len(), 1);
     }
 
     /// Crash safety rests entirely on these two pragmas, and a typo in a pragma

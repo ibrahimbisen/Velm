@@ -320,7 +320,7 @@ fn sync_one(data: &Path, id: &str, since: &Version, delta: &[u8]) -> anyhow::Res
     let Some(path) = board_by_id(data, id) else {
         return Ok(Outcome::NoSuchBoard);
     };
-    let mut db = BoardDb::open(&path)?;
+    let mut db = BoardDb::open_existing(&path)?;
     let Some(board) = db.load()? else {
         return Ok(Outcome::Unsaved);
     };

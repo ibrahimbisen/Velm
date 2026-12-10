@@ -845,31 +845,127 @@ fn the_library_has_a_revision_and_a_stale_write_is_refused() {
     assert_eq!(sidecar.post_json("/api/v1/library", r#"{"starred":[]}"#).status, 204);
 }
 
+/// "Delete permanently" is the desktop's `Library::purge`, step for step. The board's file goes
+/// with the `-wal` and `-shm` beside it, and every filing entry for it goes too: starred,
+/// Recently deleted, its folder. Its pictures stay, as the desktop keeps them. Only a board in
+/// Recently deleted can go, and Empty takes everything that is, and nothing that is not.
 #[test]
-fn purging_takes_a_trashed_board_out_of_every_list_and_keeps_its_file() {
-    let sidecar = Sidecar::start(&scratch("purge"));
+fn deleting_permanently_removes_the_board_as_the_desktop_does() {
+    let dir = scratch("purge");
+    let boards = dir.join("boards");
+    std::fs::create_dir_all(&boards).unwrap();
+    let blobs = vellum_store::BlobStore::open(dir.join("blobs")).unwrap();
+    let picture = blobs.put(&solid_png(4, 4, RED)).unwrap().to_string();
+    let mut board = Board::new();
+    board.set_title("Gone").unwrap();
+    board.add(NewItem::new(sticky_kind("zebracorn", None), Placement::new(0.0, 0.0, 199.0, 228.0))).unwrap();
+    board
+        .add(NewItem::new(
+            ItemKind::Image { asset_id: picture.clone(), crop: None },
+            Placement::new(300.0, 0.0, 100.0, 100.0),
+        ))
+        .unwrap();
+    let mut db = BoardDb::open(boards.join("gone.vellum")).unwrap();
+    db.save(&board).unwrap();
+    db.close().unwrap();
+    // A key of the desktop's that this server does not model, which every rewrite must keep.
+    std::fs::write(boards.join("library.json"), r#"{"theme":"dark","spaces":[],"starred":[],"trashed":[]}"#)
+        .unwrap();
+
+    let sidecar = Sidecar::start(&dir);
     let keep = create(&sidecar, "Keep");
-    let gone = create(&sidecar, "Gone");
     let purge = |id: &str| sidecar.post_json(&format!("/api/v1/boards/{id}/purge"), "{}");
+    // The file in the folder this sidecar serves, named the way the desktop names it.
+    let file = sidecar.dir.join("boards").join("gone.vellum");
+    let beside = |suffix: &str| {
+        let mut path = file.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    let hits = |word: &str| sidecar.get(&format!("/api/v1/search?q={word}")).json()["results"].as_array().unwrap().len();
+    assert_eq!(hits("zebracorn"), 1, "the board's words are searchable before");
 
-    assert_eq!(purge(&gone).status, 409, "a board not in Recently deleted was purged");
-    trash(&sidecar, &[&gone]);
-    let purged = purge(&gone);
+    assert_eq!(purge("gone").status, 409, "a board not in Recently deleted was purged");
+    assert!(file.is_file(), "a refused purge touched the file");
+    // Filed three ways at once: starred, in a folder, and then deleted.
+    let filed = |id: &str| format!("{id}.vellum");
+    let filing = json!({
+        "spaces": [{ "name": "Work", "boards": [filed("gone"), filed(&keep)], "pinned": true }],
+        "starred": [filed("gone"), filed(&keep)],
+        "trashed": [{ "path": filed("gone"), "at": 1_700_000_000_u64 }],
+    });
+    assert_eq!(sidecar.post_json("/api/v1/library", &filing.to_string()).status, 204);
+
+    let purged = purge("gone");
     assert_eq!(purged.status, 200, "{}", purged.text());
-    assert!(purged.json()["boards"].as_array().unwrap().iter().all(|b| b["id"] != gone.as_str()));
-    assert!(!listed(&sidecar).contains(&gone));
-    assert_eq!(sidecar.get(&format!("/api/v1/boards/{gone}/snapshot")).status, 404);
-    assert_eq!(purge(&gone).status, 404);
-    let file = sidecar.dir.join("boards").join(format!("{gone}.vellum"));
-    assert!(file.is_file(), "RULE ZERO: a purged board's file stays on disk");
+    for path in [file.clone(), beside("-wal"), beside("-shm")] {
+        assert!(!path.exists(), "{} is still there", path.display());
+    }
+    let library = purged.json();
+    assert!(library["boards"].as_array().unwrap().iter().all(|b| b["id"] != "gone"));
+    let row = library["boards"].as_array().unwrap().iter().find(|b| b["id"] == keep.as_str()).unwrap();
+    assert_eq!((row["starred"].as_bool(), row["space"].as_str()), (Some(true), Some("Work")), "{row}");
+    let on_disk = std::fs::read_to_string(boards.join("library.json")).unwrap();
+    assert!(!on_disk.contains("gone.vellum"), "the filing still names the deleted board: {on_disk}");
+    assert!(on_disk.contains(&filed(&keep)) && on_disk.contains("\"theme\""), "{on_disk}");
+    assert_eq!(listed(&sidecar), vec![keep.clone()]);
+    assert_eq!(sidecar.get("/api/v1/boards/gone/snapshot").status, 404);
+    assert_eq!(purge("gone").status, 404);
+    assert_eq!(hits("zebracorn"), 0, "search still finds the deleted board");
+    // Its pictures stay, as the desktop's do.
+    assert_eq!(sidecar.get(&format!("/api/v1/blobs/{picture}")).body, solid_png(4, 4, RED));
+    // Nothing is hidden any more, so the name is free again and a board made under it is an
+    // ordinary, empty board.
+    assert!(!boards.join("purged.log").exists());
+    let again = create(&sidecar, "Gone");
+    assert_eq!(again, "gone");
+    assert!(listed(&sidecar).contains(&again));
+    assert_eq!(snapshot(&sidecar, &again).item_count(), 0);
 
+    // Empty: every board in Recently deleted goes, and only those.
     let other = create(&sidecar, "Other");
-    trash(&sidecar, &[&other]);
+    let third = create(&sidecar, "Third");
+    trash(&sidecar, &[&other, &third]);
     let emptied = sidecar.post_json("/api/v1/library/empty-trash", "{}");
     assert_eq!(emptied.status, 200, "{}", emptied.text());
-    let left = listed(&sidecar);
-    assert!(!left.contains(&other));
-    assert_eq!(left, vec![keep]);
+    for id in [&other, &third] {
+        assert!(!boards.join(filed(id)).exists(), "{id} is still there");
+    }
+    let mut left = listed(&sidecar);
+    left.sort();
+    let mut expected = vec![keep.clone(), again];
+    expected.sort();
+    assert_eq!(left, expected);
+    assert!(boards.join(filed(&keep)).is_file());
+}
+
+/// What an older velmd did instead: it hid a board deleted permanently and kept its file,
+/// naming it in `purged.log`. A board hidden that way stays hidden, with its file: a person
+/// deleted it, and nothing can reach it to delete it again. The log is never written again.
+#[test]
+fn a_board_an_older_velmd_hid_stays_hidden_with_its_file() {
+    let dir = scratch("purge-old");
+    let boards = dir.join("boards");
+    std::fs::create_dir_all(&boards).unwrap();
+    for (id, title) in [("hidden", "Hidden"), ("shown", "Shown")] {
+        let mut board = Board::new();
+        board.set_title(title).unwrap();
+        let mut db = BoardDb::open(boards.join(format!("{id}.vellum"))).unwrap();
+        db.save(&board).unwrap();
+        db.close().unwrap();
+    }
+    std::fs::write(boards.join("purged.log"), "hidden\n").unwrap();
+
+    let sidecar = Sidecar::start(&dir);
+    assert_eq!(listed(&sidecar), vec!["shown".to_owned()]);
+    assert_eq!(sidecar.get("/api/v1/boards/hidden/snapshot").status, 404);
+    trash(&sidecar, &["hidden", "shown"]);
+    assert_eq!(sidecar.post_json("/api/v1/boards/hidden/purge", "{}").status, 404);
+    assert_eq!(sidecar.post_json("/api/v1/library/empty-trash", "{}").status, 200);
+    assert!(listed(&sidecar).is_empty());
+    assert!(!boards.join("shown.vellum").exists());
+    assert!(boards.join("hidden.vellum").is_file(), "a board an older build hid was removed");
+    assert_eq!(std::fs::read_to_string(boards.join("purged.log")).unwrap(), "hidden\n");
 }
 
 #[test]
@@ -1122,9 +1218,8 @@ fn answer(mut stream: TcpStream, tell: &Sender<()>) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
-    // Absolute picture addresses, as OpenGraph asks for. (A root-relative one would resolve to
-    // `https://` and the default port — `vellum_link::meta::absolute`'s rule, the desktop's too
-    // — which is right for the web and wrong for a test server on a loopback port.)
+    // Absolute picture addresses on `/article`, as OpenGraph asks for; relative ones on the page
+    // `/moved` redirects to, which resolve on this server's own scheme and port.
     let site = format!("http://127.0.0.1:{}", stream.local_addr().unwrap().port());
     let page = |title: &str| {
         format!(
@@ -1136,8 +1231,23 @@ fn answer(mut stream: TcpStream, tell: &Sender<()>) {
         )
         .into_bytes()
     };
+    let mut location = String::new();
     let (status, kind, body) = match path.as_str() {
         "/article" => ("200 OK", "text/html; charset=utf-8", page("A test article")),
+        "/moved" => {
+            location = "Location: /blog/post/\r\n".to_owned();
+            ("301 Moved Permanently", "text/plain", Vec::new())
+        }
+        // No `<link rel="icon">`, so the icon is the site's `/favicon.ico`.
+        "/blog/post/" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><head><title>Landed</title>\
+              <meta property=\"og:image\" content=\"cover.png\"></head><body>text</body></html>"
+                .to_vec(),
+        ),
+        "/blog/post/cover.png" => ("200 OK", "image/png", PREVIEW.to_vec()),
+        "/favicon.ico" => ("200 OK", "image/png", ICON.to_vec()),
         "/slow" => {
             let _ = tell.send(());
             thread::sleep(Duration::from_millis(1500));
@@ -1148,7 +1258,7 @@ fn answer(mut stream: TcpStream, tell: &Sender<()>) {
         _ => ("404 Not Found", "text/plain", b"no".to_vec()),
     };
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{location}Content-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -1180,6 +1290,21 @@ fn a_link_card_is_filled_from_the_page_and_its_pictures_are_stored() {
     let lean = sidecar.get(&format!("/api/v1/link-preview?url={}", encoded(&url))).json();
     assert!(lean["thumbnail"].is_null());
     assert_eq!(lean["favicon"], favicon);
+
+    // Relative addresses on a page that redirected: its pictures are where it landed, on its
+    // own scheme and port. They used to be asked for at `https://127.0.0.1/…`.
+    let moved = format!("http://127.0.0.1:{}/moved", site.port);
+    let card = sidecar.get(&format!("/api/v1/link-preview?url={}&image=1", encoded(&moved))).json();
+    assert_eq!(card["url"], moved.as_str());
+    assert_eq!(card["title"], "Landed");
+    let thumbnail = card["thumbnail"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no relative preview image: {card}\n{}", sidecar.running.log()));
+    assert_eq!(sidecar.get(&format!("/api/v1/blobs/{thumbnail}")).body, PREVIEW);
+    let icon = card["favicon"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no fallback icon: {card}\n{}", sidecar.running.log()));
+    assert_eq!(sidecar.get(&format!("/api/v1/blobs/{icon}")).body, ICON);
 
     // A page that is not there still answers, as the offline card.
     let missing = format!("http://127.0.0.1:{}/gone", site.port);

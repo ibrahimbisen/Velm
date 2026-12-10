@@ -32,6 +32,11 @@ pub enum StoreError {
     )]
     UnsupportedSchema { found: i64, supported: i64 },
 
+    /// [`crate::BoardDb::open_existing`] found no file: the board was never there, or it has
+    /// been deleted for good.
+    #[error("there is no board at {}", .0.display())]
+    NoSuchBoard(std::path::PathBuf),
+
     #[error(transparent)]
     Document(#[from] vellum_doc::DocError),
 

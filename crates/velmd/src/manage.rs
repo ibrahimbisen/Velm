@@ -153,7 +153,7 @@ fn duplicate_one(data: &Path, id: &str) -> anyhow::Result<Outcome> {
     let Some(source) = board_by_id(data, id) else {
         return Ok(Outcome::NoSuchBoard);
     };
-    let mut db = BoardDb::open(&source)?;
+    let mut db = BoardDb::open_existing(&source)?;
     let Some(board) = db.load()? else {
         return Ok(Outcome::Unsaved);
     };
@@ -455,7 +455,7 @@ fn set_board_title(data: &Path, id: &str, title: &str) -> anyhow::Result<Outcome
     let Some(path) = board_by_id(data, id) else {
         return Ok(Outcome::NoSuchBoard);
     };
-    let mut db = BoardDb::open(&path)?;
+    let mut db = BoardDb::open_existing(&path)?;
     let Some(mut board) = db.load()? else {
         return Ok(Outcome::Unsaved);
     };

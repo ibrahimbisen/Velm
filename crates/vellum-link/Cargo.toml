@@ -27,3 +27,9 @@ ureq = { workspace = true, optional = true }
 # before any request finishes.
 default = ["net"]
 net = ["dep:ureq"]
+
+# The probe fetches real pages, so it is only built where fetching is: without this, a build of
+# the tab's side of the crate (`--no-default-features --all-targets`) fails on the example.
+[[example]]
+name = "probe"
+required-features = ["net"]

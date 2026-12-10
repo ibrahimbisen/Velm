@@ -1447,7 +1447,7 @@ fn snapshot(server: &Server, id: &str, stream: &TcpStream) -> anyhow::Result<()>
         let Some(path) = board_by_id(&server.config.data, id) else {
             return respond(stream, 404, "text/plain", b"no such board\n", origin);
         };
-        let mut db = BoardDb::open(&path)?;
+        let mut db = BoardDb::open_existing(&path)?;
         let Some(board) = db.load()? else {
             return respond(stream, 404, "text/plain", b"that board holds no snapshot\n", origin);
         };

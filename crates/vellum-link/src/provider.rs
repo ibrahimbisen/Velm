@@ -194,12 +194,19 @@ fn capitalise(label: &str) -> String {
 
 /// Where to look for a site's icon, absent a `<link rel="icon">` in its HTML.
 ///
-/// `/favicon.ico` at the host's root, which every browser tries and almost every site
-/// answers. Deliberately **not** a third-party favicon service: those work better and would
-/// mean telling someone else's server every domain on the user's board.
+/// `/favicon.ico` at the root of the page's own origin, which every browser tries and almost
+/// every site answers. That means the page's scheme, host and port, so an `http://` page on
+/// port 8080 is asked there, and `www.example.com` is asked at `www.`. It used to be
+/// `https://` + [`host_of`], which drops the port and `www.`. An address with no scheme
+/// (`example.com/x`) is taken as https. Deliberately **not** a third-party favicon service:
+/// those work better and would mean telling someone else's server every domain on the
+/// user's board.
 pub fn favicon_url(url: &str) -> Option<String> {
-    let host = host_of(url)?;
-    Some(format!("https://{host}/favicon.ico"))
+    // The same addresses as ever are refused: a `mailto:`, a bare word, another scheme.
+    host_of(url)?;
+    let url = url.trim();
+    let page = if url.contains("://") { url.to_owned() } else { format!("https://{url}") };
+    crate::meta::absolute("/favicon.ico", &page)
 }
 
 /// Whether a card's address is a page whose subject is a **video**.
@@ -308,12 +315,23 @@ mod tests {
         assert_eq!(provider_for("no-host-at-all"), None);
     }
 
+    /// At the root of the page's own origin: its scheme, its host as written (`www.` and
+    /// all) and its port. A browser asks there, and `www.` is not always the same site.
     #[test]
     fn the_favicon_is_looked_for_on_the_site_itself() {
-        assert_eq!(
-            favicon_url("https://www.aliexpress.us/item/1.html").as_deref(),
-            Some("https://aliexpress.us/favicon.ico")
-        );
-        assert_eq!(favicon_url("not a url"), None);
+        let cases = [
+            ("https://www.aliexpress.us/item/1.html", "https://www.aliexpress.us/favicon.ico"),
+            ("http://intranet.example.com/wiki/Page", "http://intranet.example.com/favicon.ico"),
+            ("http://EXAMPLE.com:8080/x", "http://example.com:8080/favicon.ico"),
+            ("https://example.com:443/x", "https://example.com/favicon.ico"),
+            ("https://user:pw@git.example.org/repo", "https://git.example.org/favicon.ico"),
+            ("example.com/no-scheme", "https://example.com/favicon.ico"),
+        ];
+        for (page, icon) in cases {
+            assert_eq!(favicon_url(page).as_deref(), Some(icon), "{page}");
+        }
+        for refused in ["not a url", "mailto:someone@example.com", "ftp://example.com/x", ""] {
+            assert_eq!(favicon_url(refused), None, "{refused}");
+        }
     }
 }

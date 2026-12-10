@@ -25,11 +25,13 @@
 //!
 //! The desktop and the tab draw their PNG with the canvas renderer, through wgpu, and this
 //! server must never link one (`Cargo.toml`). So its PNG is **the SVG above, rasterised on the
-//! CPU** by resvg, over the board's own ground: the board's chosen colour, or the light
-//! palette's canvas, which is what the desktop clears its own export to. What that does not
-//! draw, said rather than left to be found: the board's dot or line pattern (the canvas
-//! painter's, sized for a screen), and a picture in a format resvg cannot decode — PNG, JPEG,
-//! GIF and WebP are drawn, which is every picture the desktop's own paste produces.
+//! CPU** by resvg, over the board's own ground: the board's chosen colour where it has one —
+//! as the desktop's — and otherwise the light palette's canvas. (The desktop clears to the
+//! canvas of whichever palette its window is showing; a server has no window, so it takes the
+//! light one.) What that does not draw, said rather than left to be found: the board's dot or
+//! line pattern (the canvas painter's, sized for a screen), and a picture in a format resvg
+//! cannot decode — PNG, JPEG, GIF and WebP are drawn, which is every picture the desktop's own
+//! paste produces.
 //!
 //! The scale is board units to pixels, 0.25 to 4, default 2. The size is then held to the
 //! desktop's own caps (`vellum-app`'s `capture.rs`, which the tab keeps too): no side past
@@ -482,7 +484,7 @@ pub(crate) fn handle(server: &Server, id: &str, query: &str, stream: &TcpStream)
         let Some(path) = board_by_id(&server.config.data, id) else {
             return respond(stream, 404, "text/plain", b"no such board\n", origin);
         };
-        let Some(board) = BoardDb::open(&path)?.load()? else {
+        let Some(board) = BoardDb::open_existing(&path)?.load()? else {
             return respond(stream, 404, "text/plain", b"that board holds no snapshot\n", origin);
         };
         board

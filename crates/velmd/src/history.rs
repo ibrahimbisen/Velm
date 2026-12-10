@@ -80,7 +80,7 @@ pub(crate) fn list(server: &Server, id: &str, stream: &TcpStream) -> anyhow::Res
         let Some(path) = board_by_id(&server.config.data, id) else {
             return respond(stream, 404, "text/plain", b"no such board\n", origin);
         };
-        BoardDb::open(&path)?.restore_points()?
+        BoardDb::open_existing(&path)?.restore_points()?
     };
     let rows: Vec<String> = points
         .iter()
@@ -121,7 +121,7 @@ pub(crate) fn read(
         let Some(path) = board_by_id(&server.config.data, id) else {
             return respond(stream, 404, "text/plain", b"no such board\n", origin);
         };
-        let Some(board) = BoardDb::open(&path)?.read_restore_point(point)? else {
+        let Some(board) = BoardDb::open_existing(&path)?.read_restore_point(point)? else {
             return respond(stream, 404, "text/plain", b"no such restore point\n", origin);
         };
         board.to_bytes()?
@@ -169,7 +169,7 @@ pub(crate) fn create(
         let Some(path) = board_by_id(&server.config.data, id) else {
             return respond(stream, 404, "text/plain", b"no such board\n", origin);
         };
-        let mut db = BoardDb::open(&path)?;
+        let mut db = BoardDb::open_existing(&path)?;
         let Some(board) = db.load()? else {
             return respond(stream, 404, "text/plain", b"that board holds no snapshot\n", origin);
         };

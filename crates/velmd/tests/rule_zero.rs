@@ -12,6 +12,17 @@
 //! So the promise is a test. It reads this crate's own source and fails on any call that
 //! could remove or displace a file.
 //!
+//! # The one exception, and it is an address
+//!
+//! "Delete permanently" in Recently deleted removes the board, as the desktop's
+//! `Library::purge` does (the manager's decision: the tab behaves as the app). velmd used to
+//! hide such a board and keep its file. That removal lives in `library_api::remove_board`,
+//! and it is permitted **there and nowhere else**: in [`PURGE_FILE`], inside
+//! [`PURGE_FUNCTION`], on a line carrying [`PURGE_NOTE`] (or under one), only `remove_file`,
+//! and exactly [`PURGE_SITES`] times. A copy of the note in another file, a removal anywhere
+//! else in that file, a third removal in that function, or any other call there fails this
+//! test. So does the exception going unused, so it cannot outlive the code it was made for.
+//!
 //! **The removal scan has no exemption for test code**, which is why `manifest.rs`'s scratch
 //! helper builds a fresh directory per run rather than clearing one. An exemption is a hole,
 //! and a hole in this particular rule is how an irreplaceable board goes missing.
@@ -74,6 +85,31 @@ const TRUNCATING: [&str; 5] = [
     "OpenOptions",
 ];
 
+/// Where the one permitted removal is: see the module header.
+const PURGE_FILE: &str = "src/library_api.rs";
+const PURGE_FUNCTION: &str = "fn remove_board(";
+const PURGE_NOTE: &str = "RULE ZERO (purge):";
+/// The board's `.vellum`, then its `-wal` and `-shm` in one loop.
+const PURGE_SITES: usize = 2;
+
+/// Whether the hit of `needle` on line `index` of `file` (relative to the crate) is the
+/// permitted removal. One function, so the A/B below exercises this logic and not a copy of it.
+fn permitted(file: &Path, lines: &[&str], index: usize, needle: &str) -> bool {
+    if file != Path::new(PURGE_FILE) || needle != "remove_file" {
+        return false;
+    }
+    // Inside the function: after its `fn` line and before the `}` that closes it at the left
+    // margin.
+    let Some(start) = lines.iter().position(|line| line.contains(PURGE_FUNCTION)) else {
+        return false;
+    };
+    let end = lines[start..].iter().position(|line| *line == "}").map_or(start, |at| start + at);
+    if index <= start || index >= end {
+        return false;
+    }
+    lines[index].contains(PURGE_NOTE) || lines[..index].iter().rev().take_while(|line| line.trim_start().starts_with("//")).any(|line| line.contains(PURGE_NOTE))
+}
+
 /// The code on a line, with a trailing comment removed.
 ///
 /// ⚠ **A mention in prose is not a call — but only strip a comment that starts one.** This
@@ -117,8 +153,11 @@ fn velmd_contains_no_code_that_can_remove_a_file() {
     assert!(!files.is_empty(), "found no source to scan — the test is not testing anything");
 
     let mut offences = Vec::new();
+    let mut purge_sites = 0;
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let relative = file.strip_prefix(root).unwrap_or(file);
         for (number, line) in text.lines().enumerate() {
             // This file names the calls in order to forbid them.
             if file.file_name().is_some_and(|n| n == "rule_zero.rs") {
@@ -132,6 +171,10 @@ fn velmd_contains_no_code_that_can_remove_a_file() {
             let code = code_of(line);
             for needle in FORBIDDEN {
                 if code.contains(needle) {
+                    if permitted(relative, &lines, number, needle) {
+                        purge_sites += 1;
+                        continue;
+                    }
                     offences.push(format!(
                         "{}:{}: {}",
                         file.strip_prefix(root).unwrap_or(file).display(),
@@ -146,9 +189,16 @@ fn velmd_contains_no_code_that_can_remove_a_file() {
     assert!(
         offences.is_empty(),
         "velmd must never remove or move a file — RULE ZERO. Found:\n  {}\n\n\
-         If a board genuinely has to be removed, that belongs in the desktop app's \
-         `Library::purge`, which is reachable from Recently deleted alone and is confirmed.",
+         The one removal velmd makes is a board deleted permanently from Recently deleted, in \
+         `library_api::remove_board`, as the desktop's `Library::purge` makes it. Nothing else \
+         may remove a file.",
         offences.join("\n  ")
+    );
+    assert_eq!(
+        purge_sites, PURGE_SITES,
+        "the permitted removal in {PURGE_FILE}'s `{PURGE_FUNCTION}` changed. It is the board's \
+         file and its two SQLite sidecars, and nothing else: if that is no longer the code, the \
+         exception in this test has to be reconsidered, not widened"
     );
 }
 
@@ -180,6 +230,35 @@ fn the_scan_would_actually_catch_something() {
         !matches(r#"    let doc = "see https://x for why";"#),
         "a line that only mentions a URL must not be an offence"
     );
+
+    // And the one exception is exactly as wide as it says. A function shaped like the real one,
+    // then each way it must not stretch.
+    let source = [
+        "fn before() {",
+        "    // RULE ZERO (purge): not inside remove_board",
+        "    std::fs::remove_file(path)?;",
+        "}",
+        "fn remove_board(data: &Path, path: &Path) -> std::io::Result<()> {",
+        "    // RULE ZERO (purge): the board",
+        "    std::fs::remove_file(path)?;",
+        "    std::fs::remove_file(other)?;",
+        "    // RULE ZERO (purge): a directory is not a board",
+        "    std::fs::remove_dir_all(path)?;",
+        "    let _ = std::fs::remove_file(path); // RULE ZERO (purge): on the line itself",
+        "}",
+        "fn after() {",
+        "    // RULE ZERO (purge): after it",
+        "    std::fs::remove_file(path)?;",
+        "}",
+    ];
+    let here = Path::new(PURGE_FILE);
+    assert!(permitted(here, &source, 6, "remove_file"), "the real shape is not recognised");
+    assert!(permitted(here, &source, 10, "remove_file"), "a note on the line itself is not seen");
+    assert!(!permitted(here, &source, 2, "remove_file"), "a removal before the function passed");
+    assert!(!permitted(here, &source, 14, "remove_file"), "a removal after the function passed");
+    assert!(!permitted(here, &source, 7, "remove_file"), "a removal without its own note passed");
+    assert!(!permitted(here, &source, 9, "remove_dir_all"), "a directory removal passed");
+    assert!(!permitted(Path::new("src/serve.rs"), &source, 6, "remove_file"), "another file passed");
 }
 
 /// Every `fn` in a `mod tests` carries `#[test]`.

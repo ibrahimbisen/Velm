@@ -867,6 +867,8 @@ struct Record {
 const KIND_ACCOUNT: &str = "account";
 const KIND_ACCOUNT_REMOVED: &str = "account-removed";
 const KIND_BOARD: &str = "board";
+/// A board deleted for good. Its ownership and its shares go with it: see [`Accounts::forget`].
+const KIND_BOARD_DELETED: &str = "board-deleted";
 const KIND_INVITE: &str = "invite";
 const KIND_INVITE_REVOKED: &str = "invite-revoked";
 
@@ -1049,6 +1051,9 @@ impl Accounts {
                     record.board,
                     Ownership { owner: record.owner, shared: record.shared },
                 );
+            }
+            KIND_BOARD_DELETED => {
+                self.boards.remove(&record.board);
             }
             KIND_INVITE => {
                 if record.code.is_empty() {
@@ -2177,6 +2182,55 @@ impl Accounts {
             Ownership { owner: owner.to_owned(), shared: Vec::new() },
         );
         Ok(())
+    }
+
+    /// Forget a board that has been deleted for good: who owned it and who it was shared with.
+    ///
+    /// ⚠ **A board's id is its file stem, and a stem is free again once the file is gone**:
+    /// the next board given the same name gets it. Without this, that board would start out
+    /// owned by the deleted one's owner and shared with everybody the deleted one was. That is
+    /// no problem for a board made through an account, which [`Self::claim`]s it afresh, but it
+    /// is for one made with the token or dropped in by `velmd import`, which claims nothing. A
+    /// board with no record is left alone: there is nothing to forget, and the log does not
+    /// grow.
+    fn forget(&mut self, board: &str) -> std::io::Result<()> {
+        if !self.boards.contains_key(board) {
+            return Ok(());
+        }
+        let record = Record {
+            v: VERSION,
+            kind: KIND_BOARD_DELETED.to_owned(),
+            board: board.to_owned(),
+            at: now_seconds(),
+            ..Record::default()
+        };
+        self.append(&record)?;
+        self.boards.remove(board);
+        Ok(())
+    }
+}
+
+/// [`Accounts::forget`], for the boards `library_api`'s purge has just deleted.
+///
+/// ⚠ Takes the accounts lock: never call it while holding `Server::boards` or the records
+/// lock. A record that cannot be written is logged: the board is gone either way, and what is
+/// at stake is only a later board under the same id inheriting its sharing.
+pub fn forget_boards(server: &Server, boards: &[String]) {
+    if boards.is_empty() {
+        return;
+    }
+    let Ok(mut accounts) = server.accounts.lock() else {
+        elog!("velmd: the accounts lock is poisoned; deleted boards keep their sharing records");
+        return;
+    };
+    for board in boards {
+        if let Err(error) = accounts.forget(board) {
+            elog!(
+                "velmd: {} was deleted, but its sharing record could not be released ({error}); \
+                 a board made later under the same id would inherit it",
+                printable(board)
+            );
+        }
     }
 }
 
@@ -4356,6 +4410,41 @@ mod tests {
         let reopened = Accounts::open(&data);
         assert_eq!(reopened.owner_of("sams-plans"), Some("sam"));
         assert_eq!(reopened.owner_of("never-recorded"), Some("owner"));
+    }
+
+    /// A board deleted for good takes its owner and its shares with it, across a restart, so a
+    /// board made later under the same id starts as any new board does. A board with no record
+    /// writes nothing.
+    #[test]
+    fn a_deleted_board_takes_its_sharing_with_it() {
+        let data = scratch("forget-board");
+        let mut store = Accounts::open(&data);
+        let owner = found(&mut store, "owner", "a-long-enough-passphrase");
+        add(&mut store, "sam", "another-long-passphrase", false, Some(&owner));
+        add(&mut store, "jo", "a-third-long-passphrase", false, Some(&owner));
+        let shared = Record {
+            v: VERSION,
+            kind: KIND_BOARD.to_owned(),
+            board: "plans".to_owned(),
+            owner: "sam".to_owned(),
+            shared: vec!["jo".to_owned()],
+            at: now_seconds(),
+            ..Record::default()
+        };
+        store.append(&shared).unwrap();
+        let mut store = Accounts::open(&data);
+        assert_eq!(store.owner_of("plans"), Some("sam"));
+        assert_eq!(store.boards["plans"].shared, vec!["jo".to_owned()]);
+
+        let before = std::fs::read_to_string(&store.log).unwrap();
+        store.forget("never-recorded").unwrap();
+        assert_eq!(std::fs::read_to_string(&store.log).unwrap(), before, "forgetting nothing wrote");
+
+        store.forget("plans").unwrap();
+        assert!(!store.boards.contains_key("plans"));
+        let reopened = Accounts::open(&data);
+        assert!(!reopened.boards.contains_key("plans"), "the record came back on a restart");
+        assert_eq!(reopened.owner_of("plans"), Some("owner"), "not the founder's, as a new board is");
     }
 
     // ----- secrets ---------------------------------------------------------------------------

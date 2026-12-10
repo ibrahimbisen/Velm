@@ -57,19 +57,29 @@
 //! board's identity in this API **is** its file stem everywhere else too, and because the
 //! filing is decoration on a list nobody can edit through this route.
 //!
-//! # 🛑 RULE ZERO — two files are written and neither is a board
+//! # 🛑 RULE ZERO — one file is written, and one kind of file is removed
 //!
-//! ⚠ **This module used to write nothing at all.** [`receive`] changed that, and the header
-//! it replaced said so in the strongest terms — so the difference is spelled out here rather
-//! than left for a reader who remembers the old sentence.
+//! ⚠ **This module used to write nothing at all, and then to remove nothing.** [`receive`]
+//! changed the first and [`purge`] the second. The header each replaced said so in the
+//! strongest terms, so the differences are spelled out here rather than left for a reader
+//! who remembers the old sentences.
 //!
-//! What [`receive`] and [`file_beside`] write is `library.json` in the data directory, with a
-//! `RULE ZERO:` acknowledgement on each `fs::write` that does it. [`purge`] and
-//! [`empty_trash`] **append** board ids to `purged.log` beside it (opened with `append(true)`,
-//! never truncated); a board named there is hidden from every route for good, and its file is
-//! kept — see [`purge`]. No `.vellum`, no `-wal`, no `-shm` and no blob is opened, moved,
-//! truncated or removed anywhere in this module. Every destination is `--data` joined to a
-//! constant, so no part of it comes from a request and a board can never be the target.
+//! What [`receive`], [`file_beside`] and [`purge`] write is `library.json` in the data
+//! directory, with a `RULE ZERO:` acknowledgement on each `fs::write` that does it. Every
+//! destination is `--data` joined to a constant, so no part of it comes from a request and a
+//! board can never be the target.
+//!
+//! [`purge`] and [`empty_trash`] are "Delete permanently" and "Empty" in Recently deleted. They
+//! remove the board's `.vellum` and the `-wal`/`-shm` SQLite keeps beside it, which is what the
+//! desktop's `Library::purge` does, step for step (the manager's decision: the tab's Delete
+//! permanently behaves as the app's). That happens in [`remove_board`] and nowhere else in
+//! velmd, and `tests/rule_zero.rs` holds the crate to that address. A board can only be
+//! removed there if a person asked for exactly that, from Recently deleted, and it is in
+//! Recently deleted. No blob is ever removed: the desktop keeps a deleted board's pictures too.
+//!
+//! `purged.log` is what an older velmd wrote instead: a list of boards hidden for good with
+//! their files kept. It is still read, and still hides what it names (see [`purged`]). Nothing
+//! appends to it any more.
 //!
 //! The filing is still not this server's to own — the Mac is the authority and this is a
 //! copy. That is what makes the worst case survivable: a filing lost here is one the desktop
@@ -187,7 +197,12 @@ pub(crate) fn revision_of(bytes: Option<&[u8]>) -> String {
     blake3::hash(bytes.unwrap_or_default()).to_hex()[..32].to_owned()
 }
 
-/// The boards deleted for good, by id.
+/// The boards an older velmd deleted "for good" by hiding them, by id.
+///
+/// Those builds kept the file of a board deleted permanently and listed it here instead.
+/// This one removes the file as the desktop does (see [`purge`]) and appends nothing. The
+/// list is still read, so a board hidden that way stays hidden: its file is still there, and
+/// a person deleted it.
 ///
 /// ⚠ **Its own append-only file, not a key in `library.json`, and the reason is torn reads.**
 /// The filing is rewritten whole on every change — RULE ZERO forbids the rename that would make
@@ -709,24 +724,28 @@ pub(crate) fn is_empty_trash(path: &str) -> bool {
 /// What a request to delete for good found.
 #[derive(Debug, PartialEq, Eq)]
 enum Purge {
-    Done,
+    /// These boards are gone, file and all. Empty for an empty Recently deleted.
+    Done(Vec<String>),
     NotInTrash,
     NoSuchBoard,
+    /// The board's file could not be removed. It is still there, still in Recently deleted.
+    Kept,
 }
 
-/// `POST /api/v1/boards/{id}/purge` — delete a board in Recently deleted for good.
+/// `POST /api/v1/boards/{id}/purge`: "Delete permanently", for a board in Recently deleted.
 ///
-/// # 🛑 RULE ZERO: "for good" means hidden, never removed
+/// # 🛑 RULE ZERO: the desktop's purge, and only that
 ///
-/// The desktop's `Library::purge` removes the file. velmd cannot: it removes no file and moves
-/// none, and `tests/rule_zero.rs` holds it to that. So this records the board's id in
-/// [`PURGED_FILE`], and from then on every route behaves as though the board does not exist —
-/// it leaves every list, the library, search, and `serve::board_by_id`, so it cannot be opened,
-/// synced, renamed or copied again. The `.vellum` file stays where it is, byte for byte; taking
-/// it off the disk is for a person, by hand, outside Velm.
+/// The board's `.vellum` is removed, then the `-wal` and `-shm` SQLite keeps beside it, and
+/// then the board leaves the filing: starred, Recently deleted and every folder. That is
+/// `Library::purge` in `vellum-app`, step for step. Its pictures stay in the blob store, as
+/// the desktop's do: a picture can be on other boards, and nothing counts them.
 ///
 /// Only a board already in Recently deleted can be purged (409 otherwise), the same rule the
-/// desktop's purge has. The answer is the library as `GET` gives it now.
+/// desktop's purge has. The person asking is expected to have confirmed it (the desktop puts
+/// up its own dialog). A file that will not go is 500, and then nothing else changes: the
+/// board is still listed, still in Recently deleted, and can be asked for again. The answer
+/// is the library as `GET` gives it now.
 pub(crate) fn purge(
     server: &Server,
     id: &str,
@@ -752,7 +771,15 @@ pub(crate) fn purge(
             b"only a board in Recently deleted can be deleted permanently\n",
             origin,
         ),
-        Purge::Done => {
+        Purge::Kept => respond(
+            stream,
+            500,
+            "text/plain",
+            b"the board's file could not be deleted; it is still in Recently deleted\n",
+            origin,
+        ),
+        Purge::Done(removed) => {
+            crate::accounts::forget_boards(server, &removed);
             let (body, revision) = answer(server, caller)?;
             let etag = [format!("ETag: \"{revision}\"")];
             respond_with(stream, 200, "application/json", body.as_bytes(), origin, &etag)
@@ -760,7 +787,11 @@ pub(crate) fn purge(
     }
 }
 
-/// `POST /api/v1/library/empty-trash` — [`purge`], for everything in Recently deleted.
+/// `POST /api/v1/library/empty-trash`: [`purge`], for everything in Recently deleted.
+///
+/// As the desktop's Empty does, a board whose file will not go is logged and stays in
+/// Recently deleted, and the rest are still removed. The answer is the library, so what is
+/// left in Recently deleted is in it.
 pub(crate) fn empty_trash(
     server: &Server,
     caller: Option<&crate::accounts::Caller>,
@@ -776,72 +807,167 @@ pub(crate) fn empty_trash(
             origin,
         );
     }
-    purge_these(server, None)?;
+    if let Purge::Done(removed) = purge_these(server, None)? {
+        crate::accounts::forget_boards(server, &removed);
+    }
     let (body, revision) = answer(server, caller)?;
     let etag = [format!("ETag: \"{revision}\"")];
     respond_with(stream, 200, "application/json", body.as_bytes(), origin, &etag)
 }
 
-/// Records `only`, or every board in Recently deleted when `only` is `None`, as purged.
+/// Removes `only`, or every board in Recently deleted when `only` is `None`, and unfiles
+/// what was removed.
 ///
 /// Under the records lock for the whole decision, so the trash it checks is the trash it
-/// purges from; the board lock is taken inside it for the existence check, in the one order
-/// both are ever nested in.
+/// removes from. The board lock is taken inside it, in the one order both are ever nested in,
+/// and held from the existence check through the removal: no request can open a board
+/// between the two. A request that listed the board a moment earlier opens it with
+/// `BoardDb::open_existing`, which cannot bring it back as an empty file.
 fn purge_these(server: &Server, only: Option<&str>) -> anyhow::Result<Purge> {
     let data = &server.config.data;
     let _records = server.records.lock().map_err(|_| anyhow::anyhow!("records lock poisoned"))?;
     let filing = read_filing(data);
     let trashed: BTreeSet<&str> =
         filing.trashed.iter().filter_map(|entry| stem_of(&entry.path)).collect();
-    let already = purged(data);
-    let wanted: Vec<String> = {
+    // Hidden by an older velmd: not listed, so not here to remove either.
+    let hidden = purged(data);
+    let removed = {
         let _boards = server.boards.lock().map_err(|_| anyhow::anyhow!("board lock poisoned"))?;
-        let live: BTreeSet<String> = list_boards(data)
+        let live: BTreeMap<String, PathBuf> = list_boards(data)
             .unwrap_or_default()
-            .iter()
-            .filter_map(|index| stem_of(&index.path).map(str::to_owned))
-            .filter(|id| !already.contains(id))
+            .into_iter()
+            .filter_map(|index| {
+                let id = stem_of(&index.path)?.to_owned();
+                (!hidden.contains(&id)).then_some((id, index.path))
+            })
             .collect();
-        match only {
+        let wanted: Vec<(&str, &Path)> = match only {
             Some(id) => {
-                if !live.contains(id) {
-                    return Ok(Purge::NoSuchBoard);
-                }
+                let Some(path) = live.get(id) else { return Ok(Purge::NoSuchBoard) };
                 if !trashed.contains(id) {
                     return Ok(Purge::NotInTrash);
                 }
-                vec![id.to_owned()]
+                vec![(id, path.as_path())]
             }
-            None => {
-                trashed.iter().filter(|id| live.contains(**id)).map(|id| (*id).to_owned()).collect()
+            None => live
+                .iter()
+                .filter(|(id, _)| trashed.contains(id.as_str()))
+                .map(|(id, path)| (id.as_str(), path.as_path()))
+                .collect(),
+        };
+        let mut removed = Vec::new();
+        for (id, path) in wanted {
+            match remove_board(data, path) {
+                Ok(()) => {
+                    elog!("velmd: {} was deleted permanently", printable(id));
+                    removed.push(id.to_owned());
+                }
+                Err(error) => {
+                    elog!(
+                        "velmd: deleting {} permanently failed, and it stays in Recently deleted: {error}",
+                        printable(id)
+                    );
+                    if only.is_some() {
+                        return Ok(Purge::Kept);
+                    }
+                }
             }
         }
+        removed
     };
-    if wanted.is_empty() {
-        return Ok(Purge::Done);
+    if !removed.is_empty()
+        && let Err(error) = unfile(data, &removed)
+    {
+        // The boards are gone either way. An entry left naming one is a stale entry, and every
+        // read drops those by stem (this module's header), as the desktop's rescan does.
+        elog!("velmd: the filing still names a board deleted permanently ({error})");
     }
-    let mut lines = String::new();
-    for id in &wanted {
-        // A stem cannot hold a newline today; checked anyway, because a line break inside an
-        // id would split one record into two and hide a board nobody asked to hide.
-        if id.contains(['\n', '\r']) {
-            anyhow::bail!("a board id with a line break cannot be recorded as deleted");
+    Ok(Purge::Done(removed))
+}
+
+/// Removes a board's file and the two SQLite keeps beside it: `Library::purge`'s removal, in
+/// the same order.
+///
+/// # 🛑 RULE ZERO: the one function in velmd that removes a file
+///
+/// `tests/rule_zero.rs` allows a removal in this function and nowhere else in the crate, and
+/// only as many as are here. Its caller has established that a person asked for this board to
+/// be deleted permanently and that it is in Recently deleted. This checks again, here, that
+/// `path` is a `.vellum` directly in the data directory, so a mistake upstream cannot point it
+/// anywhere else. The `-wal` and `-shm` go for the desktop's reason: left behind, they would
+/// make the next board created at this path inherit writes that belonged to this one. Their
+/// failure is logged rather than returned, as the desktop ignores it, because the board itself
+/// is already gone by then.
+fn remove_board(data: &Path, path: &Path) -> std::io::Result<()> {
+    let is_board = path.extension().is_some_and(|ext| ext == vellum_store::BOARD_EXTENSION);
+    if !is_board || path.parent() != Some(data) {
+        return Err(std::io::Error::other(format!(
+            "{} is not a board in the data directory",
+            path.display()
+        )));
+    }
+    // RULE ZERO (purge): the board a person deleted permanently from Recently deleted, checked
+    // above to be a `.vellum` in the data directory.
+    std::fs::remove_file(path)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut beside = path.as_os_str().to_owned();
+        beside.push(suffix);
+        // RULE ZERO (purge): that board's own SQLite log and shared memory, named from it.
+        match std::fs::remove_file(PathBuf::from(beside)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => elog!("velmd: a deleted board's {suffix} file stays ({error})"),
         }
-        lines.push_str(id);
-        lines.push('\n');
     }
-    let log = data.join(PURGED_FILE);
-    // RULE ZERO: opened for appending, never truncated — `append(true)` with no
-    // `truncate`, so every byte already in the file stays. The path is the boards folder
-    // joined to a constant, so no part of it comes from a request and a board can never be
-    // the target. One `write_all` of whole lines, so a reader sees all of them or a prefix.
-    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(&log)?;
-    std::io::Write::write_all(&mut file, lines.as_bytes())?;
-    file.sync_all()?;
-    for id in &wanted {
-        elog!("velmd: {} was deleted permanently (hidden; its file is kept)", printable(id));
+    Ok(())
+}
+
+/// Takes boards that are gone out of the filing: starred, Recently deleted and every folder,
+/// as `Library::purge` does.
+///
+/// A read-modify-write of `library.json` through `serde_json::Value`, so every key this server
+/// does not model survives, under the records lock its caller holds. Entries are matched by
+/// stem, as every read here matches them. No filing, or one that will not parse, is left as it
+/// is: its entries for these boards are stale ones every read already drops.
+fn unfile(data: &Path, ids: &[String]) -> anyhow::Result<()> {
+    let Some(existing) = filing_bytes(data) else { return Ok(()) };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&existing) else {
+        return Ok(());
+    };
+    let gone = |entry: &serde_json::Value| {
+        entry.as_str().and_then(|path| stem_of(Path::new(path))).is_some_and(|stem| {
+            ids.iter().any(|id| id == stem)
+        })
+    };
+    let mut changed = false;
+    if let Some(starred) = value.get_mut("starred").and_then(serde_json::Value::as_array_mut) {
+        let before = starred.len();
+        starred.retain(|entry| !gone(entry));
+        changed |= starred.len() != before;
     }
-    Ok(Purge::Done)
+    if let Some(trashed) = value.get_mut("trashed").and_then(serde_json::Value::as_array_mut) {
+        let before = trashed.len();
+        trashed.retain(|entry| !entry.get("path").is_some_and(gone));
+        changed |= trashed.len() != before;
+    }
+    if let Some(spaces) = value.get_mut("spaces").and_then(serde_json::Value::as_array_mut) {
+        for space in spaces {
+            if let Some(boards) = space.get_mut("boards").and_then(serde_json::Value::as_array_mut) {
+                let before = boards.len();
+                boards.retain(|entry| !gone(entry));
+                changed |= boards.len() != before;
+            }
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(&value)?;
+    // RULE ZERO: `--data` joined to the constant `library.json` — the preference sidecar
+    // `receive` writes, never a board, and no part of the path comes from the request. The
+    // same single write, with the same recoverable failure, as `receive` explains.
+    std::fs::write(data.join(FILING_FILE), bytes)?;
+    Ok(())
 }
 
 /// Files the board `copy` in the folder `original` is in, if it is in one. For duplicate.
@@ -939,6 +1065,75 @@ mod tests {
             .join(format!("velmd-library-{name}-{n}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The one removal in velmd: a `.vellum` directly in the data directory, then the `-wal`
+    /// and `-shm` beside it, as `Library::purge` removes them. Anything else is refused and left
+    /// as it was.
+    #[test]
+    fn removing_a_board_takes_its_sqlite_files_and_nothing_else() {
+        let data = scratch("remove-board");
+        let board = data.join("plans.vellum");
+        let wal = data.join("plans.vellum-wal");
+        let shm = data.join("plans.vellum-shm");
+        let nested = data.join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        for path in [&board, &wal, &shm, &data.join("other.vellum"), &nested.join("deep.vellum")] {
+            std::fs::write(path, b"bytes").unwrap();
+        }
+        std::fs::write(data.join(FILING_FILE), b"{}").unwrap();
+
+        // Not a board, or not directly in the data directory: refused, and nothing is touched.
+        for refused in [data.join(FILING_FILE), nested.join("deep.vellum"), wal.clone(), data.clone()] {
+            assert!(remove_board(&data, &refused).is_err(), "{} was accepted", refused.display());
+            assert!(refused.exists(), "{} was removed", refused.display());
+        }
+        remove_board(&data, &board).unwrap();
+        for gone in [&board, &wal, &shm] {
+            assert!(!gone.exists(), "{} is still there", gone.display());
+        }
+        assert!(data.join("other.vellum").exists(), "another board went with it");
+        // Its sidecars already gone is fine, as on the desktop. The board itself gone is not.
+        std::fs::write(&board, b"bytes").unwrap();
+        remove_board(&data, &board).unwrap();
+        assert!(remove_board(&data, &board).is_err(), "a board that is not there was 'removed'");
+    }
+
+    /// The filing loses every entry for a deleted board and keeps everything else, keys this
+    /// server does not model included. A filing with nothing to take out is not rewritten, and
+    /// no filing is not created.
+    #[test]
+    fn unfiling_takes_a_board_out_of_every_list_and_keeps_the_rest() {
+        let data = scratch("unfile");
+        let text = format!(
+            r#"{{"theme":"dark","accent":"blue",
+                "spaces":[{{"name":"Work","boards":["{gone}","{keep}"],"pinned":true}},
+                          {{"name":"Empty","boards":[],"pinned":false}}],
+                "starred":["{gone}","{keep}"],
+                "trashed":[{{"path":"{gone}","at":5}},{{"path":"{old}","at":6}}]}}"#,
+            gone = filed("gone"),
+            keep = filed("keep"),
+            old = filed("old"),
+        );
+        std::fs::write(data.join(FILING_FILE), text).unwrap();
+        unfile(&data, &["gone".to_owned()]).unwrap();
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(data.join(FILING_FILE)).unwrap()).unwrap()
+        };
+        let value = read();
+        assert_eq!((&value["theme"], &value["accent"]), (&serde_json::json!("dark"), &serde_json::json!("blue")));
+        assert_eq!(value["spaces"][0]["boards"], serde_json::json!([filed("keep")]));
+        assert_eq!(value["spaces"][0]["pinned"], true);
+        assert_eq!(value["spaces"][1]["name"], "Empty");
+        assert_eq!(value["starred"], serde_json::json!([filed("keep")]));
+        assert_eq!(value["trashed"], serde_json::json!([{ "path": filed("old"), "at": 6 }]));
+
+        let before = std::fs::read(data.join(FILING_FILE)).unwrap();
+        unfile(&data, &["nowhere".to_owned()]).unwrap();
+        assert_eq!(std::fs::read(data.join(FILING_FILE)).unwrap(), before, "rewritten for nothing");
+        let bare = scratch("unfile-bare");
+        unfile(&bare, &["gone".to_owned()]).unwrap();
+        assert!(!bare.join(FILING_FILE).exists(), "a filing was created");
     }
 
     /// The rule this module exists to keep: the filing crosses the wire, the paths do not.
