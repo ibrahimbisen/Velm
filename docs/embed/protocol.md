@@ -357,7 +357,9 @@ shell's save panel (answered by its test mode) and back as `velm:file-saved`; �
 push its last edit (`velm:flush`) before velmd stops; and (VA, 04:39) the host's `velm:open-board
 {id, find}` for a board already open brings its words to that tab's find bar (`velm:reveal`,
 "1 of 12"), with no reload. In Electron (`codebot-app://app`) the same
-handshake, the board and the 7a–7e host requests.
+handshake, the board and the 7a–7e host requests; and (VA, 04:52, Electron 45 dev run of the
+production bundle) the page's calls to velmd on `http://127.0.0.1:<port>` succeed with no Local
+Network Access question asked.
 
 **Not yet verified:**
 
