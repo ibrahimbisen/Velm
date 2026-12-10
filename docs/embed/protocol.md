@@ -110,8 +110,8 @@ Error codes (`velm:error.code`):
 
 | Type | Fields | When |
 |---|---|---|
-| `velm:init` | `token: string`, `apiBase: string`, `theme: "dark" \| "light"`, `colors?`, `font?`, `clock?: "12" \| "24"`, `files?: "host"`, `settings?: "host"` | Answer to every `velm:hello`. **Send it again at any time** when velmd restarts with a new port or token: Velm applies it without a reload (open boards keep their unsent edits and resume syncing against the new address). `files: "host"` says the host saves files itself (`velm:save-file`) — for a web view that drops `<a download>`; leave it out and Velm uses the browser's own download. `settings: "host"` says the host shows Velm's settings in its own settings page (VP-VIEW's `shell-extras.js` answers for them); leave it out and Velm shows its own *Settings* dialog. Any other value of either is read as left out. |
-| `velm:set-theme` | `theme`, `colors?`, `font?`, `clock?` | On every host theme change, and when the system's 12/24-hour switch changes. Applied live, no reload. |
+| `velm:init` | `token: string`, `apiBase: string`, `theme: "dark" \| "light"`, `colors?`, `font?`, `clock?: "12" \| "24"`, `locale?: string`, `files?: "host"`, `settings?: "host"` | Answer to every `velm:hello`. **Send it again at any time** when velmd restarts with a new port or token: Velm applies it without a reload (open boards keep their unsent edits and resume syncing against the new address). `files: "host"` says the host saves files itself (`velm:save-file`) — for a web view that drops `<a download>`; leave it out and Velm uses the browser's own download. `settings: "host"` says the host shows Velm's settings in its own settings page (VP-VIEW's `shell-extras.js` answers for them); leave it out and Velm shows its own *Settings* dialog. Any other value of either is read as left out. |
+| `velm:set-theme` | `theme`, `colors?`, `font?`, `clock?`, `locale?` | On every host theme change, when the system's 12/24-hour switch changes, and when the app's language changes. Applied live, no reload. |
 | `velm:open-board` | `id: string`, `item?: string`, `find?: string` | Open the board in a tab (or bring its tab to the front). Optional, as for a search hit: `item` (a document id, `42@7`) is put on screen, and `find` (words, at most 256 characters) opens a new tab's find bar on them. A malformed `item` or `find` is dropped and the board still opens. |
 | `velm:new-board` | `title?: string` | Make a board through velmd (`POST /api/v1/boards`; default title "Untitled") and open it in a tab. |
 | `velm:show-library` | — | Bring the library tab to the front. |
@@ -143,6 +143,18 @@ default, `new Intl.DateTimeFormat(app.getSystemLocale(), { hour: 'numeric' })
 locale. Velm applies it as `<html data-velm-clock="12|24">` on the library and on every board
 tab, and takes the attribute away for a message without it.
 
+`locale` is the language the host app is shown in, as a locale tag: `"ja-JP"`, `"ko"`,
+`"zh-Hant-TW"` (a POSIX `"ja_JP.UTF-8"` is read too; at most 64 characters, a 2–8 letter
+language, then `-` `_` `.` `@` parts of letters and digits; anything else is dropped). It
+decides how Han characters with no kana or Hangul beside them are drawn — a kanji-only note
+is Japanese for `ja…`, Korean for `ko…`, Chinese otherwise — as the desktop decides from the
+machine's locale. Like `clock` it is part of the look: **send it in every `velm:init` and
+every `velm:set-theme`**. A message without it means the web view's own language
+(`navigator.language`), which is the system's in the usual case, so a host needs to send it
+only when the app has a language setting of its own (Electron: `app.getLocale()`;
+`app.getSystemLocale()` is the system's). A change is applied live: every board lays out its
+words again, and fetches the face the new language draws Han in.
+
 ### Between the shell and a board tab (inside Velm; hosts never see these)
 
 A board tab is `index.html?embed=1&tab=1&board=<id>`, framed by `boards.html`. It speaks the
@@ -164,7 +176,8 @@ same envelope under the same trust rules, with the shell in the host's place:
   the board in front is visible, and only while the host shows Velm), `velm:flush {id}`,
   `velm:file-saved {id, saved, error?}` (the host's answer under the tab's own id, its `error`
   trimmed to one line of at most 300 characters and left out when blank), `velm:reveal {item}`. `velm:init` and `velm:set-theme` carry the host's
-  `clock` when it named one, so every tab — and one opened later — shows the same clock.
+  `clock` and `locale` when it named them, so every tab — and one opened later — shows the same
+  clock and draws Han alike.
 - A hit from the library's search inside boards opens its board with `item` (a document id,
   `<peer>@<counter>`) and `find` (the words) in the tab's address; `find.js` reads both. When the
   board is already open in a tab the shell brings it to the front and sends `velm:reveal {item}`
@@ -216,6 +229,11 @@ colours). A new velmd port changes nothing (the iframe origin is the host's).
 - The theme is `<html data-velm-theme="dark|light">`; a `velm:themechange` event (detail
   `{theme, changed, clock}`) fires on `window` whenever it is applied. The canvas side is the
   wasm export `set_theme("dark" | "light")` plus `set_accent("#rrggbb" | "")`.
+- The locale Han is read by is the wasm export `velm_set_locale(tag)`: `viewer.js` passes
+  `embed.js` `localeFor(host's locale, window)` — the host's, else `navigator.language` —
+  with every look (before `start`, so the first frame already uses it) and on the window's
+  `languagechange`. The next frame applies it; a change of language lays every block out
+  again, and the widgets' words too.
 - The host's clock is `<html data-velm-clock="12|24">`, absent when the host named none. Read it
   each time a time is shown — `history.js` `clockFrom(document)` gives `{hourCycle: 'h12' |
   'h23'}` or `{}` for `Intl.DateTimeFormat` — never once at mount: it changes live. Absent means
@@ -229,7 +247,8 @@ colours). A new velmd port changes nothing (the iframe origin is the host's).
 - Every board module (`find.js`, `export.js`, `history.js`, `import.js`) is mounted with
   `apiBase`: the API root with no trailing slash, `''` when the API is the page's own origin.
   Build API URLs from it, never from `location` — inside a host the page and the API are on
-  different origins.
+  different origins. A module whose mount throws is skipped with `velm: <file> did not mount`
+  in the console, and the modules after it still mount (`viewer.js` `mountPart`).
 - A board tab has `window.velmShowLibrary()`: the way back to the library (for example the
   *All boards* link on a board's error card). Never navigate a tab to `boards.html`.
 - To save a file, raise a cancelable `velm:save-file` event on `window` with
@@ -246,8 +265,10 @@ colours). A new velmd port changes nothing (the iframe origin is the host's).
   `push()`, `sync()`, `paused()`, `links()` (VF2's link-card fill, `links.js`: whether it is
   mounted, its counters, and how many cards on screen still lack something), `fonts()` (the
   font loop, `fonts.js`: its counters, the faces loaded with their sizes, and `board`, the
-  `velm_font_report` JSON `{"blocks","missing"}` — blocks shaped now, and how many still hold a
-  missing glyph) and `held()` (the input held while the board opens: `{mode, size}`) — for
+  `velm_font_report` JSON `{"blocks","missing","lang"}` — blocks shaped now, how many still
+  hold a missing glyph, and the language Han with no cue is drawn in), `locale()` (`{host,
+  applied}`: the host's locale or `null`, and the one handed to the engine), `held()` (the input held while the board opens: `{mode, size}`) and
+  `edit()` (`velm_edit_report` read: `{editing, selected, dragging, marquee, items}`) — for
   `web/tests/e2e.mjs`. Nothing in it changes a board.
 - A board that can be edited fills its link cards in from velmd's `GET /api/v1/link-preview`
   (`links.js`, mounted by `viewer.js`; sidecar mode only — a server without the route answers
@@ -306,8 +327,17 @@ host's `clock` reaching the library and every tab by `velm:set-theme` and by `ve
 opened afterwards, and `history.js` formatting by it over the language (16:31 in `en-US` with
 `"24"`, 4:31 pm in `en-GB` with `"12"`), and no clock putting each language back; and a pasted
 address becoming a link card that `links.js` fills in through velmd from a page served on
-127.0.0.1 (title, blurb, picture and icon; asked once; pushed and flushed). Standalone
-(`velmd serve --web`): the library and a board tab on the same origin.
+127.0.0.1 (title, blurb, picture and icon; asked once; pushed and flushed); a host's
+cancelled and failed saves (`saved: false` without and with `error`) reaching the exporter as
+`false` and as a rejection with the host's words, cut to 300 characters; explicit ink on a
+dark board (a pen stroke, and a border set to `#1A1D1F` through the inspector) drawn at
+13.50:1 and kept as it is in light; a paste made while a board opens (`tools.js` answered 3 s
+late) claimed, held and made into a sticky once the board could take it, before which the tab
+did not say ready; and words in Arabic, Hebrew, Japanese, Korean, Chinese, Thai, Devanagari
+and emoji drawn with no missing glyph from the faces velmd sent, the emoji in colour by the
+canvas; and a kanji-only note drawn as the browser's language reads it (Chinese for `en-US`),
+redrawn in the Japanese face when the host's `velm:set-theme` names `locale: "ja-JP"`, and
+drawn as at first again when a look names none. Standalone (`velmd serve --web`): the library and a board tab on the same origin.
 
 **Not yet verified:**
 
@@ -319,6 +349,82 @@ address becoming a link card that `links.js` fills in through velmd from a page 
   `pagehide` in WKWebView and WebView2. The `velm:flush` round trip is the reliable path; this is
   the last resort.
 - Anything in WKWebView (macOS) or WebView2 (Windows) itself: the test above runs in Chrome.
-- `velm:save-file` with a real host: no host implements it yet (it is optional — only needed if
-  the host's web view drops `<a download>`, which is itself unverified for WKWebView), and the
-  test raises the exporter's event itself.
+- `velm:save-file` with a real host: OBC's Velm tab answers it (REV-VOBC, 18:32; Electron
+  tested there, Tauri waiting on its save panel), but no run here has gone through a real
+  host: the test host answers, and the test raises the exporter's event itself. `error` is
+  new (18:40), so a host that does not send it yet makes a failed save read as a cancel.
+- QA-4's fonts in WKWebView and WebView2, and on Windows at all: the canvas drawing the emoji
+  and the faces velmd lists there.
+
+## 9. Commands, presentation and settings (VP-VIEW)
+
+The desktop's menus reach a host as one table: `web/commands-table.js`, generated from
+`vellum_ui::Command` by `crates/vellum-ui/tests/web_commands.rs` (which fails when the two
+drift). Its `id`s (`"CommandPalette"`, `"PresentationMode"`, `"OpenSettings"`, `"About"`, …) are
+the ones these messages carry. Inside Velm, `board-extras.js` (each board tab) and
+`shell-extras.js` (the library page) speak them; a host needs none of them to work, and every
+one is safe to ignore.
+
+### Velm → host
+
+| Type | Fields | When |
+|---|---|---|
+| `velm:presentation` | `active: boolean`, `board: string` | A board tab started (`true`) or stopped (`false`) *Presentation mode* (⇧⌘P, the palette, the Board menu, or `velm:run-command`). While it is on, the board fills the tab: every island is hidden, the library's tab strip too, and the arrow keys, Space, Page Up/Down, Home, End and Esc step through the board's frames (the desktop's order: each frame's `order`, then depth). **Velm does not ask for full screen inside a host** — the host decides: it may hide its own chrome, or put its window in full screen, while `active` is `true`, and put it back on `false`. A page with no host above it asks the browser for full screen itself. |
+| `velm:settings` | `schema`, `values`, `revision: string`, `error?: string` | Velm's own settings, for a host that shows them in its settings page. Sent once the library has its server (after `velm:ready`), whenever any of them changes — from a board's palette or menu, from Velm's own dialog, from another tab, or from `velm:set-setting` — and in answer to `velm:get-settings`. `error` (one sentence) is present only when the change just asked for was refused; `values` are then what velmd still holds. |
+| `velm:open-settings` | `section: "velm"` | **Only to a host whose `velm:init` said `settings: "host"`.** A person chose *Settings…* in Velm (⌘, , the palette, or the Board menu): open the host's settings page at Velm's section. To any other host Velm opens its own *Settings* dialog and says nothing. |
+
+`schema` is the desktop's *Board* band, in its order and with its words (the ⌘/Ctrl in a
+description follows the platform); each row also carries `default`, and a host should skip a
+row whose `type` it does not know rather than guess:
+
+```text
+[{ "key": "align_objects", "type": "boolean", "section": "Board", "label": "Align objects",       "description": "…" },
+ { "key": "snap_to_grid",  "type": "boolean", "section": "Board", "label": "Snap to grid",        "description": "…" },
+ { "key": "link_previews", "type": "boolean", "section": "Board", "label": "Fetch link previews", "description": "…" }]
+```
+
+`values` is `{ align_objects, snap_to_grid, link_previews, minimap }`, all booleans (the
+desktop's defaults: `true`, `false`, `true`, `false`). `minimap` is not in `schema` — it is a
+view toggle (⌥⌘M), kept so a board opens with the map as it was left — but a host may show it.
+The desktop's *Appearance* band is not offered: the host owns the accent (`velm:init`
+`colors.accent`), and a browser draws no translucent panels.
+
+**"Fetch link previews" off is a promise**: velmd's `GET /api/v1/link-preview` then makes no
+network request at all (it answers the card the desktop keeps when its switch is off: the
+address and the site's name), and every open board stops asking; on again, the cards on screen
+fill in, and *View ▸ Fill in link cards* fetches the rest.
+
+### Host → Velm
+
+| Type | Fields | When |
+|---|---|---|
+| `velm:get-settings` | — | Velm answers `velm:settings`. |
+| `velm:set-setting` | `key: "align_objects" \| "snap_to_grid" \| "link_previews" \| "minimap"`, `value: boolean` | The person changed one in the host's settings page. Velm stores it in velmd (`POST /api/v1/preferences`, `If-Match` on the revision, read again and retried once on a 409), puts it on every open board, and answers `velm:settings` with the new values — or with `error` and the values velmd still holds (an unknown key, a value that is not a boolean, a server that refused). |
+| `velm:end-presentation` | — | Stop presenting: the host's own Esc, the window leaving full screen, or the Velm tab being hidden. Velm answers `velm:presentation {active: false}`. |
+| `velm:run-command` | `id: string` | Run one command of the table, as if chosen from Velm's palette: on the board in front, or on the library when no board is (where only *New board*, *Open board*, *Commands…*, *Settings…*, *Keyboard shortcuts*, *Documentation*, *About Velm* and the preference toggles run, and the rest say "Open a board first"). For a host menu item such as "Velm ▸ Commands…" or "Velm ▸ Keyboard shortcuts". An `id` the table does not have is ignored; one that cannot run now says why on the board, as the palette greys it. |
+
+### Between the shell and a board tab
+
+- **tab → shell**: `velm:presentation {active}` (the shell hides its strip and forwards it to
+  the host with `board`), `velm:settings-changed {values, revision}` (a switch changed in this
+  tab: the shell tells every other tab and the host), `velm:open-settings {section}` (forwarded
+  to a `settings: "host"` host, else answered with `velm:show-settings`), `velm:close-board
+  {say?, discard?}` (*Close board*: the shell closes the tab as its ✕ does, pushing first; and
+  *Delete board…*, with `discard: true`, after the board moved to Recently deleted: the tab goes
+  without pushing again; `say` is shown), `velm:library-changed` (the tab filed something —
+  starred, duplicated, made a board — and the library reads itself again).
+- **shell → tab**: `velm:settings-changed {values, revision}`, `velm:show-settings` (open Velm's
+  own dialog), `velm:end-presentation`, `velm:run-command {id}`.
+
+### Where it is kept
+
+velmd keeps the four switches and each board's start view in its own `library.json`, under
+the keys the desktop app uses in its copy (`crates/velmd/src/prefs.rs`):
+`GET/POST /api/v1/preferences` and `GET/POST /api/v1/boards/{id}/start-view`
+(`{"camera": [x, y, zoom] | null}`, zoom in device pixels per world unit, the desktop's unit).
+*Set start view here* writes it; a board opens at it unless its address names a place
+(`item=` or `zoom=`); *Go to start view* fits the board when there is none, as the desktop does.
+
+**Verified** in Chrome on macOS (headless, real WebGPU) by `web/tests/vp_view.e2e.mjs`, standalone
+and in a test host against a sidecar velmd with a token: see `docs/embed/vp-view.md`. Not
+verified: a real host (REV-VOBC's Open Bot Code tab) answering these.

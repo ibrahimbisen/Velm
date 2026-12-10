@@ -53,7 +53,7 @@ These were not checked in a real Electron or Tauri build here. Two notes for the
 | `<DIR>/boards/*.vellum` | the boards (SQLite, Loro CRDT, history and restore points inside) | board routes; purge removes one, with its `-wal`/`-shm` |
 | `<DIR>/blobs/` | pictures and Miro backups, content-addressed (BLAKE3) | blob, import, archive and link-preview routes |
 | `<DIR>/boards/velmd.lock` | the one-writer lock | velmd while it runs |
-| `<DIR>/boards/library.json` | filing: folders, stars, Recently deleted | `POST /api/v1/library`, duplicate, purge, empty-trash |
+| `<DIR>/boards/library.json` | the desktop's keys: folders (`spaces`), `starred`, `trashed`, the switches `link_previews`, `align_objects`, `snap_to_grid`, `minimap`, and `start_views`; plus velmd's `last_push` (see **Library**). Every other key is kept as it is | `POST /api/v1/library`, `POST /api/v1/preferences`, `POST …/start-view`, duplicate, purge, empty-trash |
 | `<DIR>/boards/purged.log` | ids of boards an older velmd hid instead of deleting (files kept); read, never written | nothing now |
 | `<DIR>/boards/archives.json` | which blobs are Miro backups, and what is in them | `POST /api/v1/archives` |
 
@@ -187,6 +187,20 @@ one per 5 minutes of changes, and the newest 20 are kept. Labelled points are ne
 | --- | --- | --- |
 | `GET /api/v1/library` | - | `{"revision","boards":[{"id","title","items","modified","starred","space","trashed","thumbnail"}],"spaces":[{"name","pinned","boards"}]}` and `ETag` |
 | `POST /api/v1/library` | the filing, JSON, at most 256 KiB; optional `If-Match: <revision>` | 204 and `ETag`; 409 if the revision changed |
+
+The filing has two writers, the tab and the desktop's push, and neither undoes the other:
+- **With `If-Match`** (the tab, and a desktop from this build on): the writer read the filing and
+  merged its change into it, so the body is written as sent.
+- **Without `If-Match`** (an older desktop's push, which reads nothing first): the body is merged
+  field by field (`vellum_store::filing::merge`) against what the previous such push sent, kept
+  under `last_push` in `library.json`. What the push changed since then is taken; everything a tab
+  did meanwhile stays. Where both changed one field, the push wins. The first such push has no
+  base and drops nothing from either side. `GET` never shows `last_push`.
+
+A desktop from this build reads `GET /api/v1/library` when its library changes and every 30 s,
+merges the same way against its own base (`remote-filing.json` in its boards folder), and writes
+with `If-Match` (on 409 it reads and merges again). So the tab's filing reaches the Mac too.
+A folder renamed on one side keeps the boards only the other side knows.
 | `POST /api/v1/boards/{id}/purge` | `{}` | 200 and the library; 409 unless the board is in Recently deleted |
 | `POST /api/v1/library/empty-trash` | `{}` | 200 and the library |
 
@@ -201,6 +215,22 @@ Only a board in Recently deleted can be purged. If the file cannot be removed, t
 This is the one place velmd removes a file. `tests/rule_zero.rs` allows the removal in `library_api::remove_board` only, and fails on any other.
 
 Boards that an older velmd hid instead (listed in `boards/purged.log`, files kept) stay hidden with their files. Nothing writes that log any more.
+
+**Preferences** (the desktop's own switches, in `library.json`)
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `GET /api/v1/preferences` | - | `{"link_previews","align_objects","snap_to_grid","minimap","revision"}` and `ETag` |
+| `POST /api/v1/preferences` | JSON, any of the four: `true`, `false`, or `null` for the default; optional `If-Match` | the same shape and the new `ETag`; 409 if the revision changed |
+| `GET /api/v1/boards/{id}/start-view` | - | `{"camera":[x,y,zoom]}` or `{"camera":null}` |
+| `POST /api/v1/boards/{id}/start-view` | `{"camera":[x,y,zoom]}` (finite, zoom > 0) or `{"camera":null}` | the same shape |
+
+The defaults are the desktop's: link previews on, align objects on, snap to grid off, minimap
+off. A key that is missing or not a boolean reads as its default, and `null` removes it. A start
+view is stored as the desktop stores it, `{"board":"<id>.vellum","camera":[…]}` in
+`start_views`, one per board. Writes need a person who may file (403 otherwise); the revision is
+the library's, so a filing write after a preference write needs a fresh read. A board the
+caller cannot see is 404. Unknown keys, a non-boolean or a bad camera are 400.
 
 **Search**
 
@@ -240,6 +270,31 @@ Imports find pictures through every held backup.
 `thumbnail` and `favicon` are blob hashes. A page that cannot be fetched answers the offline
 card. A server that is not a sidecar answers 404, because the route fetches whatever address it
 is given.
+
+With **Fetch link previews** off (`"link_previews": false`, see **Preferences**) the route makes
+no network request at all and answers 200 with the offline card: `url`, `provider` (the host, or
+an IP address with its port as the address bar writes it, such as `127.0.0.1:8080`), and every
+other field `null`. The tab stops asking while the switch is off.
+
+**Fonts** (sidecar only)
+
+| Method and path | Answer |
+| --- | --- |
+| `GET /api/v1/fonts?chars=<percent-encoded UTF-8>[&bold=0\|1]` | `{"faces":[{"id","family","weight","italic","drawn","bytes"}]}` |
+| `GET /api/v1/fonts/{id}` | one face, `font/sfnt`, `Cache-Control: private, max-age=31536000, immutable` |
+
+The faces the desktop would draw those characters in when the tab's own fonts lack them (Arabic,
+Hebrew, Chinese, Japanese, Korean, Thai, Devanagari, emoji…): every face the desktop draws one of
+the characters' scripts with, and a last-resort face only for characters none of those maps. The
+list ignores spaces and joiners, reads at most 256 distinct characters, and is empty for text
+the tab can draw already. `drawn: true` is a colour face whose glyphs the tab draws
+itself: the file then carries the metrics only.
+
+An `id` is 16 lowercase hex digits naming one face that a list answered, from one installed font
+file; never a path. One face of a collection is served, never the whole file. Anything else is
+404 `no such font`. 400: no `chars`, `chars` over 4 KiB once decoded, or `bold` other than
+`0`/`1` (`true`/`false` are read too). A server
+that is not a sidecar answers 404: these are the machine's licensed fonts, for the person at it.
 
 **Export**
 

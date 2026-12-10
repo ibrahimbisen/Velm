@@ -123,16 +123,68 @@ committed: the manager commits. New files are staged by explicit path.
      An item's explicit ink — pen and Miro strokes, connectors, a shape's outline — goes
      through `theme_mode::on_canvas`. On a dark board the pen's `#1A1D1F` used to draw 1.03:1
      on `#1a1a1a`. Theme defaults are left alone. It is the identity in light mode and in
-     exports.
-   - **QA-6** (low). A tab's `velm:ready` now goes out after the editing interface is mounted.
-     `viewer.js` loads pictures.js, tools.js and inspect.js first and mounts them in one task,
-     so no paste lands between the paste listener and `set_editing(true)`. A failed load is
-     said on the status line and the tab still says ready. pictures.js takes a paste only
-     when `velm_paste_text` made something; otherwise it leaves the event alone and says
-     "Nothing was pasted: this board cannot take an edit right now." QA's
-     `QA_STRICT=1 node --test web/tests/qa_ready_order.test.mjs` checks the order.
-11. **Tests.**
-   - `web/tests/{embed,filing,shell}.test.mjs`: 43 node:test cases. New ones cover the clock
+     exports. The e2e draws a real pen stroke and a rectangle whose border is set to
+     `#1A1D1F` through the inspector, then reads the screen: both draw rgb(224,227,229) on
+     the dark canvas (13.50:1) and keep rgb(26,29,31) in light (15.13:1).
+   - **QA-6: nothing pasted or dropped while a board opens is lost.** A tab's `velm:ready`
+     goes out after the editing interface is mounted (`viewer.js` loads pictures.js, tools.js
+     and inspect.js together and mounts them in one task). Before that, `pictures.js`
+     `holdInput(window)`, installed first thing in `viewer.js` `main`, claims a paste outside
+     a field and a drop in the capture phase and keeps them (up to 20). Once the board can
+     take an edit it hands them back in order: a paste is dispatched again as a
+     `ClipboardEvent` carrying a copy of its data, so Miro's import and pictures.js see it as
+     they would have; a drop goes to `placeDrop`. Each waits until the previous picture has
+     finished sending. What nothing took is said once. On a board that cannot be edited the
+     hold says the input was not added, and keeps saying so for later pastes. If the board
+     never opened, the hold goes quietly (with a console note). A paste of words that made
+     nothing says "Nothing was pasted: the board could not take it." QA's
+     `QA_STRICT=1 node --test web/tests/qa_ready_order.test.mjs` still passes.
+11. **QA-4, the tab's half: the machine's own fonts** (VNATIVE's 18:29 spec, VB2's routes):
+   - `crates/vellum-web/src/text.rs` (claimed 18:34; it had no owner): a `FallbackRequests`
+     field; `note` before each block is shaped; `add_face`, which drops every shaped block
+     and fitted size so the next frame shapes with the face; and `CanvasDrawer`, the
+     `GlyphDrawer` that draws colour glyphs (emoji) with a detached 2D canvas
+     (`willReadFrequently`; at most 2048 px a side; straight RGBA for the colour atlas).
+   - lib.rs exports `velm_font_wants`, `velm_font_claim`, `velm_font_add` (also drops the
+     widgets' caches), `velm_font_failed`, `velm_font_release` and `velm_font_report`.
+     `Cargo.toml`: web-sys `CanvasRenderingContext2d` and `TextMetrics`.
+   - `web/fonts.js`, mounted by `viewer.js` for every board: the loop in `protocol.md` §7.
+   - Verified in the e2e: one sticky each of Arabic, Hebrew, Japanese, Korean, Chinese, Thai,
+     Devanagari and emoji. Every block is shaped with no missing glyph, after one list
+     request and seven faces (24.2 MB on this Mac: Arial, Devanagari Sangam MN, Ayuthaya,
+     Apple SD Gothic Neo, Hiragino Sans, Hiragino Sans GB, and Apple Color Emoji as 0.62 MB
+     of metrics). Each sticky has ink, and only the emoji sticky has red (the apple and the
+     flag, drawn by the canvas). An empty board asks nothing.
+   - **The locale** (VNATIVE 19:08): how Han with no kana or Hangul beside it is drawn
+     follows the host's `locale` (new, optional, in `velm:init` and `velm:set-theme`, like
+     `clock`), else `navigator.language`. `embed.js` `parseLocale` / `localeFor`; the shell
+     passes it to every tab; `viewer.js` hands it to the new export `velm_set_locale` with
+     every look and on `languagechange`; the text layer applies it before its first block
+     and, when it changes, at the next frame, dropping every shaped block (and the widgets'
+     words) so the face the language needs is asked for. `velm_font_report` says the
+     language (`lang`).
+12. **Hooks for VP-VIEW, VP-ARRANGE and VWEB** (18:30 to 18:50): `mod navigate;` and
+   `mod arrange;` in lib.rs (the latter after VNATIVE's `pub mod arrange;`); `viewer.js`
+   mounts `arrange.js` and `board-extras.js`; `shell.js` raises `velm:tab-message` for
+   messages it does not know, exposes `host`, `hosted` and `postToTab`, and loads
+   `shell-extras.js`; the build list has their modules and `commands-table.js`; the link loop
+   follows Settings ▸ *Fetch link previews* (`velm:link-previews`); `readInit` carries
+   `settings: "host" | "page"`. QA-2 (VWEB 18:40): a host's `velm:file-saved` may carry
+   `error`; the shell relays it (one line, at most 300 characters) and the tab's
+   `detail.saving` rejects with it, so the board says "Could not save X: …". Every
+   optional module's mount (find, export, history, import, links, arrange, board-extras,
+   fonts) now goes through `mountPart`: one that throws is logged and skipped, and the ones
+   after it still mount.
+13. **Tests.**
+   - `web/tests/fonts.test.mjs` (11): the addresses, what is read from the module and from
+     velmd, one list per want and one fetch per face, at most two out, 404/401/403 stopping
+     the loop, three tries then given back, a face that is gone, a hidden tab, a module that
+     throws. `web/tests/hold.test.mjs` (8): claimed before any other listener with every
+     type kept, fields and blank pastes left alone, drops, the order of the release with
+     `idle`, the one sentence for what nothing took or what overflowed, refusing, going
+     quietly, and an engine that cannot carry data on a made paste.
+   - `web/tests/{embed,filing,shell}.test.mjs`: 45 node:test cases (the locale: tags taken
+     and refused, the host's before the browser's, `readInit`). New ones cover the clock
      (parse, `readInit`, `applyTheme` setting and removing it), `readBoardRequest`,
      `installBoardHandoff` with VG's `openBoardElsewhere` (taken in a tab, a bad request not
      taken, once per window, not over somebody else's, off frames navigating), and
@@ -142,8 +194,13 @@ committed: the manager commits. New files are staged by explicit path.
    - `crates/vellum-web/tests/words.rs`: 6 native tests with the shipped Inter. One sweeps 13
      widths x 3 heights per text and checks the rule wherever the search cuts a word.
    - `web/tests/e2e.mjs`: a real Chrome with a real WebGPU adapter, driven over CDP. It runs
-     against a sidecar velmd on another origin with a token (27 steps, listed in
-     `protocol.md` §8). The fit step clicks the real Zoom to fit button at 1x and at an
+     against a sidecar velmd on another origin with a token (30 steps, listed in
+     `protocol.md` §8). Three are new: QA-3's ink (above); QA-6, where the test server answers
+     `tools.js` 3 s late and a paste made in that gap is claimed, held, and becomes a sticky
+     after ready, found by velmd's search; and QA-4's scripts (above). The save step also
+     checks a cancel (`false`), a failure (rejected with the host's words), a 400-character
+     reason (cut to 300), a blank reason (a cancel) and a reason beside `saved: true`
+     (ignored). The fit step clicks the real Zoom to fit button at 1x and at an
      emulated 2x. It checks that the board sits inside the inset and under none of the
      islands, that the 4th field is device zoom divided by the ratio, that the density
      change kept the zoom, and the readout. Another step fetches `fonts/OFL.txt`.
@@ -163,13 +220,14 @@ committed: the manager commits. New files are staged by explicit path.
    - The e2e serves its own copy of the bundle, so another worker's rebuild cannot change it
      mid-run.
 
-New files: `web/{embed.js, shell.js, viewer.js, theme-early.js, filing.js, library-ui.js}`,
-`web/tests/{embed,filing,shell}.test.mjs`, `web/tests/e2e.mjs`,
+New files: `web/{embed.js, shell.js, viewer.js, theme-early.js, filing.js, library-ui.js,
+fonts.js}`, `web/tests/{embed,filing,shell,fonts,hold}.test.mjs`, `web/tests/e2e.mjs`,
 `crates/vellum-web/src/{theme_mode.rs, view.rs, words.rs}`,
 `crates/vellum-web/tests/{theme_mode.rs, view.rs, words.rs}`, `docs/embed/{protocol.md, va.md}`.
 Outside my paths: `crates/vellum-web/Cargo.toml` (vellum-io for VG; `unicode-linebreak`
-0.1.5, already cosmic-text's), two matching lines in `Cargo.lock`, `resolve_size` in
-`crates/vellum-web/src/text.rs` (a file nobody has claimed), and the explicit-colour lines in
+0.1.5, already cosmic-text's), two matching lines in `Cargo.lock`, `resolve_size` and the QA-4
+glue in `crates/vellum-web/src/text.rs` (claimed at 18:34), web-sys's
+`CanvasRenderingContext2d` and `TextMetrics` features, and the explicit-colour lines in
 `crates/vellum-web/src/{strokes.rs, shapes.rs}` (QA-3, claimed at 18:02).
 
 ## Next
@@ -184,8 +242,12 @@ Outside my paths: `crates/vellum-web/Cargo.toml` (vellum-io for VG; `unicode-lin
   ran in Chrome.
 - Search: re-apply the find words when a hit's board is already open, from the library or
   from a tab. Today the item is only revealed and selected; a new tab gets the words.
-- Copying items between two board tabs: needs a selection-to-bytes export in `clip.rs` (VF2).
-  Today only the words cross.
+- Copying items between two board tabs is VP-ARRANGE's (`arrange.rs` is compiled in;
+  `web/arrange.js` was not in the tree at the last build, and the build skips it until it is).
+- QA-4 for widgets: tables, kanban boards, mind maps and charts shape their words in VWEB's
+  code, which does not note what it lacks, so a script that appears only in a widget is never
+  asked for. `TextLayer::shaper()` is offered to VWEB for that; a face loaded for another
+  block already reaches the widgets (their caches are dropped).
 - Keep undo history across a tab's eviction or a reload. Today the tabs come back, but undo
   history does not.
 
@@ -193,7 +255,15 @@ Outside my paths: `crates/vellum-web/Cargo.toml` (vellum-io for VG; `unicode-lin
 
 - **Not verified in WKWebView or WebView2.** That includes the `tauri://localhost` origin (Velm
   refuses `"null"`), and a `keepalive` fetch with a token on `pagehide`. `velm:flush` is the
-  reliable path.
+  reliable path. QA-4's emoji drawn by a 2D canvas (`measureText`'s bounding box and
+  `getImageData`) are verified in Chrome only.
+- **QA-4's cost:** a board with all eight scripts loads 24.2 MB of faces into its tab, and
+  each board tab holds its own copy. The faces are fetched once per tab and cached by the web
+  view (`immutable`).
+- **Headless Chrome 158 on macOS opens chrome://settings/help on a `rawKeyDown` Escape** the
+  page leaves alone (seen in a probe and in a run); the page goes to the background and its
+  frames stop. The e2e sends `keyDown` only, gives every CDP command 90 s, and fails a step
+  that finds a browser page in front. Why it happens is not known.
 - **`velm:save-file` has no real host yet.** It is only needed if the host's web view drops
   `<a download>`, which is itself unverified.
 - **The desktop app's filing push sends no If-Match**, so a desktop write can replace a web

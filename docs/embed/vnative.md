@@ -19,6 +19,8 @@ the snap include in `vellum-web`, and (at the manager's request) the SVG font fa
 | A click on a port drew a 40 px stub; a click on an end grip re-anchored or freed the end (VF1 16:50) | Both need 12 physical pixels of straight travel (`WIRE_CLICK_FLOOR`, the web's `CONNECTOR_FLOOR_PIXELS`); a port click says the web's sentence and draws nothing, a grip click changes nothing | `actions.rs` `Intent::Place` | `a_click_on_a_port_or_an_end_grip_is_not_a_drag`; `--demo ports` and `--demo connector-ends` click first through real input |
 | The zoom readout counted device pixels, so 100% on a Retina Mac was half Miro's (VA 17:25 a) | The readout, its presets, *Actual size*, `--zoom` and the find cap speak in points per world unit (`app::readable_zoom` / `camera_zoom`); the camera, HUD and stored start view stay device. An empty board's fit shows its origin at 100% | `app.rs`, `actions.rs`, `options.rs` | `the_readable_zoom_is_points_per_world_unit` |
 | Auto-fit cut words mid-word (VA 17:25 b) | VA's whole-word rule moved into `vellum-text` (`TextEngine::fit_whole_words`, `whole_word_size`, `cuts_a_word`); the desktop's text cache and the exporter use it, so canvas, export and velmd's export route agree. `fit_font_size` is unchanged | `autofit.rs`, `vellum-app/src/text.rs`, `vellum-project/src/export.rs` | VA's six tests, ported; `an_auto_fitted_sticky_never_cuts_a_word_a_smaller_size_keeps_whole` on the board's own path |
+| Board ▸ Save as… renamed the open board and made no copy, under a button that says "Save a copy" (VP-ARRANGE 18:30) | `Ask::SaveAs`: flush, duplicate, name the copy, open it; the board keeps its name. An unusable name still opens the copy, as "… copy", with the error shown. The web's Save as does the same over velmd | `vellum-app/src/actions.rs` `save_copy_as`, `copy_named`; `shell.rs` `Ask` | `save_as_copies_the_board_under_the_new_name_and_keeps_the_original` |
+| VP-ARRANGE's GPU-free `arrange.rs` needed its module line (VP-ARRANGE 18:30, 18:55) | `pub mod arrange;` after `pub mod snap;` | `vellum-project/src/lib.rs` | its 24 tests run in `vellum-project` |
 | SVG text named one family, so it was Times wherever Inter is missing (VG 17:28) | `vellum_export::svg::FONT_FALLBACK` (VG's stack, ending `sans-serif`) after every `font-family`, unless the family already holds a comma | `svg.rs` | `every_font_family_falls_back_to_sans_serif_not_times` (A/B), `the_desktops_svg_export_falls_back_to_sans_serif` |
 
 ## Verification
@@ -78,14 +80,15 @@ one. The logic is in `vellum-text`. The route (VB2) and the tab's glue (VA, and 
 | Arabic | Geeza Pro | 0.30 MB |
 | Hebrew | Arial | 0.76 MB |
 | Chinese | Hiragino Sans GB W3 (bold: W6, 12.15 MB) | 11.62 MB |
-| Japanese | Hiragino Sans W4 for kana, Hiragino Sans GB W3 for kanji | 18.85 MB |
+| Japanese | Hiragino Sans W4, for kana and kanji alike | 7.23 MB |
 | Korean | Apple SD Gothic Neo, one face of the 55 MB collection | 3.18 MB |
 | Thai | Ayuthaya | 0.30 MB |
 | Devanagari | Devanagari Sangam MN | 0.52 MB |
 | Emoji | Apple Color Emoji, metrics only (the face is 192 MB) | 0.62 MB |
 
-All eight QA scripts on one board come to 24.53 MB. The tab then draws every sample in the same
-face as the desktop, glyph by glyph, and a test checks that.
+All eight QA scripts on one board come to 24.53 MB (Japanese and Chinese each bring their own
+face). The tab then draws every sample in the same face as the desktop, glyph by glyph, and a
+test checks that.
 
 ### Chinese: the smallest correct face (the manager's decision, 18:40)
 
@@ -109,13 +112,43 @@ then its UI face. That was not measured, because there is no Windows machine her
   it uses the same face on every machine and in a tab.
 - **Weights.** Hiragino Sans GB has W3 and W6 only (OS/2 weights 300 and 600). cosmic-text's
   script fallback accepts a face only at exactly the weight asked for, so neither face was ever
-  chosen. Both engines register them at 400 and 700, the regular and bold pair that macOS and a
-  browser's font matching make of them.
-- **Japanese.** cosmic-text picks a face per word, and a CJK word is one character. Without the
-  text's language it cannot tell a kanji from a hanzi, so kanji are now drawn in Hiragino Sans GB
-  (before: Arial Unicode MS) and kana in Hiragino Sans. The tab is sent both faces, 18.85 MB, so
-  that it draws Japanese exactly as the desktop does. Drawing Japanese in one face would need the
-  text's language, which Velm's text does not record.
+  chosen. The files mark W3 as regular and W6 as bold (OS/2 `fsSelection`), so both engines
+  register them at 400 and 700, the pair a browser's font matching makes of them too.
+- **Japanese and Korean** keep their own faces: see the next section.
+
+### CJK by language (the manager's correction)
+
+Many Han characters are drawn differently in Japanese and Chinese (直, 骨 and 次 among them), so
+a kanji in a Simplified Chinese face looks wrong to a Japanese reader. cosmic-text picks a face
+per word, and every CJK character is a word of its own, so it cannot tell. `cjk.rs` decides per
+paragraph, before shaping, and `TextEngine::shape` sets the paragraph's CJK characters (Han, kana,
+Hangul, Bopomofo, CJK punctuation and full-width forms) in that language's face:
+
+1. A paragraph with kana is Japanese. One with Hangul (and no kana) is Korean.
+2. A paragraph with neither takes its block's language, so a kanji-only heading over a Japanese
+   sentence stays Japanese, and a mixed line is set in one face.
+3. A block with no cue takes the engine's language: the machine's locale on the desktop, and the
+   one a tab is given with `TextEngine::set_locale` (`navigator.language`, VA's glue).
+4. Otherwise, Chinese.
+
+| Language | macOS | Windows |
+|---|---|---|
+| Japanese | Hiragino Sans (7.23 MB) | Yu Gothic |
+| Korean | Apple SD Gothic Neo (3.18 MB) | Malgun Gothic |
+| Chinese | Hiragino Sans GB (11.62 MB) | Microsoft YaHei |
+
+- **Weights.** Each language's face is asked for at the span's own weight: regular 400, and bold
+  at the face's weight nearest 700 (Hiragino Sans W7, Hiragino Sans GB W6 as 700, Apple SD Gothic
+  Neo Bold).
+- **What stays as before.** A character the block's own family maps stays in it, so a board set in
+  a CJK typeface the user picked keeps it. A Han character the language's face lacks still falls
+  back by script, to the Chinese face.
+- **The tab.** `Wanted` carries the language. A request says it with a cue in its characters: a
+  kana for Japanese and a Hangul syllable for Korean, adding の or 한 when the characters have none.
+  velmd lays the request out as one line, so it reads the same cue, and a request with no cue is
+  answered in Chinese whatever velmd's locale. The route is unchanged. A Japanese face that maps a
+  Chinese line's hanzi does not stand in for the Chinese face: the tab still asks.
+- **A Japanese board costs the tab 7.23 MB again** (Hiragino Sans alone), not 18.85 MB.
 
 **Bundled fonts: +0.00 MB.** No script lacks a face on a stock system:
 
@@ -151,7 +184,7 @@ Arabic, which a canvas would draw letter by letter in isolated forms.
   runs on any machine.
 - `cargo check --target x86_64-pc-windows-msvc -p vellum-text` is clean.
 
-**Tests (22 new):**
+**Tests (28 new):**
 
 - `sfnt` (5): table checksums; tables byte for byte; one face of Geeza Pro's collection; Apple
   Color Emoji to metrics with every sequence still shaping alike; a COLR face; malformed files
@@ -170,6 +203,14 @@ Arabic, which a canvas would draw letter by letter in isolated forms.
 - `families` (3): the copied lists equal cosmic-text's own on the platform they came from (Han
   apart), for every script; the tab's lists are the macOS ones, then the Windows ones; Hiragino
   Sans GB is registered at 400 and 700, once.
+- `cjk` (4): a locale's language; kana and Hangul cues; which characters go with the Han (CJK
+  punctuation and full-width forms do; Latin, arrows and the CJK emoji do not); a paragraph
+  without a cue takes its block's language, then the default.
+- `fallback`, two more: `han_is_drawn_in_the_face_of_its_lines_language` (直, 骨 and 次 in Japanese,
+  Chinese, Korean, mixed and kanji-only lines, regular and bold at 400 and 700, under each locale;
+  then the tab: a Japanese line brings Hiragino Sans alone, under 8 MB, a Chinese line then brings
+  Hiragino Sans GB, and every line is drawn as on the desktop) and
+  `a_request_says_its_language_with_a_cue`.
 
 **Not done here, and why:** the route and the glue belong to VB2 and to the vellum-web owners;
 both have since landed (velmd `fonts.rs`, vellum-web `text.rs`). Glyph subsetting was not done (see `sfnt.rs`):
