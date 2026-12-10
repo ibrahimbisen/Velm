@@ -39,14 +39,18 @@
 //!   `/sync` adds automatic ones on the desktop's schedule. Neither touches the document.
 //! - `POST /api/v1/library` rewrites the **filing** (`library.json`: folders, stars, Recently
 //!   deleted), never a board.
-//! - `POST /api/v1/boards/{id}/purge` and `/api/v1/library/empty-trash` **append a line** to
-//!   `purged.log`, which hides a board from every list for good — and keeps its file. Deleting
-//!   a board for real would need RULE ZERO itself to change. See `library_api.rs`.
+//! - `POST /api/v1/boards/{id}/purge` and `/api/v1/library/empty-trash` **delete a board
+//!   permanently**, as the desktop's `Library::purge` does: only one already in Recently
+//!   deleted, for a person who may file, its `.vellum` and then its `-wal` and `-shm`. Its
+//!   pictures stay: a blob is never removed. That is the one removal in this crate,
+//!   `library_api::remove_board`. See `library_api.rs`.
+//! - `POST /api/v1/preferences` and `/api/v1/boards/{id}/start-view` write the desktop's own
+//!   preference keys in `library.json`. See `prefs.rs`.
 //! - `POST /api/v1/shutdown` (sidecar only) stops the server the same orderly way a signal
 //!   does: every board write in flight finishes first.
 //!
-//! There is no route that can remove anything, and `tests/rule_zero.rs` greps this file along
-//! with the rest of the crate for any call that could unlink or move one.
+//! No other route can remove anything, and `tests/rule_zero.rs` greps this file along with the
+//! rest of the crate for any call that could unlink or move one, outside that one function.
 //!
 //! But read-only in the HTTP sense is not the whole promise, and this is the part worth
 //! being precise about: [`vellum_store::BoardDb::open`] **is not a read-only open**. It runs
@@ -81,7 +85,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::lifecycle::{self, Fatal, Shutdown, say};
-use crate::{accounts, archives, blobs, history, library_api, manage, paste, sync};
+use crate::{accounts, archives, blobs, history, library_api, manage, paste, prefs, sync};
 use vellum_store::{BlobStore, BoardDb, Hash, list_boards};
 
 /// How many connections are served at once.
@@ -386,14 +390,15 @@ pub fn run(config: Config) -> Result<(), Fatal> {
     // ⚠ The second half of this used to read "and no route can change a board". That stopped
     // being true the moment `/sync` landed, and a banner that overstates what a program will
     // not do is worse than no banner: it is the `locked: false` trap printed to a terminal.
-    say("This program never removes a file.");
-    say("Several routes change what is on disk and none of them can destroy a board.");
+    say("This program removes a file in one case only: a board its owner deletes");
+    say("permanently from Recently deleted, which goes as the desktop app deletes one.");
+    say("Several other routes change what is on disk and none of them can destroy a board.");
     say("`POST /sync` only ever *merges* — a Loro update cannot remove what it did not");
     say("add, and a labelled restore point is taken before the first change any board");
     say("ever receives from the web. Import, create and duplicate only ever *create*, at a");
     say("name nothing was using, claimed exclusively so the kernel refuses rather than this");
     say("program having to remember. A board's name is changed inside the document; no file");
-    say("is ever renamed, and a board deleted permanently is hidden, not removed.");
+    say("is ever renamed.");
     say("It does open boards with SQLite, which writes a -wal sidecar: point --data at");
     say("a copy, never at the directory the desktop app is using.");
 
@@ -942,11 +947,16 @@ fn serve_one(server: &Server, stream: TcpStream) {
             Filing,
             /// A labelled restore point of a board as it is now. See `history.rs`.
             History(&'a str),
-            /// Deleting a board from Recently deleted for good — which hides it, because
-            /// nothing here removes a file. See `library_api::purge`.
+            /// Deleting a board from Recently deleted for good: its file goes, as the
+            /// desktop's Delete permanently takes it. See `library_api::purge`.
             Purge(&'a str),
             /// The same, for everything in Recently deleted at once.
             EmptyTrash,
+            /// The desktop's preferences for the tab — "Fetch link previews" and the rest.
+            /// See `prefs.rs`.
+            Preferences,
+            /// A board's start view, kept in the library beside the preferences. See `prefs.rs`.
+            StartView(&'a str),
             /// A full copy of a board, history and restore points included.
             Duplicate(&'a str),
             /// A Miro backup (`.rtb`), streamed into the blob store. Like `Blob`, it reads its
@@ -981,6 +991,10 @@ fn serve_one(server: &Server, stream: TcpStream) {
             Some(Post::Purge(id))
         } else if library_api::is_empty_trash(path) {
             Some(Post::EmptyTrash)
+        } else if path == prefs::PATH {
+            Some(Post::Preferences)
+        } else if let Some(id) = prefs::start_view_target(path) {
+            Some(Post::StartView(id))
         } else if let Some(id) = manage::duplicate_target(path) {
             Some(Post::Duplicate(id))
         } else if manage::is_create(path) {
@@ -1016,7 +1030,8 @@ fn serve_one(server: &Server, stream: TcpStream) {
                   naming, duplicating or deleting a board, a board's restore points, sharing \
                   one, signing in, making an account, minting an invite code, storing a picture \
                   or a Miro backup, asking which pictures are missing, storing the desktop's \
-                  filing, emptying Recently deleted, and stopping a sidecar\n",
+                  filing, emptying Recently deleted, changing a preference or a board's start \
+                  view, and stopping a sidecar\n",
                 origin,
             );
             return;
@@ -1036,9 +1051,12 @@ fn serve_one(server: &Server, stream: TcpStream) {
             Post::Create | Post::Rename(_) => manage::content_length(&headers),
             // Each of these carries `{}` or one short label; a JSON body still, so a plain
             // form on another page cannot forge one (the argument `library_api` makes).
-            Post::History(_) | Post::Purge(_) | Post::EmptyTrash | Post::Duplicate(_) => {
-                library_api::small_json_length(&headers)
-            }
+            Post::History(_)
+            | Post::Purge(_)
+            | Post::EmptyTrash
+            | Post::Preferences
+            | Post::StartView(_)
+            | Post::Duplicate(_) => library_api::small_json_length(&headers),
             Post::Archive => archives::upload_length(&headers),
             // ⚠ **The upload's is the only one that can answer 415**, and that is the
             // cross-site forgery defence rather than pedantry: `application/octet-stream` is
@@ -1191,6 +1209,17 @@ fn serve_one(server: &Server, stream: TcpStream) {
                 }
             }
             Post::EmptyTrash => library_api::empty_trash(server, caller.as_ref(), &stream),
+            // Admin only, inside, for `Filing`'s reason: one file for the whole server.
+            Post::Preferences => prefs::post(server, &headers, &body, caller.as_ref(), &stream),
+            Post::StartView(id) => {
+                // The visibility rule every board route uses, and the same 404.
+                let id = percent_decode(id);
+                if accounts::may_see(server, &id, caller.as_ref()) {
+                    prefs::set_start_view(server, &id, &headers, &body, caller.as_ref(), &stream)
+                } else {
+                    respond(&stream, 404, "text/plain", b"no such board\n", origin)
+                }
+            }
             Post::Duplicate(id) => {
                 let id = percent_decode(id);
                 if accounts::may_see(server, &id, caller.as_ref()) {
@@ -1297,9 +1326,12 @@ fn route(
         // session, and a code in this answer is a live credential.
         accounts::PATH_INVITES => accounts::list_invites(server, headers, stream),
         library_api::PATH => library_api::handle(server, caller, stream),
+        prefs::PATH => prefs::get(server, stream),
         crate::search::PATH => crate::search::handle(server, query, caller, stream),
         archives::PATH => archives::list(server, stream),
         crate::links::PATH => crate::links::handle(server, query, stream),
+        // The machine's faces for a tab's missing scripts (QA-4). Sidecar only, inside.
+        crate::fonts::PATH => crate::fonts::list(server, query, stream),
         "/api/v1/boards" => {
             let body = {
                 let _guard =
@@ -1338,8 +1370,7 @@ fn route(
                 // export is a read of the board, in another shape.
                 let id = percent_decode(id);
                 if !accounts::may_see(server, &id, caller) {
-                    return respond(stream, 404, "text/plain", b"no such board
-", origin);
+                    return respond(stream, 404, "text/plain", b"no such board\n", origin);
                 }
                 return crate::export::handle(server, &id, query, stream);
             }
@@ -1356,6 +1387,17 @@ fn route(
             }
             if let Some(hash) = path.strip_prefix("/api/v1/blobs/") {
                 return blob(server, hash, stream);
+            }
+            if let Some(id) = crate::fonts::face_target(path) {
+                return crate::fonts::face(server, id, stream);
+            }
+            if let Some(id) = prefs::start_view_target(path) {
+                // The same decode and the same visibility rule as the snapshot above.
+                let id = percent_decode(id);
+                if !accounts::may_see(server, &id, caller) {
+                    return respond(stream, 404, "text/plain", b"no such board\n", origin);
+                }
+                return prefs::start_view(server, &id, stream);
             }
             static_file(server, path, headers, stream)
         }

@@ -8,13 +8,16 @@
 //!
 //! So this binary has one absolute property, and it is worth stating before anything else:
 //!
-//! **`velmd` never removes a file.** There is no subcommand, no request, and no code path
-//! that unlinks a `.vellum`, a blob, or anything else. `crates/velmd/tests/rule_zero.rs`
-//! greps this crate's own source for `remove_file`/`remove_dir_all`/`rename` and fails the
-//! build on a hit. That test is the enforcement; this comment is only the explanation.
-//!
-//! Deletion stays where it already is — `Library::purge` in the desktop app, reachable from
-//! Recently deleted alone, behind its own confirmation.
+//! **`velmd` removes a file in one case only: a board a person deletes permanently from
+//! Recently deleted.** That is the desktop's `Library::purge`, step for step — the `.vellum`,
+//! then the `-wal` and `-shm` beside it — reached only from Recently deleted, for a board
+//! already there, behind the tab's own confirmation (the manager's decision: the tab's Delete
+//! permanently behaves as the app's). No subcommand, no other request and no other code path
+//! unlinks a `.vellum`, a blob, or anything else, and nothing is ever renamed.
+//! `crates/velmd/tests/rule_zero.rs` greps this crate's own source for
+//! `remove_file`/`remove_dir_all`/`rename` and fails the build on any hit outside
+//! `library_api::remove_board`. That test is the enforcement; this comment is only the
+//! explanation.
 //!
 //! # The subcommands, and why they are separate
 //!
@@ -78,6 +81,7 @@ mod accounts;
 mod archives;
 mod blobs;
 mod export;
+mod fonts;
 mod history;
 mod library_api;
 mod lifecycle;
@@ -86,6 +90,7 @@ mod manage;
 mod manifest;
 mod migrate;
 mod paste;
+mod prefs;
 mod search;
 mod serve;
 mod sync;

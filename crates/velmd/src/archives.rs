@@ -207,7 +207,7 @@ pub(crate) fn upload(
         Err(error) => {
             elog!(
                 "velmd: archive {} is a ZIP but not a Miro backup ({}); it stays in the blob \
-                 store, unreferenced, because velmd removes no file",
+                 store, unreferenced, because velmd never removes a blob",
                 hash.to_hex(),
                 printable(&format!("{error:#}"))
             );

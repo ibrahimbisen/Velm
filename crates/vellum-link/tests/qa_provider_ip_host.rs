@@ -6,8 +6,8 @@
 //! filled in WKWebView (`web/tests/qa_wkwebview.mjs`, run `links`, which serves its page on
 //! 127.0.0.1). Shared with the desktop: this is `vellum-link`, not the web client.
 //!
-//! Open bug, so ignored by default:
-//! `cargo test -p vellum-link --test qa_provider_ip_host -- --ignored`
+//! Fixed (VB2, 2026-12-09): such an address is named after its host and port, as the address
+//! bar writes them (`127.0.0.1:8080`, `[::1]:3000`); `provider.rs` tests every spelling.
 
 use vellum_link::provider_for;
 
@@ -20,7 +20,6 @@ fn a_named_host_keeps_its_site_name() {
 }
 
 #[test]
-#[ignore = "QA-7 open bug: an IP literal host is named after one octet"]
 fn an_ip_address_is_not_named_after_one_octet() {
     for url in [
         "http://127.0.0.1:8080/page",

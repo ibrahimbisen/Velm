@@ -112,6 +112,10 @@ impl<K: Ord + Clone> Filing<K> {
         out
     }
 
+    fn star_set(&self) -> BTreeSet<&K> {
+        self.starred.iter().collect()
+    }
+
     fn trashed_at(&self) -> BTreeMap<&K, u64> {
         let mut out = BTreeMap::new();
         for (board, at) in &self.trashed {
@@ -158,8 +162,7 @@ pub fn merge<K: Ord + Clone>(base: &Filing<K>, ours: &Filing<K>, theirs: &Filing
     // Boards: folder, star and trash, each its own field.
     let (base_in, our_in, their_in) = (base.folder_of(), ours.folder_of(), theirs.folder_of());
     let (base_bin, our_bin, their_bin) = (base.trashed_at(), ours.trashed_at(), theirs.trashed_at());
-    let starred = |filing: &Filing<K>| filing.starred.iter().collect::<BTreeSet<&K>>();
-    let (base_stars, our_stars, their_stars) = (starred(base), starred(ours), starred(theirs));
+    let (base_stars, our_stars, their_stars) = (base.star_set(), ours.star_set(), theirs.star_set());
     let boards: BTreeSet<&K> = [&base_in, &our_in, &their_in]
         .into_iter()
         .flat_map(BTreeMap::keys)
@@ -172,8 +175,12 @@ pub fn merge<K: Ord + Clone>(base: &Filing<K>, ours: &Filing<K>, theirs: &Filing
     let mut stars = BTreeSet::new();
     let mut bin: BTreeMap<K, u64> = BTreeMap::new();
     for board in boards {
-        let folder = |of: &BTreeMap<&K, &str>| of.get(board).copied();
-        if let Some(name) = pick(folder(&base_in), folder(&our_in), folder(&their_in)) {
+        let folder = pick(
+            base_in.get(board).copied(),
+            our_in.get(board).copied(),
+            their_in.get(board).copied(),
+        );
+        if let Some(name) = folder {
             // Filed into a folder the other side deleted: the folder comes back. See the header.
             folders.entry(name.to_owned()).or_insert(false);
             filed.entry(name.to_owned()).or_default().insert(board.clone());

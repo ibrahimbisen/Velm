@@ -15,9 +15,9 @@ path = "src/main.rs"
 # server, and the whole point of this crate is that it runs on a box with no display. The two
 # things it could have borrowed from there -- `data_directory()` and the `Library` filing
 # model -- are reimplemented instead, because the server's paths differ anyway and copying
-# ~200 lines is cheaper than making a GUI crate a server dependency. (`tests/native_export.rs`
-# uses it as a *dev*-dependency, to hold the export route to the desktop's own bytes; a test
-# binary is not the server.)
+# ~200 lines is cheaper than making a GUI crate a server dependency. (`tests/sidecar.rs` uses
+# it as a *dev*-dependency, to hold the export route to the desktop's own bytes; a test binary
+# is not the server.)
 [dependencies]
 # Miro's clipboard decoder and the import pipeline, for `POST /api/v1/import`. Native only,
 # and that is the whole reason the route exists here rather than in the tab: it reaches
@@ -97,6 +97,6 @@ zip.workspace = true
 # checks: that the server's version covers every change the tab has made. The same pinned
 # version `vellum-doc` already builds, so nothing new is compiled.
 loro.workspace = true
-# `tests/native_export.rs`: the desktop's own export pieces (`BlobAssets`, its text engine),
-# so the route is compared with what the desktop writes rather than with a copy of it.
+# `tests/sidecar.rs`'s export tests: the desktop's own export pieces (`BlobAssets`, its text
+# engine), so the route is compared with what the desktop writes rather than with a copy of it.
 vellum-app = { path = "../vellum-app" }

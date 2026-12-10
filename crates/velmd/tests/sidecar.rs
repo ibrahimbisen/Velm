@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1187,6 +1187,8 @@ struct Site {
     port: u16,
     /// A message each time velmd asks for `/slow`.
     asked: Receiver<()>,
+    /// Every connection anything has opened to this site.
+    connections: Arc<AtomicUsize>,
 }
 
 impl Site {
@@ -1194,14 +1196,21 @@ impl Site {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tell, asked): (Sender<()>, Receiver<()>) = mpsc::channel();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
         thread::spawn(move || {
             for stream in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
                 let Ok(stream) = stream else { continue };
                 let tell = tell.clone();
                 thread::spawn(move || answer(stream, &tell));
             }
         });
-        Self { port, asked }
+        Self { port, asked, connections }
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 }
 
@@ -1315,6 +1324,232 @@ fn a_link_card_is_filled_from_the_page_and_its_pictures_are_stored() {
     assert_eq!(sidecar.get("/api/v1/link-preview").status, 400);
     let file = encoded("file:///etc/passwd");
     assert_eq!(sidecar.get(&format!("/api/v1/link-preview?url={file}")).status, 400);
+}
+
+/// "Fetch link previews" off: the card is made from the address alone, and nothing is asked
+/// of the page's site — not the page, not a picture. Back on, the next card is fetched again.
+#[test]
+fn with_link_previews_off_a_card_is_made_without_the_network() {
+    let site = Site::start();
+    let sidecar = Sidecar::start(&scratch("links-off"));
+    let url = format!("http://127.0.0.1:{}/article", site.port);
+    let card = |url: &str| sidecar.get(&format!("/api/v1/link-preview?url={}&image=1", encoded(url)));
+    let set = |body: &str, if_match: Option<&str>| {
+        let mut headers = vec![("Content-Type", "application/json")];
+        if let Some(revision) = if_match {
+            headers.push(("If-Match", revision));
+        }
+        sidecar.call("POST", "/api/v1/preferences", &headers, body.as_bytes())
+    };
+
+    // The desktop's defaults until the file says otherwise.
+    let preferences = sidecar.get("/api/v1/preferences");
+    assert_eq!(preferences.status, 200, "{}", preferences.text());
+    let answer = preferences.json();
+    assert_eq!(answer["link_previews"], true);
+    assert_eq!(answer["align_objects"], true);
+    assert_eq!(answer["snap_to_grid"], false);
+    assert_eq!(answer["minimap"], false);
+    assert_eq!(preferences.header("etag"), Some(format!("\"{}\"", answer["revision"].as_str().unwrap())));
+
+    let off = set(r#"{"link_previews":false}"#, None);
+    assert_eq!(off.status, 200, "{}", off.text());
+    assert_eq!(off.json()["link_previews"], false);
+    // The library's revision moved with it.
+    let library = sidecar.get("/api/v1/library");
+    assert_eq!(library.header("etag"), off.header("etag"));
+
+    let before = site.connections();
+    let answer = card(&url);
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let answer = answer.json();
+    assert_eq!(answer["url"], url.as_str());
+    assert!(answer["title"].is_null() && answer["description"].is_null(), "{answer}");
+    assert!(answer["thumbnail"].is_null() && answer["favicon"].is_null(), "{answer}");
+    // The site's name from the address alone: its host and port (QA-7), not "0".
+    assert_eq!(answer["provider"], format!("127.0.0.1:{}", site.port));
+    assert_eq!(site.connections(), before, "velmd reached the site with previews off");
+
+    // Kept in the server's own `library.json`, under the desktop's key, beside the rest.
+    let file = sidecar.dir.join("boards").join("library.json");
+    let kept = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    assert_eq!(kept()["link_previews"], false);
+
+    // A stale revision is refused; the current one is not.
+    let stale = set(r#"{"link_previews":true}"#, Some("\"0000\""));
+    assert_eq!(stale.status, 409, "{}", stale.text());
+    let current = library.header("etag").unwrap();
+    let on = set(r#"{"link_previews":true,"snap_to_grid":true,"minimap":true}"#, Some(&current));
+    assert_eq!(on.status, 200, "{}", on.text());
+    let answer = on.json();
+    assert_eq!((answer["link_previews"].clone(), answer["snap_to_grid"].clone()), (json!(true), json!(true)));
+    assert_eq!(answer["minimap"], true);
+    let fetched = card(&url).json();
+    assert_eq!(fetched["title"], "A test article", "{fetched}");
+    assert!(site.connections() > before);
+
+    // `null` is the desktop's default again; the key leaves the file.
+    let reset = set(r#"{"link_previews":null,"minimap":null}"#, None);
+    assert_eq!(reset.json()["link_previews"], true);
+    assert_eq!(reset.json()["minimap"], false);
+    assert!(kept().get("link_previews").is_none() && kept().get("minimap").is_none(), "{}", kept());
+    assert_eq!(kept()["snap_to_grid"], true, "a switch nobody named was changed");
+
+    // Nothing else is a preference, and a preference is a bool.
+    for body in [r#"{"link_previews":"no"}"#, r#"{"theme":"dark"}"#, "[]", "not json"] {
+        let refused = set(body, None);
+        assert_eq!(refused.status, 400, "{body}: {}", refused.text());
+    }
+    let form = sidecar.post_bytes("/api/v1/preferences", "text/plain", b"{}");
+    assert_eq!(form.status, 415, "a form must not be able to change a preference");
+    let no_token = request(sidecar.port, "GET", "/api/v1/preferences", &[], b"");
+    assert_eq!(no_token.status, 401);
+}
+
+/// A board's start view, kept as the desktop keeps it: `start_views` in `library.json`.
+#[test]
+fn a_board_keeps_its_start_view_in_the_library() {
+    let sidecar = Sidecar::start(&scratch("start-view"));
+    let id = create(&sidecar, "Trip plan");
+    let path = format!("/api/v1/boards/{}/start-view", encoded(&id));
+    // The numbers, as numbers: JSON writes `-40.0` as `-40`, and both are the same camera.
+    let camera = |value: &Value| -> Option<Vec<f64>> {
+        value["camera"].as_array().map(|parts| parts.iter().map(|n| n.as_f64().unwrap()).collect())
+    };
+    assert_eq!(sidecar.get(&path).json(), json!({ "camera": null }));
+
+    let set = sidecar.post_json(&path, r#"{"camera":[120.5,-40,0.75]}"#);
+    assert_eq!(set.status, 200, "{}", set.text());
+    assert_eq!(camera(&set.json()), Some(vec![120.5, -40.0, 0.75]));
+    assert_eq!(camera(&sidecar.get(&path).json()), Some(vec![120.5, -40.0, 0.75]));
+    let file = sidecar.dir.join("boards").join("library.json");
+    let kept = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let views = kept()["start_views"].clone();
+    assert_eq!(views.as_array().map(Vec::len), Some(1), "{views}");
+    assert_eq!(views[0]["board"], format!("{id}.vellum"), "not the desktop's shape: {views}");
+    assert_eq!(camera(&views[0]), Some(vec![120.5, -40.0, 0.75]));
+
+    // A second one replaces the first; null takes it away.
+    assert_eq!(camera(&sidecar.post_json(&path, r#"{"camera":[1,2,3]}"#).json()), Some(vec![1.0, 2.0, 3.0]));
+    assert_eq!(kept()["start_views"].as_array().map(Vec::len), Some(1));
+    assert_eq!(sidecar.post_json(&path, r#"{"camera":null}"#).json(), json!({ "camera": null }));
+    assert_eq!(kept()["start_views"], json!([]));
+
+    for body in [r#"{"camera":[1,2,0]}"#, r#"{"camera":[1,2]}"#, r#"{"camera":"x"}"#, r#"{"camera":[1,2,3],"x":1}"#, "{}"] {
+        assert_eq!(sidecar.post_json(&path, body).status, 400, "{body}");
+    }
+    assert_eq!(sidecar.get("/api/v1/boards/nothing-here/start-view").status, 404);
+    assert_eq!(sidecar.post_json("/api/v1/boards/nothing-here/start-view", r#"{"camera":[0,0,1]}"#).status, 404);
+}
+
+// ----- the machine's fonts, for a tab ------------------------------------------------------
+
+/// QA-4: a tab is told which of the machine's faces draw the characters it lacks, and fetches
+/// each one: a single face, that its own engine loads and that then maps those characters.
+///
+/// Every answer is checked against the desktop's own engine on this machine, so the test holds
+/// wherever it runs: a machine with no face for a script lists none.
+#[test]
+fn a_tab_is_sent_the_faces_its_board_needs() {
+    let sidecar = Sidecar::start(&scratch("fonts"));
+    let mut desktop = vellum_text::TextEngine::new().unwrap();
+    let listed = |chars: &str, bold: bool| {
+        let path = format!("/api/v1/fonts?chars={}&bold={}", encoded(chars), u8::from(bold));
+        let answer = sidecar.get(&path);
+        assert_eq!(answer.status, 200, "{chars}: {}", answer.text());
+        answer.json()["faces"].as_array().unwrap().clone()
+    };
+
+    for (chars, bold) in [("שלום", false), ("こんにちは", false), ("مرحبا", true), ("😀", false)] {
+        let faces = listed(chars, bold);
+        let expected = desktop.fallback_faces(chars, bold);
+        assert_eq!(faces.len(), expected.len(), "{chars}: {faces:?}");
+        if cfg!(target_os = "macos") {
+            assert!(!faces.is_empty(), "a Mac has a face for {chars}");
+        }
+        // The tab's engine: the bundle alone, as in a browser.
+        let mut tab = vellum_text::TextEngine::with_fonts(
+            vellum_text::BUNDLED_FONTS.iter().map(|font| font.to_vec()),
+        )
+        .unwrap();
+        let text = vellum_text::StyledText::from_spans([vellum_text::TextSpan::new(
+            chars,
+            vellum_text::SpanStyle { bold, ..vellum_text::SpanStyle::default() },
+        )]);
+        let lacking = tab.uncovered(&text);
+        assert!(!lacking.is_empty(), "the bundle already maps {chars}");
+        for (face, want) in faces.iter().zip(&expected) {
+            let id = face["id"].as_str().unwrap();
+            assert_eq!(id, want.id);
+            assert_eq!(face["family"], want.family.as_str());
+            assert_eq!(face["weight"], want.weight);
+            assert_eq!(face["italic"], want.italic);
+            assert_eq!(face["drawn"], want.drawn);
+            assert_eq!(id.len(), 16);
+            assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+
+            let file = sidecar.get(&format!("/api/v1/fonts/{id}"));
+            assert_eq!(file.status, 200, "{}", file.text());
+            assert_eq!(file.header("content-type").as_deref(), Some("font/sfnt"));
+            assert_eq!(file.header("x-content-type-options").as_deref(), Some("nosniff"));
+            assert_eq!(
+                file.header("cache-control").as_deref(),
+                Some("private, max-age=31536000, immutable")
+            );
+            assert_eq!(Some(file.body.len()), face["bytes"].as_u64().and_then(|n| usize::try_from(n).ok()));
+            let drawn = face["drawn"].as_bool().unwrap();
+            tab.add_fallback_face(file.body, drawn).expect("the file is one font face");
+        }
+        // Covered for its weight: a bold character only by a bold face, as in a browser, and
+        // the desktop may draw a bold run in a regular face. So the regular runs are the check.
+        if !faces.is_empty() && !bold {
+            assert!(tab.uncovered(&text).is_empty(), "{chars} is still missing a face in the tab");
+        }
+    }
+
+    // Latin is in the tab already; spaces and joiners need nothing.
+    assert!(listed("Hello", false).is_empty());
+    assert!(listed(" \u{200d}\t", true).is_empty());
+    assert!(listed("", false).is_empty());
+    // A colour face is sent as its metrics: the tab draws its pictures itself.
+    if cfg!(target_os = "macos") {
+        let emoji = listed("😀", false);
+        assert!(emoji.iter().any(|face| face["drawn"] == true), "{emoji:?}");
+    }
+}
+
+/// The routes' refusals: nothing that names no listed face is ever a file, whatever it spells.
+#[test]
+fn a_font_route_serves_only_the_machines_faces() {
+    let sidecar = Sidecar::start(&scratch("fonts-refused"));
+    for id in [
+        "0123456789abcdef",
+        "0123456789ABCDEF",
+        "0123456789abcde",
+        "..%2F..%2Fetc%2Fpasswd",
+        "%2FSystem%2FLibrary%2FFonts%2FHelvetica.ttc",
+        "",
+    ] {
+        let answer = sidecar.get(&format!("/api/v1/fonts/{id}"));
+        assert_eq!(answer.status, 404, "{id}: {}", answer.text());
+        assert_eq!(answer.text(), "no such font\n", "{id}");
+    }
+    assert_eq!(sidecar.get("/api/v1/fonts").status, 400, "no chars");
+    assert_eq!(sidecar.get("/api/v1/fonts?chars=a&bold=2").status, 400);
+    let long = "%D7%A9".repeat(4 * 1024 / 2 + 1);
+    assert_eq!(sidecar.get(&format!("/api/v1/fonts?chars={long}")).status, 400, "over 4 KiB");
+    // `bold` left out is regular.
+    let plain = sidecar.get(&format!("/api/v1/fonts?chars={}", encoded("שלום")));
+    assert_eq!(plain.status, 200);
+    let regular = sidecar.get(&format!("/api/v1/fonts?chars={}&bold=0", encoded("שלום")));
+    assert_eq!(plain.json(), regular.json());
+
+    // The token, as for every other route of a sidecar.
+    for path in ["/api/v1/fonts?chars=a", "/api/v1/fonts/0123456789abcdef"] {
+        assert_eq!(request(sidecar.port, "GET", path, &[], b"").status, 401, "{path}");
+    }
+    // Read-only.
+    assert_eq!(sidecar.post_json("/api/v1/fonts", "{}").status, 405);
 }
 
 // ----- boards from an older build ---------------------------------------------------------

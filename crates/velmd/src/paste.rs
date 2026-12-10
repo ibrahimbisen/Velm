@@ -45,10 +45,11 @@
 //! **The import runs to completion in memory, before any file is created, and outside the
 //! board lock.** Reversing those two halves is a real defect and not a style question:
 //!
-//! - **`velmd` can never clean up after itself.** It removes no file, by design and by test —
-//!   so a board file created *before* an import that then answers "this was not Miro's" or
-//!   fails halfway is a stray `.vellum` that nothing in this program is permitted to take
-//!   away, ever. Every failure below leaves **zero bytes** on disk.
+//! - **`velmd` can never clean up after itself.** The one file it may remove is a board a
+//!   person deletes permanently from Recently deleted, by design and by test — so a board file
+//!   created *before* an import that then answers "this was not Miro's" or fails halfway is a
+//!   stray `.vellum` that nothing in this program would take away. Every failure below leaves
+//!   **zero bytes** on disk.
 //! - It keeps the expensive half off the lock. `Board::add` is O(n²) in Loro's insert — 1k
 //!   items in 18 ms, 100k in 19.6 s, measured — and at this route's cap that is the better
 //!   part of a second. Only the save is serialised, which is `sync.rs`'s own rule: the lock
@@ -432,8 +433,9 @@ fn free_path(data: &Path, title: &str) -> anyhow::Result<PathBuf> {
 /// `rm x.vellum` rather than `rm -f x.vellum*` puts the items *back*, because the log replays
 /// into the file recreated at that name. So a directory holding a log with no board is not
 /// offering a free name — it is offering somebody else's content to whatever opens there next.
-/// `velmd` never removes a file, so it can never be the cause of that state; it can very
-/// easily be the thing that walks into one.
+/// `velmd` removes a board's files only on Delete permanently, the `.vellum` first and its log
+/// after, so it leaves that state behind only when removing the log fails, which it logs; it
+/// can very easily be the thing that walks into one.
 fn is_free(candidate: &Path) -> bool {
     if candidate.exists() {
         return false;

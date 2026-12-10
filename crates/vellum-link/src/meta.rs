@@ -282,6 +282,14 @@ pub fn absolute(url: &str, base: &str) -> Option<String> {
     Some(resolve(&reference, &page)?.written())
 }
 
+/// The host and port of an http(s) address, as [`absolute`] writes them: the host lowercased,
+/// an IPv6 literal kept in its brackets, credentials gone, and the port `None` when it is the
+/// scheme's own. `None` for an address [`absolute`] would refuse as a page.
+pub(crate) fn host_and_port_of(page: &str) -> Option<(String, Option<u16>)> {
+    let address = page_address(page)?;
+    Some((address.host, address.port))
+}
+
 /// The two schemes a card fetches. They are also the only two the WHATWG rules used here are
 /// written for: both are what the standard calls "special".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

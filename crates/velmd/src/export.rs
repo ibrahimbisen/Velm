@@ -177,9 +177,13 @@ pub(crate) fn ask(query: &str) -> Result<Ask, &'static str> {
 /// What an export is made with: a shaper and a font database, each built on the first export
 /// and kept. Both scan the machine's fonts, which takes a noticeable fraction of a second, so
 /// a server that never exports never pays for it.
+///
+/// The shaper is also the one `fonts.rs` lists and cuts the machine's faces with, so the faces
+/// a tab is sent are the ones the desktop would draw in.
 pub(crate) struct Kit {
     /// The desktop's shaper (`TextEngine::new()`). Behind a lock because shaping needs it
-    /// mutably; an export holds it for the shaping alone, not for the writing.
+    /// mutably; an export holds it for the shaping alone, not for the writing. Reached through
+    /// [`Kit::with_text`].
     text: Mutex<Option<TextEngine>>,
     /// The PNG rasteriser's fonts. Lazy inside: usvg loads the database the first time a
     /// `<text>` needs a face.
@@ -189,6 +193,18 @@ pub(crate) struct Kit {
 impl Kit {
     pub(crate) fn new() -> Self {
         Self { text: Mutex::new(None), fonts: usvg::FontdbResolver::new(font_database) }
+    }
+
+    /// Runs `work` with the shaper, building it the first time. The lock is held for `work`
+    /// and no longer.
+    pub(crate) fn with_text<T>(&self, work: impl FnOnce(&mut TextEngine) -> T) -> anyhow::Result<T> {
+        let mut text =
+            self.text.lock().map_err(|_| anyhow::anyhow!("the text engine lock is poisoned"))?;
+        if text.is_none() {
+            *text = Some(TextEngine::new()?);
+        }
+        let engine = text.as_mut().ok_or_else(|| anyhow::anyhow!("no text engine"))?;
+        Ok(work(engine))
     }
 }
 
@@ -297,16 +313,7 @@ pub(crate) fn render(
     let mut source =
         BoardExport::<Pictures<'_>>::new(&projection, Pictures { blobs, embed: &embed }, title);
     source.load_images();
-    {
-        let mut text =
-            kit.text.lock().map_err(|_| anyhow::anyhow!("the text engine lock is poisoned"))?;
-        if text.is_none() {
-            *text = Some(TextEngine::new()?);
-        }
-        if let Some(engine) = text.as_mut() {
-            source.shape_text(engine);
-        }
-    }
+    kit.with_text(|engine| source.shape_text(engine))?;
     let collect = |source: &BoardExport<'_, Pictures<'_>>| match Scene::collect(source, &scope) {
         Ok(scene) => Ok(Some(scene)),
         // A hidden frame is not in the scene, so it is not there to export.

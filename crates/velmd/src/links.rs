@@ -20,6 +20,14 @@
 //! answers the offline card — its provider, from the host — with nulls, and a picture that
 //! cannot be fetched is a null. 400 only for a missing or non-http(s) `url`.
 //!
+//! # "Fetch link previews"
+//!
+//! The desktop's switch, kept as the desktop keeps it: `link_previews` in this server's
+//! `library.json`, on unless it is `false`, set from a tab by `POST /api/v1/preferences`
+//! (`prefs.rs`). Off, this route makes **no network request at all**, for the page or for a
+//! picture, and answers the offline card: what the desktop's card stays as when its own switch
+//! is off (`poll_visible_link_previews` returns before fetching anything).
+//!
 //! # Only in sidecar mode
 //!
 //! A server that fetches any address it is handed can be pointed at the network it sits in —
@@ -62,6 +70,11 @@ pub(crate) fn handle(server: &Server, query: &str, stream: &TcpStream) -> anyhow
     }
     let want_image = param(query, "image").is_some_and(|value| value == "1" || value == "true");
 
+    // The switch is read on every request, so turning it off holds from the next card on.
+    if !crate::prefs::link_previews_on(server)? {
+        let card = card_json(&LinkCard::offline(url), None, None);
+        return respond(stream, 200, "application/json", card.as_bytes(), origin);
+    }
     let found = fetch(url, want_image, &BlobStore::open(&server.config.blobs)?);
     respond(stream, 200, "application/json", found.as_bytes(), origin)
 }
@@ -99,7 +112,12 @@ fn fetch(url: &str, want_image: bool, store: &BlobStore) -> String {
     // In the desktop's order: the image only when asked for and offered, the icon always.
     let thumbnail = if want_image { keep(card.image.as_deref(), "preview image") } else { None };
     let favicon = keep(card.icon.as_deref(), "icon");
+    card_json(&card, thumbnail.as_deref(), favicon.as_deref())
+}
 
+/// A card as this route answers it: its words, and its two pictures as blob hashes or null.
+/// The card's own picture addresses are not sent: a tab draws what is in the blob store.
+fn card_json(card: &LinkCard, thumbnail: Option<&str>, favicon: Option<&str>) -> String {
     let or_null = |text: Option<&str>| text.map_or_else(|| "null".to_owned(), json_string);
     format!(
         "{{\"url\":{},\"title\":{},\"description\":{},\"provider\":{},\"thumbnail\":{},\
@@ -108,8 +126,8 @@ fn fetch(url: &str, want_image: bool, store: &BlobStore) -> String {
         or_null(card.title.as_deref()),
         or_null(card.description.as_deref()),
         or_null(card.provider.as_deref()),
-        or_null(thumbnail.as_deref()),
-        or_null(favicon.as_deref()),
+        or_null(thumbnail),
+        or_null(favicon),
     )
 }
 
@@ -133,8 +151,8 @@ fn short_error(error: &vellum_link::LinkError) -> String {
     }
 }
 
-/// The raw value of `name` in a query string.
-fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+/// The raw value of `name` in a query string. `fonts.rs` reads its query with it too.
+pub(crate) fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
         (key == name).then_some(value)

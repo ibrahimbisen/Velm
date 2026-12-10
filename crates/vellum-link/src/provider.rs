@@ -162,9 +162,18 @@ fn registrable_label(host: &str) -> Option<&str> {
 
 /// The site's name for a URL: `"YouTube"`, `"AliExpress"`, `"Ls1tech"`.
 ///
-/// `None` only when the URL has no host at all, which is the one case where inventing a name
-/// would be a lie rather than a guess.
+/// An address whose host is an IP address is no site, so it is named after its host and
+/// port, as the browser's address bar writes them: `127.0.0.1:8080`, `192.168.1.20`,
+/// `[::1]:3000`. The rule for names would call `127.0.0.1` "0", after the label before its
+/// last dot (QA-7).
+///
+/// `None` when the URL has no host at all, which is the one case where inventing a name would
+/// be a lie rather than a guess, and for a host that reads as an IP address and is not a valid
+/// one (`1.2.3.4.5`), which no browser opens.
 pub fn provider_for(url: &str) -> Option<String> {
+    if let Some(address) = address_name(url) {
+        return address;
+    }
     let host = host_of(url)?;
     // Exact host, then each parent domain, so `m.youtube.com` finds `youtube.com` while
     // `docs.google.com` is matched before it can fall through to `google.com`.
@@ -180,6 +189,144 @@ pub fn provider_for(url: &str) -> Option<String> {
         }
     }
     Some(capitalise(registrable_label(&host)?))
+}
+
+/// The name of an address whose host is an IP address. See [`provider_for`].
+///
+/// `None` when the host is a name. Otherwise `Some` of the host and any port that is not the
+/// scheme's own, written as the WHATWG URL standard serialises them, so every spelling a
+/// browser reads as one address gets one name: `127.1` and `0x7f.0.0.1` are `127.0.0.1`, and
+/// `[0:0:0:0:0:0:0:1]` is `[::1]`. `Some(None)` for a host the standard reads as IPv4 that is
+/// not a valid address. Credentials are never part of it. An address with no scheme is taken
+/// as https, as [`favicon_url`] takes it.
+fn address_name(url: &str) -> Option<Option<String>> {
+    let url = url.trim();
+    let page = if url.contains("://") { url.to_owned() } else { format!("https://{url}") };
+    let (host, port) = crate::meta::host_and_port_of(&page)?;
+    let host = if let Some(inside) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        match inside.parse::<std::net::Ipv6Addr>() {
+            Ok(address) => format!("[{}]", ipv6_text(address)),
+            Err(_) => return Some(None),
+        }
+    } else if ends_in_a_number(&host) {
+        match ipv4(&host) {
+            Some(address) => address.to_string(),
+            None => return Some(None),
+        }
+    } else {
+        return None;
+    };
+    Some(Some(match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    }))
+}
+
+/// The URL standard's "ends in a number" test: whether a host is to be read as an IPv4
+/// address. Its last label (a trailing dot aside) is decimal digits, or `0x` and hex digits.
+fn ends_in_a_number(host: &str) -> bool {
+    let mut labels: Vec<&str> = host.split('.').collect();
+    if labels.last() == Some(&"") {
+        if labels.len() == 1 {
+            return false;
+        }
+        labels.pop();
+    }
+    let last = labels.last().copied().unwrap_or_default();
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    last.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"))
+        && last.bytes().skip(2).all(|b| b.is_ascii_hexdigit())
+}
+
+/// The URL standard's IPv4 parser: one to four parts, each decimal, `0x` hex or `0` octal, the
+/// last filling the bytes the others leave. `None` where the standard fails.
+fn ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut parts: Vec<&str> = host.split('.').collect();
+    if parts.len() > 1 && parts.last() == Some(&"") {
+        parts.pop();
+    }
+    if parts.len() > 4 {
+        return None;
+    }
+    let numbers = parts.iter().map(|part| ipv4_number(part)).collect::<Option<Vec<u64>>>()?;
+    let (last, leading) = numbers.split_last()?;
+    if leading.iter().any(|&number| number > 255) {
+        return None;
+    }
+    // One to four parts here, so the exponent is one to four.
+    let room = 256_u64.pow(5 - u32::try_from(numbers.len()).ok()?);
+    if *last >= room {
+        return None;
+    }
+    let mut address = *last;
+    for (index, number) in leading.iter().enumerate() {
+        address += number * 256_u64.pow(3 - u32::try_from(index).ok()?);
+    }
+    Some(std::net::Ipv4Addr::from(u32::try_from(address).ok()?))
+}
+
+/// One part of an IPv4 host: `0x` or `0X` then hex (none at all is 0), a leading `0` then
+/// octal, otherwise decimal. An empty part is refused, and so is one too long for any address.
+fn ipv4_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let (digits, radix) = if part.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x")) {
+        (&part[2..], 16)
+    } else if part.len() > 1 && part.starts_with('0') {
+        (&part[1..], 8)
+    } else {
+        (part, 10)
+    };
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// An IPv6 address as the URL standard writes one: lowercase hex pieces without leading zeros,
+/// and the first longest run of two or more zero pieces as `::`. An IPv4-mapped address stays
+/// in hex (`::ffff:102:304`), as a browser writes it.
+fn ipv6_text(address: std::net::Ipv6Addr) -> String {
+    let pieces = address.segments();
+    let mut compress: Option<(usize, usize)> = None;
+    let mut index = 0;
+    while index < pieces.len() {
+        if pieces[index] == 0 {
+            let start = index;
+            while index < pieces.len() && pieces[index] == 0 {
+                index += 1;
+            }
+            let run = index - start;
+            if run > 1 && compress.is_none_or(|(_, longest)| run > longest) {
+                compress = Some((start, run));
+            }
+        } else {
+            index += 1;
+        }
+    }
+    let mut out = String::new();
+    let mut index = 0;
+    while index < pieces.len() {
+        if let Some((start, run)) = compress
+            && index == start
+        {
+            out.push_str(if index == 0 { "::" } else { ":" });
+            index += run;
+            continue;
+        }
+        out.push_str(&format!("{:x}", pieces[index]));
+        if index + 1 < pieces.len() {
+            out.push(':');
+        }
+        index += 1;
+    }
+    out
 }
 
 /// First letter up, the rest untouched — `techforum` becomes `Ls1tech` and `eBay` would keep
@@ -313,6 +460,47 @@ mod tests {
             assert!(!["Com", "Io", "Net"].contains(&name.as_str()), "{url} named {name}");
         }
         assert_eq!(provider_for("no-host-at-all"), None);
+    }
+
+    /// QA-7: an IP address is named after its host and port, as the address bar writes them,
+    /// and never after the label before its last dot ("0" for `127.0.0.1`).
+    #[test]
+    fn an_ip_address_is_named_as_the_address_bar_writes_it() {
+        let cases = [
+            ("http://127.0.0.1:8080/page", "127.0.0.1:8080"),
+            ("http://192.168.1.20/", "192.168.1.20"),
+            // The scheme's own port is not written; another scheme's is.
+            ("https://192.168.1.20:443/a", "192.168.1.20"),
+            ("http://192.168.1.20:443/a", "192.168.1.20:443"),
+            ("http://[::1]:3000/", "[::1]:3000"),
+            ("http://[0:0:0:0:0:0:0:1]/", "[::1]"),
+            ("https://[2001:DB8:0:0:1:0:0:1]/x", "[2001:db8::1:0:0:1]"),
+            ("http://[::ffff:1.2.3.4]/", "[::ffff:102:304]"),
+            // The spellings a browser reads as one IPv4 address.
+            ("http://127.1/", "127.0.0.1"),
+            ("http://0x7f.0.0.1/", "127.0.0.1"),
+            ("http://2130706433/", "127.0.0.1"),
+            ("http://0177.0.0.01:81/", "127.0.0.1:81"),
+            ("http://10.0.0.1./", "10.0.0.1"),
+            // `0x` alone is zero.
+            ("http://1.2.3.0x/", "1.2.3.0"),
+            // Credentials are never part of a name.
+            ("http://user:secret@10.0.0.1:8080/", "10.0.0.1:8080"),
+            // No scheme: https, as everywhere else in this module.
+            ("10.0.0.1:8080/x", "10.0.0.1:8080"),
+        ];
+        for (url, name) in cases {
+            assert_eq!(provider_for(url).as_deref(), Some(name), "{url}");
+        }
+        // Read as IPv4 by a browser, and not a valid address: no browser opens these.
+        for url in ["http://1.2.3.4.5/", "http://256.1.1.1/", "http://1..2/", "http://example.123/"] {
+            assert_eq!(provider_for(url), None, "{url}");
+        }
+        // A name that merely holds digits is still a name.
+        assert_eq!(provider_for("http://1.2.3.4.example.com/").as_deref(), Some("Example"));
+        assert_eq!(provider_for("https://www.youtube.com:8443/watch").as_deref(), Some("YouTube"));
+        // Not the web: still no name.
+        assert_eq!(provider_for("ftp://10.0.0.1/"), None);
     }
 
     /// At the root of the page's own origin: its scheme, its host as written (`www.` and

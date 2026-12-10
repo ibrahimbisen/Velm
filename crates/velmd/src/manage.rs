@@ -36,17 +36,15 @@
 //! nearly always, and "nearly always" is not the standard for a directory holding ~58 boards
 //! that cannot be re-imported.
 //!
-//! # There is no route that deletes a file, and there must not be one
+//! # Nothing here deletes a file
 //!
-//! Not an omission and not a to-do. Deleting a board's file lives in the desktop app's
-//! `Library::purge`, which is reachable from Recently deleted alone and is confirmed; a
-//! browser tab that can be closed by the operating system with no chance to flush is the last
-//! place to put an irreversible verb. `tests/rule_zero.rs` greps this crate for the calls that
-//! would be needed, so adding one is not a thing that can be done quietly.
-//!
-//! What the web's "Delete permanently" and "Empty trash" reach instead is
-//! `library_api::purge`: the board is **hidden** from every route for good, and its file stays
-//! on the disk, byte for byte. Nothing a request can do here makes a board unrecoverable.
+//! Create, duplicate and rename only ever create a file or write inside a document. Deleting a
+//! board is the desktop app's `Library::purge`, reachable from Recently deleted alone and
+//! confirmed, and the tab's "Delete permanently" and "Empty" reach its one equivalent here,
+//! `library_api::purge`: a board already in Recently deleted, its `.vellum` and then its
+//! `-wal`/`-shm`, for a person who may file. `tests/rule_zero.rs` greps this crate for the
+//! calls that would be needed and allows them in `library_api::remove_board` alone, so adding
+//! another is not a thing that can be done quietly.
 //!
 //! # Renaming names the board, not the file
 //!
@@ -632,7 +630,8 @@ mod tests {
     /// directory and the first to finish deleted the other's data. `cargo test` is a parallel
     /// runner. And **nothing is removed, not even here**: the counter makes each directory
     /// unique, so there is no stale state to clear, which is what lets `tests/rule_zero.rs`
-    /// grep this whole crate for `remove_` and expect zero hits with no exemption for tests.
+    /// grep this whole crate for `remove_` and expect no hit outside `library_api::remove_board`,
+    /// with no exemption for tests.
     ///
     /// It takes a name rather than nothing for a second reason worth knowing: a zero-argument
     /// `fn` at a test module's top level is indistinguishable from a test that has lost its

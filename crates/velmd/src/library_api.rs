@@ -166,7 +166,7 @@ pub(crate) fn stem_of(path: &Path) -> Option<&str> {
 }
 
 /// The filing's file name, inside the boards folder.
-const FILING_FILE: &str = "library.json";
+pub(crate) const FILING_FILE: &str = "library.json";
 
 /// The list of boards deleted for good, inside the boards folder. See [`purged`].
 pub(crate) const PURGED_FILE: &str = "purged.log";
@@ -699,7 +699,7 @@ pub(crate) fn receive(
 
 /// Whether an `If-Match` value names `current`. A list, a weak prefix and quotes are all
 /// accepted; `*` matches any revision, which is what it means (RFC 9110 §13.1.1).
-fn matches_revision(sent: &str, current: &str) -> bool {
+pub(crate) fn matches_revision(sent: &str, current: &str) -> bool {
     sent.split(',').map(str::trim).any(|candidate| {
         candidate == "*" || candidate.trim_start_matches("W/").trim_matches('"') == current
     })

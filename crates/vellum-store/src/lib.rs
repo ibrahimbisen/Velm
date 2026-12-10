@@ -48,6 +48,7 @@ pub mod autosave;
 pub mod blob;
 pub mod board_db;
 pub mod error;
+pub mod filing;
 
 pub use autosave::{Autosave, AutosaveConfig, AutosaveStats};
 pub use blob::{BlobReader, BlobStore, Hash, corrupt_blob};
