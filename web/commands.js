@@ -20,9 +20,9 @@
 // Pure: nothing here touches the DOM at import time, so `web/tests/vp_view.test.mjs` runs it in
 // Node.
 
-import { COMMANDS, MENUS, MENU_ORDER, TOOLS } from './commands-table.js';
+import { COMMANDS, MENUS, MENU_ORDER, TOOLS, VERSION } from './commands-table.js';
 
-export { COMMANDS, MENUS, MENU_ORDER, TOOLS };
+export { COMMANDS, MENUS, MENU_ORDER, TOOLS, VERSION };
 
 /** The reason a command the desktop has, and this page does not run, is greyed. */
 export const NOT_HERE = 'Not in the browser yet';
@@ -46,12 +46,15 @@ export const DOCUMENTS = Object.freeze([
  * Who binds each: `tools.js` (undo, redo, select all, duplicate, lock, unlock, front, back,
  * Delete), `pictures.js` (the browser's own cut / copy / paste events), `find.js` (⌘F),
  * `chrome.js` (the bare `+`, `−` and `0` — ⌘ with them is the browser's page zoom), and
- * `board-extras.js` (⌘K, ⌥⌘M, ⌥⌘P, ⇧⌘P, ⌘, ⌘S, ⇧⌘1). A module that registers a command may
- * add its own with `keys` (`arrange.js`: ⌘], ⌘[, ⌘G, ⇧⌘U, ⇧⌘2, ⇧⌘S).
+ * `board-extras.js` (⌘K, ⌥⌘M, ⌥⌘P, ⇧⌘P, ⌘, ⌘S, ⇧⌘1), and `arrange.js` (⌘], ⌘[, ⌘G, ⇧⌘U,
+ * ⇧⌘2, ⇧⌘S — it registers them as its `keys` too; they are here so the library's palette and
+ * shortcut sheet, which have no board and so no `arrange.js`, print them as well). A module
+ * that registers a command may add its own with `keys`, which win.
  */
 export const WEB_KEYS = Object.freeze({
   CommandPalette: ['Mod+K'],
   Save: ['Mod+S'],
+  SaveAs: ['Mod+Shift+S'],
   Undo: ['Mod+Z'],
   Redo: ['Mod+Shift+Z', 'Mod+Y'],
   Find: ['Mod+F'],
@@ -62,12 +65,17 @@ export const WEB_KEYS = Object.freeze({
   Delete: ['Delete', 'Backspace'],
   SelectAll: ['Mod+A'],
   BringToFront: ['Mod+Shift+]'],
+  BringForward: ['Mod+]'],
+  SendBackward: ['Mod+['],
   SendToBack: ['Mod+Shift+['],
+  Group: ['Mod+G'],
+  Ungroup: ['Mod+Shift+U'],
   Lock: ['Mod+Shift+L'],
   Unlock: ['Mod+Alt+L'],
   ZoomIn: ['+'],
   ZoomOut: ['-'],
   ZoomToFit: ['Mod+Shift+1', '0'],
+  ZoomToSelection: ['Mod+Shift+2'],
   ToggleMinimap: ['Mod+Alt+M'],
   TogglePropertiesPanel: ['Mod+Alt+P'],
   PresentationMode: ['Mod+Shift+P'],
@@ -367,12 +375,29 @@ export function shortcutSections(label, { handlerFor = commandHandler } = {}) {
       if (command.menu !== menu) continue;
       const keys = webKeys(command, handlerFor(command.id));
       if (!keys.length) continue;
-      rows.push([command.label, keys.map(label).join(' or ')]);
+      // Two keys that spell the same on this platform (Delete and Backspace are both ⌫ on a
+      // Mac) are one entry, not "⌫ or ⌫".
+      rows.push([command.label, [...new Set(keys.map(label))].join(' or ')]);
     }
     // A menu whose commands all lack bindings earns no heading — the desktop's rule.
     if (rows.length) sections.push({ heading: menu, rows });
   }
   return sections;
+}
+
+/**
+ * `chrome.js` `shortcutLabel`, taught that the key itself may be "+": it splits a spec on "+",
+ * so "+" and "Mod++" (*Zoom in*) would spell as nothing. Every label this page prints goes
+ * through this.
+ */
+export function labelWith(shortcutLabel) {
+  return (spec) => {
+    const text = String(spec || '');
+    if (text === '+' || text.endsWith('++')) {
+      return String(shortcutLabel(`${text.slice(0, -1)}Plus`)).replace(/Plus$/, '+');
+    }
+    return shortcutLabel(text);
+  };
 }
 
 /** *About Velm*, the desktop's sentences with this page's version and server. */

@@ -24,6 +24,8 @@ import {
   installLinkHandoff,
   isFramed,
   parseClock,
+  parseLocale,
+  localeFor,
   parseTheme,
   readOptions,
   sanitizeColors,
@@ -62,6 +64,8 @@ const look = {
   font: null,
   /** The host's 12/24-hour clock, or `null` to follow the language (`embed.js` `parseClock`). */
   clock: null,
+  /** The host's language, or `null` to follow the browser's (`embed.js` `parseLocale`). */
+  locale: null,
 };
 
 /** The board's name for the bar, when the shell said it. */
@@ -204,14 +208,26 @@ function wearTheme(next) {
     look.colors = sanitizeColors(next.colors);
     look.font = sanitizeFont(next.font);
     look.clock = parseClock(next.clock);
+    look.locale = parseLocale(next.locale);
   }
   const applied = applyTheme(document, window, look);
   if (wasmReady) {
+    applyLocale();
     if (typeof velm.set_theme === 'function') velm.set_theme(applied);
     // `false` is a value that is not a hex colour: the palette's own then, never a stale one.
     if (typeof velm.set_accent === 'function' && !velm.set_accent(chromeAccent())) velm.set_accent('');
   }
   return applied;
+}
+
+/**
+ * The language the board reads Han by — the host's, else the browser's — handed to the text
+ * engine, which lays its words out again when that changes how Han is drawn. Called with
+ * every look (so before `start`, and the first frame is drawn in it) and when the browser's
+ * language changes.
+ */
+function applyLocale() {
+  if (typeof velm.velm_set_locale === 'function') velm.velm_set_locale(localeFor(look.locale, window));
 }
 
 /**
@@ -288,6 +304,24 @@ async function optional(path) {
   try {
     return await import(path);
   } catch {
+    return null;
+  }
+}
+
+/**
+ * Mounts one module's part of the board, and answers what the mount answered — or `null`,
+ * with the error in the console, when it threw.
+ *
+ * ⚠ **One module that throws must not stop the ones after it.** They are mounted one after
+ * another and written by different hands; before this, a bad build of any one of them (say
+ * the newest) left the board without its find bar, its exporter or its palette, and the
+ * error took `openBoard` down with it.
+ */
+function mountPart(name, mount) {
+  try {
+    return mount();
+  } catch (error) {
+    console.error(`velm: ${name} did not mount`, error);
     return null;
   }
 }
@@ -487,7 +521,7 @@ async function openBoard(held, board) {
     wearTheme({ theme: wanted ?? systemTheme(window) });
     if (!wanted && window.matchMedia) {
       window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-        wearTheme({ theme: systemTheme(window), colors: look.colors, font: look.font, clock: look.clock });
+        wearTheme({ theme: systemTheme(window), colors: look.colors, font: look.font, clock: look.clock, locale: look.locale });
       });
     }
   }
@@ -495,6 +529,8 @@ async function openBoard(held, board) {
   await init();
   wasmReady = true;
   wearTheme();
+  // The browser's language changed (a host that named none follows it): Han is read anew.
+  window.addEventListener('languagechange', () => applyLocale());
   if (wantPaused && typeof velm.set_paused === 'function') velm.set_paused(true);
   // Read-only reports for a test harness (`web/tests/e2e.mjs`), and only with `?debug=1`:
   // nothing here can change the board.
@@ -511,6 +547,14 @@ async function openBoard(held, board) {
       fonts: () => fontReport(),
       /** QA-6's hold: `holding` until the board can take input, then `released` or `refusing`. */
       held: () => ({ mode: held.mode, size: held.size }),
+      /** The host's locale (`null` when it named none) and the one handed to the engine. */
+      locale: () => ({ host: look.locale, applied: localeFor(look.locale, window) }),
+      /** `velm_edit_report` read: editing on, items selected, a drag, a marquee, items. */
+      edit: () => {
+        if (typeof velm.velm_edit_report !== 'function') return null;
+        const [editing, selected, dragging, marquee, items] = String(velm.velm_edit_report()).split(' ').map(Number);
+        return { editing: editing === 1, selected, dragging: dragging === 1, marquee: marquee === 1, items };
+      },
     });
   }
 
@@ -583,11 +627,13 @@ async function openBoard(held, board) {
   // Started before the board has settled, so the first frames' words are asked for at once.
   const fonts = await optional('./fonts.js');
   if (fonts && typeof fonts.mountFonts === 'function') {
-    fontLoop = fonts.mountFonts(velm, {
-      apiBase: hosted ? apiBase.replace(/\/+$/, '') : '',
-      token: hosted ? null : token,
-      win: loopWindow,
-    });
+    fontLoop = mountPart('fonts.js', () =>
+      fonts.mountFonts(velm, {
+        apiBase: hosted ? apiBase.replace(/\/+$/, '') : '',
+        token: hosted ? null : token,
+        win: loopWindow,
+      }),
+    );
   }
 
   const booted = await settle();
@@ -668,7 +714,7 @@ async function openBoard(held, board) {
   // Find, outside the `editable` gate: a read is wanted most on a board you cannot edit. Mounted
   // after tools.js so its capture keydown registers first — Escape is then a ladder, not a race.
   const { mountFind } = await import('./find.js');
-  mountFind(velm, { canvas, apiBase: hosted ? apiBase.replace(/\/+$/, '') : '' });
+  mountPart('find.js', () => mountFind(velm, { canvas, apiBase: hosted ? apiBase.replace(/\/+$/, '') : '' }));
 
   // VG's export, history and Miro paste — export for every board, the other two only where a
   // change can be saved. Each is skipped if its file is not in this build yet. ⚠ In a host the
@@ -677,19 +723,24 @@ async function openBoard(held, board) {
   const apiRoot = hosted ? apiBase.replace(/\/+$/, '') : '';
   const mountArgs = { canvas, boardId: id, token: hosted ? null : token, apiBase: apiRoot, blobBase, blobSuffix };
   const exporter = await optional('./export.js');
-  if (exporter && typeof exporter.mountExport === 'function') exporter.mountExport(velm, mountArgs);
+  if (exporter && typeof exporter.mountExport === 'function') mountPart('export.js', () => exporter.mountExport(velm, mountArgs));
   if (editable === 'yes') {
     const history = await optional('./history.js');
-    if (history && typeof history.mountHistory === 'function') history.mountHistory(velm, mountArgs);
+    if (history && typeof history.mountHistory === 'function') mountPart('history.js', () => history.mountHistory(velm, mountArgs));
     const importer = await optional('./import.js');
-    if (importer && typeof importer.mountImport === 'function') importer.mountImport(velm, mountArgs);
+    if (importer && typeof importer.mountImport === 'function') {
+      const imported = mountPart('import.js', () => importer.mountImport(velm, mountArgs));
+      // The door the palette's *Import from Miro…* opens (VP-VIEW's board-extras.js), unless
+      // import.js put one there itself.
+      if (imported && typeof imported.open === 'function' && !window.velmImport) window.velmImport = imported;
+    }
     // VF2's link cards filling themselves in from velmd's `/api/v1/link-preview` (sidecar mode
     // only; a server without the route answers 404 and the loop stops asking). Only here,
     // where the board can be edited: a fill is a write. It reads `window.fetch` at each call,
     // so in a host `embed.js` authorises it like every other request.
     const links = await optional('./links.js');
     if (links && typeof links.mountLinkPreviews === 'function') {
-      const loop = links.mountLinkPreviews(velm, { apiBase: apiRoot, token: hosted ? null : token, win: loopWindow });
+      const loop = mountPart('links.js', () => links.mountLinkPreviews(velm, { apiBase: apiRoot, token: hosted ? null : token, win: loopWindow }));
       if (loop) linkPreviews = { module: links, loop };
       // Settings ▸ *Fetch link previews* (VP-VIEW's board-extras.js raises this at its mount
       // with the stored value, and on every change). Off: the loop stops, as velmd then answers
@@ -700,7 +751,7 @@ async function openBoard(held, board) {
           linkPreviews.loop.stop();
           linkPreviews = null;
         } else if (on && !linkPreviews) {
-          const again = links.mountLinkPreviews(velm, { apiBase: apiRoot, token: hosted ? null : token, win: loopWindow });
+          const again = mountPart('links.js', () => links.mountLinkPreviews(velm, { apiBase: apiRoot, token: hosted ? null : token, win: loopWindow }));
           if (again) linkPreviews = { module: links, loop: again };
         }
       });
@@ -708,14 +759,16 @@ async function openBoard(held, board) {
     // VP-ARRANGE's Arrange menu, Zoom to selection, Save as… and the clipboard shared by board
     // tabs (coordination.md 18:30).
     const arrange = await optional('./arrange.js');
-    if (arrange && typeof arrange.mountArrange === 'function') arrange.mountArrange(velm, mountArgs);
+    if (arrange && typeof arrange.mountArrange === 'function') mountPart('arrange.js', () => arrange.mountArrange(velm, mountArgs));
   }
 
   // VP-VIEW's palette (⌘K), shortcuts sheet, About, minimap, start view, presentation and
   // settings (coordination.md 18:45).
   const extras = await optional('./board-extras.js');
   if (extras && typeof extras.mountBoardExtras === 'function') {
-    extras.mountBoardExtras(velm, { ...mountArgs, host, hosted, editable: editable === 'yes', item: params.get('item') });
+    mountPart('board-extras.js', () =>
+      extras.mountBoardExtras(velm, { ...mountArgs, host, hosted, editable: editable === 'yes', item: params.get('item') }),
+    );
   }
 
   // ⚠ **Everything that takes a paste or a drop is mounted now** — pictures.js, tools.js,

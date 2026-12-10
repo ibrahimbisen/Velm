@@ -8,6 +8,9 @@
 // binding (`Mod` = ⌘ on a Mac, Ctrl elsewhere); which of them the browser binds is
 // `palette.js`'s to say.
 
+/** The workspace's version — what the desktop's *About Velm* prints. */
+export const VERSION = "1.1.0";
+
 export const MENUS = Object.freeze(["Board", "Edit", "View", "Preferences"]);
 
 export const COMMANDS = Object.freeze([

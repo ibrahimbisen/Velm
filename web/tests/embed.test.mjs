@@ -19,6 +19,9 @@ import {
   isOpenableLink,
   normalizeApiBase,
   parseClock,
+  parseLocale,
+  localeFor,
+  MAX_LOCALE_CHARS,
   parseHexColor,
   parseTheme,
   readBoardRequest,
@@ -105,7 +108,10 @@ test('velm:init is validated: base, printable token, look, title, link mode, fil
     links: 'host',
     files: 'page',
     settings: 'page',
+    locale: null,
   });
+  assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', locale: 'ja-JP' }, PAGE).locale, 'ja-JP');
+  assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', locale: 'ja JP' }, PAGE).locale, null, 'not a tag: the browser decides');
   assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', settings: 'host' }, PAGE).settings, 'host');
   assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', settings: 'HOST' }, PAGE).settings, 'page', 'only "host" hands settings up');
   assert.equal(readInit({ apiBase: 'http://127.0.0.1:5000', clock: '24' }, PAGE).clock, '24');
@@ -330,6 +336,33 @@ test('the host\'s clock is "12" or "24"; anything else follows the language', ()
   for (const other of ['', ' 24', 'h23', 'h12', '13', 0, null, undefined, {}, ['24'], true]) {
     assert.equal(parseClock(other), null, `${JSON.stringify(other)} is no clock`);
   }
+});
+
+test('the host\'s locale is a tag — BCP 47 or POSIX — or null, which follows the browser', () => {
+  for (const tag of ['ja', 'ja-JP', 'ko-KR', 'zh-Hant-TW', 'en-US-u-hc-h23', 'ja_JP.UTF-8', 'sr_RS@latin', 'fil-PH']) {
+    assert.equal(parseLocale(tag), tag, `${tag} is a locale`);
+  }
+  assert.equal(parseLocale('  ja-JP  '), 'ja-JP', 'trimmed');
+  // `ja` and parts of 16 letters, cut at the limit: `ja-abcdefghijklmnop-…-abcdefghij`.
+  const longest = ['ja', ...Array(4).fill('abcdefghijklmnop')].join('-').slice(0, MAX_LOCALE_CHARS);
+  assert.equal(longest.length, MAX_LOCALE_CHARS);
+  assert.equal(parseLocale(longest), longest, 'at the limit');
+  assert.equal(parseLocale(`${longest}x`), null, 'one past it');
+  for (const other of ['', '   ', 'j', 'C', '1a', 'ja JP', 'ja--JP', 'ja-', '-ja', 'ja-JP;q=0.9', 'ja,ko', 'ja-<b>', 'ja-' + 'a'.repeat(17), 12, null, undefined, {}, ['ja'], true]) {
+    assert.equal(parseLocale(other), null, `${JSON.stringify(other)} is no locale`);
+  }
+});
+
+test('a board reads Han by the host\'s locale, else the browser\'s, else nothing', () => {
+  const browser = (language) => ({ navigator: { language } });
+  assert.equal(localeFor('ja-JP', browser('en-US')), 'ja-JP', 'the host wins');
+  assert.equal(localeFor(null, browser('ko-KR')), 'ko-KR', 'no host locale: the browser');
+  assert.equal(localeFor('not a tag', browser('ko-KR')), 'ko-KR', 'a bad host locale: the browser');
+  assert.equal(localeFor(null, browser('')), '', 'neither');
+  assert.equal(localeFor(null, browser('junk tag')), '', 'a browser language that is no tag');
+  assert.equal(localeFor(null, { navigator: {} }), '');
+  assert.equal(localeFor(null, {}), '');
+  assert.equal(localeFor(null, null), '');
 });
 
 test('applyTheme puts the clock on <html> with the look, and a look without one takes it off', () => {

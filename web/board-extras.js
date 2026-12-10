@@ -19,6 +19,7 @@ import {
   chordMatches,
   commandHandler,
   isMacPlatform,
+  labelWith,
   registerCommand,
   NOT_HERE,
 } from './commands.js';
@@ -148,7 +149,7 @@ export function mountBoardExtras(mod, options = {}) {
       return true;
     }
   })();
-  const label = (spec) => shortcutLabel(spec);
+  const label = labelWith(shortcutLabel);
   const context = () => boardContext(mod, { boardId });
 
   // ── settings, and applying them to this board ─────────────────────────
@@ -273,9 +274,19 @@ export function mountBoardExtras(mod, options = {}) {
     if (typeof win.velmShowLibrary === 'function') win.velmShowLibrary();
     else win.location.assign(libraryLink());
   };
-  const closeBoard = (sentence = '') => {
-    if (host && framed) host.post('velm:close-board', sentence ? { say: sentence } : {});
-    else {
+  /**
+   * The tab goes, as the desktop's *Close board*. `discard` after *Delete board…*: the edits
+   * are already pushed, and the board is in Recently deleted, so the shell closes the tab without
+   * pushing again (the desktop's `discard_board`); a plain close pushes first and asks before it
+   * would lose an edit, as the tab's ✕ does.
+   */
+  const closeBoard = (sentence = '', { discard = false } = {}) => {
+    if (host && framed) {
+      const fields = {};
+      if (sentence) fields.say = sentence;
+      if (discard) fields.discard = true;
+      host.post('velm:close-board', fields);
+    } else {
       if (sentence) toast(sentence);
       win.location.assign(libraryLink());
     }
@@ -583,7 +594,7 @@ export function mountBoardExtras(mod, options = {}) {
       await flush();
       await editFiling((filing) => trash(filing, boardId, Math.round(Date.now() / 1000)));
       // The desktop's sentence, and the tab goes (`LibraryEvent::Delete`).
-      closeBoard(`“${boardTitle || 'The board'}” moved to Recently deleted`);
+      closeBoard(`“${boardTitle || 'The board'}” moved to Recently deleted`, { discard: true });
     },
   });
   offer('CloseBoard', { run: () => closeBoard() });
@@ -628,8 +639,13 @@ export function mountBoardExtras(mod, options = {}) {
     available: () => (has('velm_select_all', 'select_all') ? true : NOT_HERE),
     run: () => call(['velm_select_all', 'select_all']),
   });
-  for (const [id, verb] of [['BringToFront', 'bring_to_front'], ['BringForward', 'bring_forward'], ['SendBackward', 'send_backward'], ['SendToBack', 'send_to_back']]) {
-    offer(id, { available: needs(id, 'transform_selection'), run: () => call(['transform_selection'], JSON.stringify(verb)) });
+  // The four depth verbs are `arrange.js`'s (VP-ARRANGE, 19:15): it runs the desktop's rules
+  // (locked items skipped, one step past one sibling) and is mounted on every board this tab can
+  // edit. On one it cannot, nobody runs them, and the palette says why rather than "not here".
+  if (!editable) {
+    for (const id of ['BringToFront', 'BringForward', 'SendBackward', 'SendToBack']) {
+      offer(id, { available: () => READ_ONLY, run: () => {} });
+    }
   }
   offer('Lock', { available: needs('Lock', 'style_selection'), run: () => call(['style_selection'], JSON.stringify({ locked: true })) });
   offer('Unlock', { available: needs('Unlock', 'style_selection'), run: () => call(['style_selection'], JSON.stringify({ locked: false })) });
@@ -790,9 +806,13 @@ export function mountBoardExtras(mod, options = {}) {
   const mac = isMacPlatform(win.navigator);
   const onKey = (event) => {
     if (event.defaultPrevented || event.isComposing) return;
-    // A dialog owns the keyboard (the palette has its own ⌘K), and presenting owns its keys.
-    if (doc.querySelector('dialog[open]')) return;
+    // A dialog owns the keyboard (the palette has its own ⌘K) — except that ⇧⌘P, pressed
+    // while presenting, leaves, as the desktop's toggle does.
+    const open = doc.querySelector('dialog[open]');
+    const presenting = Boolean(open && open.classList.contains('velm-present'));
+    if (open && !presenting) return;
     for (const [id, spec] of OWN_KEYS) {
+      if (presenting && id !== 'PresentationMode') continue;
       if (!chordMatches(spec, event, mac)) continue;
       // A key whose command does not run here is left to the browser, not swallowed.
       const handler = commandHandler(id);

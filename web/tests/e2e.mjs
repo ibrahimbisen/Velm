@@ -1487,7 +1487,7 @@ async function hostedRun(cdp) {
     check(fonts.loaded.every((f) => !f.drawn || f.bytes < 4e6), 'a colour face came whole, not as metrics');
 
     // On screen: ink in every sticky, and the emoji in colour.
-    await until('nothing selected', () => run(page, `return Number(String(frontWindow().velm_edit_report_for_tests ? '' : '') || 0) === 0;`));
+    await until('the eight drawn, nothing selected', () => run(page, `const e = frontWindow().velmReports.edit(); return e.items === ${samples.length} && e.selected === 0;`));
     await page.cdp.send('Page.bringToFront', {}, page.sessionId);
     await run(page, `await new Promise((done) => frontWindow().requestAnimationFrame(() => frontWindow().requestAnimationFrame(done))); return true;`);
     const { data } = await page.cdp.send('Page.captureScreenshot', { format: 'png' }, page.sessionId);
@@ -1510,6 +1510,118 @@ async function hostedRun(cdp) {
       else check(red < 10, `red in the ${spot.script} sticky (${red} pixels)`);
     }
     await run(page, `velmWindow().velmShell.closeTab(${JSON.stringify(scripts.id)}); return true;`);
+  });
+
+  await step('hosted: the host\'s locale decides how Han without kana or Hangul is drawn: the browser\'s (Chinese for en-US), Japanese for ja-JP, and back', async () => {
+    if (!tabBooted) {
+      console.log('     (skipped: no board booted here; WebGPU is checked in a headed run)');
+      return;
+    }
+    // Kanji only: nothing in the words says which language they are in.
+    const kanji = '直骨東京';
+    const facesFor = async (chars) => {
+      const answer = await api('GET', `/api/v1/fonts?chars=${encodeURIComponent(chars)}`);
+      return answer.faces.map((face) => face.id).sort().join(',');
+    };
+    // What velmd's desktop shaper draws each reading in. One face for both (a machine with a
+    // single CJK font) leaves nothing to tell apart on screen.
+    const twoFaces = (await facesFor(kanji)) !== (await facesFor(`${kanji}の`));
+
+    const board = await api('POST', '/api/v1/boards', 'Kanji', 'text/plain');
+    await run(page, `hostSend('velm:set-theme', { theme: 'light' }); hostSend('velm:open-board', { id: ${JSON.stringify(board.id)} }); return true;`);
+    await until('Kanji ready in front', () =>
+      run(page, `const t = ${tabOf(board.id)}; return velmWindow().velmShell.active === ${JSON.stringify(board.id)} && Boolean(t) && t.state === 'ready' && Boolean(frontWindow());`),
+      { timeout: 60000 });
+    await until('the font loop mounted', () => run(page, `const r = frontWindow().velmReports.fonts(); return r.mounted === true && r.live === true;`), { timeout: 15000 });
+    const fonts = () => run(page, `const r = frontWindow().velmReports.fonts(); return { ...r, board: /^[{]/.test(r.board) ? JSON.parse(r.board) : r.board };`);
+    const locale = () => run(page, `return { ...frontWindow().velmReports.locale(), browser: frontWindow().navigator.language };`);
+    const first = await locale();
+    console.log(`     the browser's language: ${first.browser}; the host named none`);
+    check(first.host === null && first.applied === first.browser, `the locale applied: ${JSON.stringify(first)}`);
+    const expected = /^ja/i.test(first.browser) ? 'japanese' : /^ko/i.test(first.browser) ? 'korean' : 'chinese';
+    check((await fonts()).board.lang === expected, `Han is not read as ${expected} by ${first.browser}`);
+    // Whether naming Japanese should change what is on screen here.
+    const switching = twoFaces && expected !== 'japanese';
+
+    const box = await run(page, `
+      const outer = document.getElementById('velm').getBoundingClientRect();
+      const frame = ${frameOf(board.id)}.getBoundingClientRect();
+      const canvas = frontWindow().document.getElementById('canvas').getBoundingClientRect();
+      return { x: outer.left + frame.left + canvas.left, y: outer.top + frame.top + canvas.top, w: canvas.width, h: canvas.height };`);
+    const centre = { x: Math.round(box.x + box.w / 2), y: Math.round(box.y + box.h / 2) };
+    const mouse = (type, x, y) =>
+      page.cdp.send('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: type === 'mouseMoved' ? 0 : 1 }, page.sessionId);
+    await mouse('mouseMoved', centre.x, centre.y);
+    check(await run(page, `return paste(${JSON.stringify(kanji)});`), 'the paste was not taken');
+    // Off the sticky: its selection goes, so only the words differ between the pictures.
+    const empty = { x: centre.x, y: Math.round(box.y + box.h * 0.92) };
+    await mouse('mouseMoved', empty.x, empty.y);
+    await mouse('mousePressed', empty.x, empty.y);
+    await mouse('mouseReleased', empty.x, empty.y);
+    await until('the sticky drawn, nothing selected', () => run(page, `const e = frontWindow().velmReports.edit(); return e.items === 1 && e.selected === 0;`));
+
+    /** The loop at rest: nothing out or waiting, every block with every glyph. */
+    const settled = (more = () => true) => until('the font loop at rest, no missing glyph', async () => {
+      const r = await fonts();
+      return r.off === false && r.out === 0 && r.queued === 0 && typeof r.board === 'object' && r.board.missing === 0 && r.board.blocks >= 1 && more(r) ? r : false;
+    }, { timeout: 60000 });
+    /** The sticky's pixels, after two frames. */
+    const picture = async () => {
+      await page.cdp.send('Page.bringToFront', {}, page.sessionId);
+      await run(page, `await new Promise((done) => frontWindow().requestAnimationFrame(() => frontWindow().requestAnimationFrame(done))); return true;`);
+      const { data } = await page.cdp.send('Page.captureScreenshot', { format: 'png' }, page.sessionId);
+      const shot = decodePng(Buffer.from(data, 'base64'));
+      const pixels = [];
+      for (let y = centre.y - 110; y <= centre.y + 110; y += 1) {
+        for (let x = centre.x - 95; x <= centre.x + 95; x += 1) pixels.push(shot.pixel(x, y));
+      }
+      return { pixels, png: Buffer.from(data, 'base64') };
+    };
+    const differing = (a, b) => a.pixels.filter((p, i) => Math.max(...p.map((v, c) => Math.abs(v - b.pixels[i][c]))) > 40).length;
+    const ids = (r) => r.loaded.map((face) => face.id);
+    const keep = (name, shot) => {
+      const file = path.join(temp, `${name}.png`);
+      fs.writeFileSync(file, shot.png);
+      shots.push(file);
+    };
+
+    const before = await settled((r) => r.loaded.length >= 1);
+    const asBrowser = await picture();
+    keep('hosted-kanji-browser', asBrowser);
+    console.log(`     ${expected}: ${before.loaded.map((face) => face.family).join(', ')}`);
+
+    // The host names Japanese: through the shell to every tab, live.
+    await run(page, `hostSend('velm:set-theme', { theme: 'light', locale: 'ja-JP' }); return true;`);
+    await until('the tab told ja-JP', async () => {
+      const now = await locale();
+      return now.host === 'ja-JP' && now.applied === 'ja-JP';
+    });
+    await until('Han read as Japanese', async () => (await fonts()).board.lang === 'japanese');
+    const japanese = await settled((r) => !switching || r.loaded.some((face) => !ids(before).includes(face.id)));
+    const asJapanese = await picture();
+    keep('hosted-kanji-japanese', asJapanese);
+    const changed = differing(asBrowser, asJapanese);
+    console.log(`     japanese: ${japanese.loaded.map((face) => face.family).join(', ')}; ${changed} pixels changed`);
+    if (switching) {
+      check(changed >= 200, `the kanji look the same in Japanese (${changed} pixels changed)`);
+    } else {
+      console.log('     (one face for both readings here, or the browser is Japanese already: nothing to tell apart)');
+    }
+
+    // A look without a locale: the browser's language again, and the first picture back.
+    await run(page, `hostSend('velm:set-theme', { theme: 'light' }); return true;`);
+    await until('the tab back on the browser\'s language', async () => {
+      const now = await locale();
+      return now.host === null && now.applied === now.browser;
+    });
+    await until(`Han read as ${expected} again`, async () => (await fonts()).board.lang === expected);
+    const after = await settled();
+    const back = await picture();
+    const drift = differing(asBrowser, back);
+    console.log(`     back: ${drift} pixels differ from the first picture; ${after.loaded.length} faces, ${after.asked} list requests`);
+    check(drift <= 20, `the kanji did not come back as they were (${drift} pixels differ)`);
+    check(after.loaded.length === japanese.loaded.length, 'going back fetched another face');
+    await run(page, `velmWindow().velmShell.closeTab(${JSON.stringify(board.id)}); return true;`);
   });
 
   await step('hosted: Import from Miro opens the desktop\'s four-step panel', async () => {

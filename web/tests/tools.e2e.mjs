@@ -5,6 +5,10 @@
 // parts the pure tests (`crates/vellum-web/tests/tools_logic.rs`) can only check in pieces.
 //
 //   node web/tests/tools.e2e.mjs [--velmd <path>] [--chrome <path>] [--dist web/dist] [--keep]
+//                                [--only <words>]
+//
+// `--only` runs just the steps whose name holds the words. Most steps go on from the board the
+// one before left, so it is for the self-contained ones (each opens a board of its own).
 //
 // Needs a built bundle (`scripts/build-web.sh`), a built velmd (`cargo build -p velmd`) and a
 // Chrome with WebGPU (headless works: the board draws on a real adapter). Only Node's own
@@ -21,6 +25,7 @@
 // the screenshots, and prints where).
 
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -35,13 +40,14 @@ const REPO = path.resolve(HERE, '..', '..');
 // ── arguments ────────────────────────────────────────────────────────────────
 
 function parseArgs(argv) {
-  const out = { velmd: null, chrome: null, dist: path.join(REPO, 'web', 'dist'), keep: false };
+  const out = { velmd: null, chrome: null, dist: path.join(REPO, 'web', 'dist'), keep: false, only: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--velmd') out.velmd = argv[++i];
     else if (arg === '--chrome') out.chrome = argv[++i];
     else if (arg === '--dist') out.dist = path.resolve(argv[++i]);
     else if (arg === '--keep') out.keep = true;
+    else if (arg === '--only') out.only = argv[++i];
     else throw new Error(`unknown argument ${arg}`);
   }
   if (!out.velmd) {
@@ -107,6 +113,7 @@ function check(condition, message) {
 
 /** One named check. A failure is reported and the run goes on: later steps say more. */
 async function step(name, run) {
+  if (args.only && !name.includes(args.only)) return;
   const began = Date.now();
   try {
     await run();
@@ -130,11 +137,21 @@ function freePort() {
 }
 
 /** velmd serving the bundle itself on loopback with no token: the standalone page. */
-async function startVelmd(dataDir) {
+/**
+ * velmd serving the bundle on loopback. `sidecar: true` runs it as an app runs it, with a token,
+ * which is the only way it serves the machine's fonts (`crates/velmd/src/fonts.rs`): the page
+ * then signs in with `?token=` as a standalone link does, and `token` is the harness's own.
+ */
+async function startVelmd(dataDir, { sidecar = false } = {}) {
   const port = await freePort();
   const env = { ...process.env };
   delete env.VELMD_TOKEN;
-  const child = spawn(args.velmd, ['serve', '--data-dir', dataDir, '--port', String(port), '--web', args.dist], {
+  const token = sidecar ? randomBytes(32).toString('hex') : null;
+  if (token) env.VELMD_TOKEN = token;
+  const argv = ['serve', '--data-dir', dataDir, '--port', String(port), '--web', args.dist];
+  if (sidecar) argv.splice(1, 0, '--sidecar');
+  // A sidecar leaves when its stdin closes, as when its app goes away: the pipe stays open.
+  const child = spawn(args.velmd, argv, {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -146,8 +163,9 @@ async function startVelmd(dataDir) {
   child.stdout.resume();
   child.on('exit', () => children.delete(child));
   const base = `http://127.0.0.1:${port}/`;
-  await until('velmd', async () => (await fetch(`${base}api/v1/health`)).ok, { timeout: 30000 });
-  return { child, base };
+  const headers = token ? { authorization: `Bearer ${token}` } : {};
+  await until('velmd', async () => (await fetch(`${base}api/v1/health`, { headers })).ok, { timeout: 30000 });
+  return { child, base, token, headers };
 }
 
 // ── Chrome over the DevTools protocol ────────────────────────────────────────
@@ -1396,36 +1414,42 @@ async function run(page, base, board) {
     await ask(`
       const chrome = await import('/chrome.js');
       const { ICONS } = await import('/icons.js');
+      // Beside the real ones (board-extras.js's minimap at order 10, arrange.js's Zoom to
+      // selection), under names of their own.
+      window.__viewBefore = q('.velm-chrome-view-extras').childElementCount;
       window.__mini = { on: false, runs: 0 };
-      window.__offView = chrome.addViewAction({ id: 'test-minimap', label: 'Minimap', icon: ICONS.minimap, hint: 'M',
-        order: 10, run: () => { window.__mini.on = !window.__mini.on; window.__mini.runs += 1; }, pressed: () => window.__mini.on });
-      window.__zoom = { available: 'Select something first', runs: 0 };
-      window.__offZoom = chrome.addZoomAction({ id: 'test-zoom-selection', label: 'Zoom to selection', hint: 'S',
+      window.__offView = chrome.addViewAction({ id: 'test-toggle', label: 'Test toggle', icon: ICONS.minimap, hint: 'T',
+        order: 20, run: () => { window.__mini.on = !window.__mini.on; window.__mini.runs += 1; }, pressed: () => window.__mini.on });
+      window.__zoom = { available: 'Select a test region first', runs: 0 };
+      window.__offZoom = chrome.addZoomAction({ id: 'test-zoom-region', label: 'Zoom to test region', hint: 'R',
         run: () => { window.__zoom.runs += 1; }, available: () => window.__zoom.available });
       return true;`);
     try {
-      // The toggle: first in the island, a rule after it, as the Mac's minimap button.
+      // The toggle: at the island's start, after the minimap (order 20 to its 10), a rule after
+      // the last of them, as the Mac's minimap button.
       const island = await ask(`
-        const mini = q('.velm-chrome-view [data-action="test-minimap"]');
+        const mini = q('.velm-chrome-view [data-action="test-toggle"]');
+        const real = q('.velm-chrome-view [data-action="minimap"]');
         const out = q('.velm-chrome-view [aria-label="Zoom out"]');
         const rule = mini && mini.nextElementSibling;
-        return { mini: box(mini), out: box(out), rule: rule ? rule.className : null, pressed: mini && mini.getAttribute('aria-pressed'),
+        return { mini: box(mini), out: box(out), real: real ? box(real) : null, rule: rule ? rule.className : null, pressed: mini && mini.getAttribute('aria-pressed'),
           title: mini && mini.title, label: mini && mini.getAttribute('aria-label'), disabled: mini && mini.disabled,
           ground: mini && getComputedStyle(mini).backgroundColor };`);
-      check(island.mini && island.out && island.mini.right <= island.out.x, `not first: ${J(island)}`);
+      check(island.mini && island.out && island.mini.right <= island.out.x, `not before the zoom: ${J(island)}`);
+      check(!island.real || island.real.right <= island.mini.x, `order 20 is not after the minimap's 10: ${J(island)}`);
       check(island.rule === 'velm-chrome-rule', `no rule after it: ${J(island)}`);
-      check(island.pressed === 'false' && island.title === 'Minimap (M)' && island.label === 'Minimap' && !island.disabled, J(island));
+      check(island.pressed === 'false' && island.title === 'Test toggle (T)' && island.label === 'Test toggle' && !island.disabled, J(island));
       await click(page, island.mini.cx, island.mini.cy);
-      const on = await until('pressed', () => ask(`const n = q('[data-action="test-minimap"]');
+      const on = await until('pressed', () => ask(`const n = q('[data-action="test-toggle"]');
         return n.getAttribute('aria-pressed') === 'true' ? { runs: window.__mini.runs, ground: getComputedStyle(n).backgroundColor } : null;`));
       check(on.runs === 1, `ran ${on.runs} times`);
       await mouse(page, 'mouseMoved', 1000, 660);
       await screenshot(page, 'view-island-toggle');
-      const ground = await ask(`return getComputedStyle(q('[data-action="test-minimap"]')).backgroundColor;`);
+      const ground = await ask(`return getComputedStyle(q('[data-action="test-toggle"]')).backgroundColor;`);
       check(ground !== island.ground, `the pressed look is the plain one: ${ground}`);
       // Flipped some other way (a key, the palette): shown on the next frames.
       await ask(`window.__mini.on = false; return true;`);
-      await until('released by the frame poll', () => ask(`return q('[data-action="test-minimap"]').getAttribute('aria-pressed') === 'false';`), { timeout: 2000 });
+      await until('released by the frame poll', () => ask(`return q('[data-action="test-toggle"]').getAttribute('aria-pressed') === 'false';`), { timeout: 2000 });
 
       // The zoom menu: the row after Zoom to fit, greyed with the reason, then run.
       const zoomRows = async () => {
@@ -1436,21 +1460,22 @@ async function run(page, base, board) {
       };
       let rows = await zoomRows();
       const fitAt = rows.findIndex((r) => r.label === 'Zoom to fit');
-      check(fitAt >= 0 && rows[fitAt + 1] && rows[fitAt + 1].label === 'Zoom to selection', `not after fit: ${J(rows.map((r) => r.label))}`);
-      check(rows[fitAt + 1].disabled && rows[fitAt + 1].title === 'Select something first', `not greyed with why: ${J(rows[fitAt + 1])}`);
+      const testAt = rows.findIndex((r) => r.label === 'Zoom to test region');
+      check(fitAt >= 0 && testAt > fitAt, `not after fit: ${J(rows.map((r) => r.label))}`);
+      check(rows[testAt].disabled && rows[testAt].title === 'Select a test region first', `not greyed with why: ${J(rows[testAt])}`);
       await key(page, 'Escape');
       await ask(`window.__zoom.available = true; return true;`);
       rows = await zoomRows();
-      const row = rows.find((r) => r.label === 'Zoom to selection');
+      const row = rows.find((r) => r.label === 'Zoom to test region');
       check(!row.disabled && !row.title, `still greyed: ${J(row)}`);
       await click(page, row.b.cx, row.b.cy);
       await until('the row ran', () => ask(`return window.__zoom.runs === 1 && q('.velm-chrome-menu').hidden;`), { timeout: 2000 });
 
       // Taken back out: no button, no rule, no row.
       await ask(`window.__offView(); window.__offZoom(); return true;`);
-      check(await ask(`return !q('[data-action="test-minimap"]') && !q('.velm-chrome-view-extras').childElementCount;`), 'the toggle stayed');
+      check(await ask(`return !q('[data-action="test-toggle"]') && q('.velm-chrome-view-extras').childElementCount === window.__viewBefore;`), 'the toggle stayed');
       rows = await zoomRows();
-      check(!rows.some((r) => r.label === 'Zoom to selection'), 'the row stayed');
+      check(!rows.some((r) => r.label === 'Zoom to test region'), 'the row stayed');
       await key(page, 'Escape');
 
       // tools.js: rows carry their key, and another module's rows go in before the menu is placed.
@@ -1579,6 +1604,75 @@ async function run(page, base, board) {
     }
     await screenshot(page, 'dark-mindmap');
     check(light > 400, `only ${light} light pixels in the mind map: its ink is not legible on the dark canvas`);
+  });
+
+  // ── QA-4 in the widgets ────────────────────────────────────────────────────
+  await step('every script in every widget: Arabic, Japanese and emoji in a table, a kanban card, a mind-map node and a chart; Thai in the chart alone', async () => {
+    // Fonts come only from a sidecar velmd: this step's board is on one of its own.
+    const sidecarData = path.join(temp, 'fonts-data');
+    fs.mkdirSync(sidecarData);
+    const sidecar = await startVelmd(sidecarData, { sidecar: true });
+    const route = await fetch(`${sidecar.base}api/v1/fonts?chars=${encodeURIComponent('ก')}`, { headers: sidecar.headers });
+    check(route.status === 200, `the sidecar's font list answered ${route.status}: build velmd again`);
+    const fresh = await (await fetch(`${sidecar.base}api/v1/boards`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain', ...sidecar.headers },
+      body: 'Every script',
+    })).json();
+    await navigate(page, `${sidecar.base}index.html?board=${fresh.id}&token=${sidecar.token}&debug=1&theme=light`);
+    await until('boot', () => ask(`const s = window.velmReports && velmReports.boot(); return Boolean(s) && s.state === 'ready';`), { timeout: 60000 });
+    await until('the palette', () => ask(`return Boolean(tool('Shape'));`));
+    await until('the font loop', () => ask(`const r = velmReports.fonts(); return r.mounted && r.live && !r.off;`), { timeout: 15000 });
+    await sleep(300);
+    const words = 'مرحبا 東京へようこそ 🍎';
+    const edit = async (op) => {
+      const said = await ask(`return m.velm_widget_edit(${J(J(op))});`);
+      check(said === '', `${op.op}: ${said}`);
+    };
+    // Far apart at 50%, so each lands on bare board.
+    await ask(`m.zoom_by(0.5); return true;`);
+    await settle();
+    await placeWidget('Table', 260, 180);
+    await edit({ op: 'cell_text', row: 1, col: 0, text: words });
+    await placeWidget('Kanban board', 760, 180);
+    const kanban = await describe();
+    await edit({ op: 'rename_card', card: kanban.columns[0].cards[0].id, label: words });
+    await placeWidget('Mind map', 260, 520);
+    const map = await describe();
+    await edit({ op: 'rename_node', node: map.focus, text: words });
+    await placeWidget('Chart', 760, 520);
+    for (const [index, name] of ['مرحبا', '東京へようこそ', '🍎'].entries()) await edit({ op: 'category_name', index, name });
+    // A script nothing else on the board has: only the chart's measurement can ask for it.
+    await edit({ op: 'add_category', name: 'กราฟ' });
+    await escape();
+    await ask(`m.fit_board(); return true;`);
+    await settle();
+
+    // Every widget laid out, none of its measured labels short of a glyph — the chart's Thai
+    // included, which nothing draws — and every drawn block whole; the loop idle with faces in.
+    const reports = () => ask(`return { widgets: JSON.parse(m.velm_widget_font_report()), drawn: JSON.parse(m.velm_font_report()), fonts: velmReports.fonts() };`);
+    const whole = (label) => until(label, async () => {
+      const now = await reports();
+      const kinds = ['table', 'kanban', 'mindmap', 'chart'];
+      const laid = kinds.every((k) => now.widgets[k].widgets === 1 && now.widgets[k].labels > 0);
+      const measured = kinds.every((k) => now.widgets[k].missing === 0);
+      const idle = now.fonts.out === 0 && now.fonts.queued === 0 && now.fonts.loaded.length > 0;
+      return laid && measured && idle && now.drawn.blocks > 0 && now.drawn.missing === 0 ? now : null;
+    }, { timeout: 90000 }).catch(async (error) => {
+      throw new Error(`${error.message} — ${J(await reports())}`);
+    });
+    const done = await whole('every widget measured and drawn with its faces');
+    const faces = done.fonts.loaded.map((face) => face.family);
+    check(faces.length >= 4, `four scripts, yet only the faces ${J(faces)}`);
+    check(new Set(done.fonts.loaded.map((face) => face.id)).size === faces.length, `a face was fetched twice: ${J(faces)}`);
+    console.log(`     faces: ${faces.join(', ')}; ${J(done.widgets)}`);
+    await screenshot(page, 'every-script-widgets');
+
+    // The same board in a fresh dark tab: asked for again, from nothing, and whole again.
+    await navigate(page, `${sidecar.base}index.html?board=${fresh.id}&token=${sidecar.token}&debug=1&theme=dark`);
+    await until('boot', () => ask(`const s = window.velmReports && velmReports.boot(); return Boolean(s) && s.state === 'ready';`), { timeout: 60000 });
+    await whole('the dark tab measured and drawn with its faces');
+    await screenshot(page, 'every-script-widgets-dark');
   });
 }
 

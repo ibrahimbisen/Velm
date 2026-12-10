@@ -122,6 +122,38 @@ export function parseClock(value) {
   return CLOCKS.includes(said) ? said : null;
 }
 
+/** The longest locale tag taken from a host: far longer than any real one, BCP 47 or POSIX. */
+export const MAX_LOCALE_CHARS = 64;
+
+/**
+ * The language the host app is shown in, as a locale tag — `ja-JP`, `ko`, `zh-Hant-TW`, or a
+ * POSIX one such as `ja_JP.UTF-8` — or `null`: **follow the web view's own language**.
+ * A 2–8 letter language, then `-`, `_`, `.` or `@` parts of letters and digits; at most
+ * `MAX_LOCALE_CHARS`. Anything else is `null`.
+ *
+ * It decides how Han characters with no kana or Hangul beside them are drawn — Japanese for
+ * `ja…`, Korean for `ko…`, Chinese otherwise — which the desktop takes from the machine's
+ * locale (`velm_set_locale`). A web view's `navigator.language` is the system's language in
+ * the usual case; the host's word wins when the app has a language of its own.
+ */
+export function parseLocale(value) {
+  if (typeof value !== 'string') return null;
+  const tag = value.trim();
+  if (!tag || tag.length > MAX_LOCALE_CHARS) return null;
+  return /^[A-Za-z]{2,8}(?:[-_.@][A-Za-z0-9]{1,16})*$/.test(tag) ? tag : null;
+}
+
+/**
+ * The locale a board reads Han by: the host's when it named one, else the browser's
+ * `navigator.language`, else `''` (which the text engine reads as Chinese).
+ */
+export function localeFor(hostLocale, win) {
+  const said = parseLocale(hostLocale);
+  if (said) return said;
+  const navigator = win && win.navigator;
+  return parseLocale(navigator && typeof navigator.language === 'string' ? navigator.language : null) ?? '';
+}
+
 /** The most `find` words passed on with a board to open: the server's own query bound. */
 export const MAX_FIND_CHARS = 256;
 /** The most characters of a title passed on with a board to open. */
@@ -266,6 +298,8 @@ export function readInit(data, pageHref) {
     font: sanitizeFont(data.font),
     // The host's 12/24-hour clock; `null` follows the language (`parseClock`).
     clock: parseClock(data.clock),
+    // The host's language, for how Han is drawn; `null` follows the browser's (`parseLocale`).
+    locale: parseLocale(data.locale),
     // Between the Velm shell and its board tabs only (a host sends neither): the board's
     // title for the bar, and where a link goes — to the host (`"host"`, the default) or to a
     // window this page opens itself (`"window"`, a shell with no host above it).

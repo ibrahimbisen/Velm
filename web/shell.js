@@ -39,6 +39,7 @@ import {
   isFramed,
   isOpenableLink,
   parseClock,
+  parseLocale,
   parseTheme,
   readBoardRequest,
   readMessage,
@@ -337,19 +338,23 @@ function boot(win = window, doc = document) {
     font: null,
     /** The host's 12/24-hour clock, or `null` to follow the language (`embed.js` `parseClock`). */
     clock: null,
+    /** The host's language, or `null` to follow each tab's browser (`embed.js` `parseLocale`). */
+    locale: null,
   };
-  /** The look as a message carries it: `clock` only when the host named one. */
+  /** The look as a message carries it: `clock` and `locale` only when the host named them. */
   const lookFields = () => ({
     theme: look.theme,
     colors: look.colors,
     font: look.font,
     ...(look.clock ? { clock: look.clock } : {}),
+    ...(look.locale ? { locale: look.locale } : {}),
   });
   const wearTheme = (next) => {
     look.theme = parseTheme(next.theme) ?? look.theme;
     look.colors = sanitizeColors(next.colors);
     look.font = sanitizeFont(next.font);
     look.clock = parseClock(next.clock);
+    look.locale = parseLocale(next.locale);
     applyTheme(doc, win, look);
     try {
       if (storage) storage.setItem(THEME_KEY, look.theme);
@@ -1027,7 +1032,7 @@ function boot(win = window, doc = document) {
     if (!wanted && typeof win.matchMedia === 'function') {
       try {
         win.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-          wearTheme({ theme: systemTheme(win), colors: look.colors, font: look.font, clock: look.clock });
+          wearTheme({ theme: systemTheme(win), colors: look.colors, font: look.font, clock: look.clock, locale: look.locale });
         });
       } catch {
         /* an old engine with no listener: the first theme stands */

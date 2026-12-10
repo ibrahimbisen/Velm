@@ -196,8 +196,8 @@ export function createSettings({ apiBase = '', blobBase = '', token = null, win 
 
 /**
  * Velm's own Settings dialog: the Board band as switches, each saved the moment it is flipped.
- * `settings` is `createSettings`'s; `apply(values)` runs after a change is stored. Answers the
- * dialog (`openDialog`'s), or `null` when one is already open.
+ * `settings` is `createSettings`'s; `onChange(values, key)` runs after a change is stored, to put
+ * it on the board. Answers the dialog (`openDialog`'s), or `null` when one is already open.
  */
 export function openSettingsDialog(doc, settings, { onChange = null } = {}) {
   if (doc.querySelector('dialog.velm-settings-dialog')) return null;
