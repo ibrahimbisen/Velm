@@ -94,4 +94,4 @@ pub use raster::{CpuRasteriser, Raster, RasterRequest, Rasteriser};
 pub use scene::{Frame, Placed, Scene};
 pub use source::{BoardSource, ImageData, Scope, Snapshot};
 pub use style::{Color, Dash, LineCap, LineJoin, Stroke, Style};
-pub use text::{Align, FaceKey, FontSpec, Span, TextBlock, TextLine, VAlign};
+pub use text::{Align, Cluster, FaceKey, FontSpec, PicturedLine, Span, TextBlock, TextLine, VAlign};

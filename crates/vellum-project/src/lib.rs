@@ -40,6 +40,9 @@ pub mod look;
 /// The size a newly placed picture arrives at, shared by both clients so a paste on the
 /// Mac and a paste in a tab put the same picture on the board at the same size.
 pub mod picture;
+/// A PDF's lines its writer cannot set, drawn where they go with their words set invisibly
+/// over them: the one PDF door the desktop and the browser share.
+pub mod pictured;
 pub mod project;
 pub mod runs;
 pub mod theme;

@@ -16,7 +16,12 @@
 //! glyphs. For callers that genuinely have no shaper (a test, a CSV-only export),
 //! [`TextBlock::plain`] splits on newlines and spaces baselines by line height,
 //! which is exactly as good as it claims to be and no better.
+//!
+//! A caller may also draw a line itself — a script the PDF writer cannot set, drawn
+//! as a picture where the line goes — and hand over its words with it, cluster by
+//! cluster ([`PicturedLine`]), so the PDF can still be searched, selected and copied.
 
+use crate::geom::{Point, Rect, pt};
 use crate::style::Color;
 
 /// Canvas line height, from `docs/05-design-language.md` §5 — chosen to match
@@ -104,11 +109,44 @@ pub struct TextLine {
     /// metrics the exporter may not have.
     pub baseline: f64,
     pub spans: Vec<Span>,
+    /// Set when the caller draws this line itself, as a picture where the line goes.
+    /// The PDF writer then sets only the line's words, invisibly, over the picture
+    /// (`pdf`'s *Words drawn as pictures*); the other writers ignore it and set the
+    /// spans as usual.
+    pub pictured: Option<PicturedLine>,
+}
+
+/// The words of a line its caller drew as a picture: where each cluster is on the
+/// picture, and which characters it shows.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PicturedLine {
+    /// The line's advance in board units, which its alignment centres or right-aligns
+    /// exactly as it does a set line's: the picture's pen starts at
+    /// [`TextBlock::line_origin`] for this advance.
+    pub advance: f64,
+    /// The size its words were drawn at, in board units: how tall a selection of
+    /// them is.
+    pub size: f64,
+    /// Its clusters, left to right as drawn — visual order, whatever the direction
+    /// of the words.
+    pub clusters: Vec<Cluster>,
+}
+
+/// One cluster of a [`PicturedLine`]: characters drawn as one shape (a letter, a
+/// letter and its marks, a ligature, an emoji sequence).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cluster {
+    /// Its characters, in reading order.
+    pub text: String,
+    /// Its left edge, from the start of the line's advance, in board units.
+    pub x: f64,
+    /// Its advance, in board units.
+    pub width: f64,
 }
 
 impl TextLine {
     pub fn new(baseline: f64, spans: Vec<Span>) -> Self {
-        Self { baseline, spans }
+        Self { baseline, spans, pictured: None }
     }
 
     /// The line's characters with no styling, for CSV and for measurement.
@@ -215,6 +253,19 @@ impl TextBlock {
             (Some(first), Some(last)) => last.baseline - first.baseline,
             _ => 0.0,
         }
+    }
+
+    /// Where a writer starts `line` of this block in `area` (its item's text box):
+    /// the start of the line's advance, on its baseline, for a line `advance` units
+    /// wide. The PDF writer sets every line from here — and a pictured line's
+    /// picture is placed from here too, so the two cannot drift apart.
+    pub fn line_origin(&self, area: Rect, line: &TextLine, advance: f64) -> Point {
+        let x = match self.align {
+            Align::Left => area.x,
+            Align::Center => area.centre().x - advance / 2.0,
+            Align::Right => area.right() - advance,
+        };
+        pt(x, area.y + self.valign_offset(area.height) + line.baseline)
     }
 
     /// How far every baseline shifts to satisfy [`VAlign`] inside a box of

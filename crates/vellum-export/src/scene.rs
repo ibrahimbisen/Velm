@@ -210,6 +210,19 @@ impl Scene {
     }
 }
 
+impl Scope {
+    /// The items of `source` this scope takes, by id: what [`Scene::collect`] starts
+    /// from, before it leaves out what has nothing to show. A caller that adds items
+    /// standing for some of these (`vellum-project`'s pictured lines) asks this first,
+    /// so it makes them only for what the export holds.
+    pub fn members<S: BoardSource>(&self, source: &S) -> BTreeSet<ItemId> {
+        let all: Vec<Item> = source.items().filter(|i| !i.hidden).collect();
+        let frames_by_id: BTreeMap<ItemId, &Item> =
+            all.iter().filter(|i| i.kind.is_frame()).map(|i| (i.id, i)).collect();
+        select(&all, &frames_by_id, self)
+    }
+}
+
 /// Which ids a scope selects.
 fn select(
     all: &[Item],

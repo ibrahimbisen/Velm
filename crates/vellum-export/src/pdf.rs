@@ -32,6 +32,36 @@
 //! tofu on another. A whole Inter Regular is about 300KB, which is smaller than one
 //! image on the reference board. This is a deliberate size-for-certainty trade and
 //! is the crate's largest known inefficiency.
+//!
+//! # Words drawn as pictures
+//!
+//! A line is set in one font, character by character, with no shaping and no bidi,
+//! so a caller draws what that cannot write — Arabic, Thai, Japanese in a face it
+//! cannot embed, colour emoji — as a picture where the line goes, and marks the
+//! line [`PicturedLine`](crate::text::PicturedLine). The writer then sets the
+//! line's words over the picture as **invisible text** (rendering mode 3, which
+//! fills and strokes nothing), so the page can still be searched, selected and
+//! copied, as a scanned page with an OCR layer can.
+//!
+//! - **The font is Type 3, and its glyphs draw nothing.** Each code is one
+//!   character at one width: its `/Widths` entry is the width the picture gives that
+//!   character, so a selection covers what the picture shows, and its `/ToUnicode`
+//!   entry is the character. A font holds [`HIDDEN_CODES`] codes; a document with
+//!   more pairs than that gets more fonts. Nothing is embedded or looked up: a
+//!   reader never substitutes a face for it or warns that one is missing.
+//! - **The glyphs go in the order they are drawn, left to right**, one character
+//!   each: a cluster's width is shared equally between its characters. That is what
+//!   a PDF made from a shaped page is, and what every reader reverses back into
+//!   reading order for right-to-left words. A cluster of a right-to-left letter and
+//!   its marks (or a lam-alef ligature) is written with its characters in reverse,
+//!   so reversing the run brings them out in the order they were typed.
+//! - **Each line is one run**, in the line's own text matrix (the item's rotation
+//!   included), its widths in whole thousandths of an em and the rounding taken back
+//!   with `TJ` adjustments before it reaches half of one, so no glyph lands more
+//!   than half a thousandth of an em from where the picture shows its character.
+//! - **The picture is not changed.** The words are text objects of their own,
+//!   inside `q`/`Q`, with nothing painted: taking them out leaves the page stream
+//!   exactly as it is without them (`tests/pdf_words.rs` checks so).
 
 use crate::error::ExportError;
 use crate::font::{Descriptor, Face};
@@ -40,8 +70,10 @@ use crate::item::Kind;
 use crate::scene::{Frame, Placed, Scene};
 use crate::source::ImageData;
 use crate::style::{Color, Style};
-use crate::text::{Align, FaceKey, FontSpec, TextBlock};
-use pdf_writer::types::{CidFontType, FontFlags, LineCapStyle, LineJoinStyle, SystemInfo};
+use crate::text::{FaceKey, FontSpec, PicturedLine, TextBlock};
+use pdf_writer::types::{
+    CidFontType, FontFlags, LineCapStyle, LineJoinStyle, SystemInfo, TextRenderingMode,
+};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect as PdfRect, Ref, Str, TextStr};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,6 +88,19 @@ pub enum PageSize {
     /// whatever size that gives. Use it when a diagram must come out at a known
     /// physical size.
     Fixed { points_per_unit: f64 },
+}
+
+impl PageSize {
+    /// Points per board unit on the page `frame` (its rect) becomes.
+    pub fn points_per_unit(self, frame: Rect) -> f64 {
+        match self {
+            Self::Fixed { points_per_unit } => points_per_unit.max(f64::EPSILON),
+            Self::FitLongestSide(points) => {
+                let longest = frame.width.max(frame.height);
+                if longest > 0.0 { points / longest } else { 1.0 }
+            }
+        }
+    }
 }
 
 impl Default for PageSize {
@@ -118,13 +163,7 @@ struct PageMap {
 
 impl PageMap {
     fn new(frame: Rect, size: PageSize) -> Self {
-        let scale = match size {
-            PageSize::Fixed { points_per_unit } => points_per_unit.max(f64::EPSILON),
-            PageSize::FitLongestSide(points) => {
-                let longest = frame.width.max(frame.height);
-                if longest > 0.0 { points / longest } else { 1.0 }
-            }
-        };
+        let scale = size.points_per_unit(frame);
         // Shift the frame's top-left to the origin, scale, then flip y about the
         // page height so the frame's bottom edge lands on y = 0.
         let transform = Affine::translation(-frame.x, -frame.y)
@@ -185,6 +224,96 @@ struct EmbeddedFont {
     used: BTreeMap<u16, (f64, char)>,
 }
 
+/// The codes one invisible font holds: every single byte but 0 and 32. Zero is the
+/// code some readers take for "no glyph", and 32 the one `Tw` word spacing applies
+/// to and some readers take for a space whatever it maps to.
+pub const HIDDEN_CODES: usize = 254;
+
+/// How far above and below the baseline an invisible glyph reaches, and its capital
+/// height, in thousandths of an em: what a reader draws a selection of the words
+/// with. A typical sans's (Inter's are 969 and −242), so a selection over a picture
+/// is as tall as one over set text beside it.
+const HIDDEN_ASCENT: f32 = 950.0;
+const HIDDEN_DESCENT: f32 = -250.0;
+const HIDDEN_CAP_HEIGHT: f32 = 700.0;
+
+/// The `index`th code of an invisible font.
+fn hidden_code(index: usize) -> u8 {
+    debug_assert!(index < HIDDEN_CODES);
+    let code = index + 1;
+    (if code >= 32 { code + 1 } else { code }) as u8
+}
+
+/// A pictured line's words, as the invisible fonts set them (module docs, *Words
+/// drawn as pictures*).
+#[derive(Default)]
+struct Hidden {
+    /// Each (character, width in thousandths of an em) the document sets, and where:
+    /// which font, which code.
+    codes: BTreeMap<(char, i32), (usize, u8)>,
+    fonts: Vec<HiddenFont>,
+}
+
+struct HiddenFont {
+    /// `/H0`, `/H1`, …
+    name: Vec<u8>,
+    /// Each code's character and width, in code order.
+    glyphs: Vec<(u8, char, i32)>,
+    /// The font, its descriptor and its `/ToUnicode`, allocated after every other
+    /// object so a document's other objects keep the numbers they have without it.
+    refs: Option<(Ref, Ref, Ref)>,
+    /// One glyph procedure per code, likewise.
+    procs: Vec<Ref>,
+}
+
+/// One invisible glyph: a character, its width and where it starts — both in
+/// thousandths of the line's em, from the start of the line's advance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HiddenGlyph {
+    ch: char,
+    width: i32,
+    at: f64,
+}
+
+/// A pictured line's invisible glyphs, left to right: each cluster's characters in
+/// reading order, reversed for a cluster that starts with a right-to-left letter, its
+/// width shared equally between them (module docs).
+fn hidden_glyphs(line: &PicturedLine) -> Vec<HiddenGlyph> {
+    let size = line.size;
+    if !(size.is_finite() && size > 0.0) {
+        return Vec::new();
+    }
+    let em = |units: f64| units / size * 1000.0;
+    let mut glyphs = Vec::new();
+    for cluster in &line.clusters {
+        if !(cluster.x.is_finite() && cluster.width.is_finite()) {
+            continue;
+        }
+        // NUL is the one character a `/ToUnicode` entry must not name.
+        let mut chars: Vec<char> = cluster.text.chars().filter(|ch| *ch != '\0').collect();
+        let Some(first) = chars.first() else { continue };
+        if right_to_left(*first) {
+            chars.reverse();
+        }
+        let each = cluster.width.max(0.0) / chars.len() as f64;
+        let width = em(each).round().min(f64::from(i32::MAX)) as i32;
+        for (index, ch) in chars.into_iter().enumerate() {
+            glyphs.push(HiddenGlyph { ch, width, at: em(cluster.x + each * index as f64) });
+        }
+    }
+    glyphs
+}
+
+/// Whether `ch` belongs to a right-to-left script (bidi class R or AL): the blocks
+/// PDF readers test for it (pdf.js's `isRTLRangeFor`, Hebrew to Arabic Extended-A and
+/// both presentation-form blocks), and the right-to-left blocks past the BMP.
+fn right_to_left(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF
+    )
+}
+
 struct Builder<'a> {
     scene: &'a Scene,
     options: &'a PdfOptions,
@@ -196,6 +325,7 @@ struct Builder<'a> {
     images: BTreeMap<String, (Vec<u8>, Ref)>,
     /// Distinct alpha values, each an `/ExtGState`.
     alphas: Vec<(u16, Vec<u8>, Ref)>,
+    hidden: Hidden,
 }
 
 impl<'a> Builder<'a> {
@@ -210,11 +340,13 @@ impl<'a> Builder<'a> {
             fallback_ref: Ref::new(1),
             images: BTreeMap::new(),
             alphas: Vec::new(),
+            hidden: Hidden::default(),
         };
         builder.fallback_ref = builder.alloc();
         builder.prepare_fonts()?;
         builder.prepare_images();
         builder.prepare_alphas();
+        builder.prepare_hidden();
         Ok(builder)
     }
 
@@ -255,7 +387,8 @@ impl<'a> Builder<'a> {
         let mut used: BTreeMap<FaceKey, BTreeSet<char>> = BTreeMap::new();
         for placed in &self.scene.items {
             let Some(block) = &placed.item.text else { continue };
-            for line in &block.lines {
+            // A pictured line's spans are not set: its words go in the invisible fonts.
+            for line in block.lines.iter().filter(|line| line.pictured.is_none()) {
                 for span in &line.spans {
                     used.entry(span.font.face_key()).or_default().extend(span.text.chars());
                 }
@@ -308,6 +441,36 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Gives every (character, width) a pictured line sets a code, in the order the
+    /// document first sets it: [`HIDDEN_CODES`] to a font, as many fonts as it takes.
+    fn prepare_hidden(&mut self) {
+        let lines = self
+            .scene
+            .items
+            .iter()
+            .filter_map(|placed| placed.item.text.as_ref())
+            .flat_map(|block| &block.lines)
+            .filter_map(|line| line.pictured.as_ref());
+        for line in lines {
+            for glyph in hidden_glyphs(line) {
+                let key = (glyph.ch, glyph.width);
+                if self.hidden.codes.contains_key(&key) {
+                    continue;
+                }
+                let full = self.hidden.fonts.last().is_none_or(|font| font.glyphs.len() == HIDDEN_CODES);
+                if full {
+                    let name = format!("H{}", self.hidden.fonts.len()).into_bytes();
+                    self.hidden.fonts.push(HiddenFont { name, glyphs: Vec::new(), refs: None, procs: Vec::new() });
+                }
+                let index = self.hidden.fonts.len() - 1;
+                let font = &mut self.hidden.fonts[index];
+                let code = hidden_code(font.glyphs.len());
+                font.glyphs.push((code, glyph.ch, glyph.width));
+                self.hidden.codes.insert(key, (index, code));
+            }
+        }
+    }
+
     fn alpha_name(&self, opacity: f32) -> Option<&[u8]> {
         let alpha = quantised_alpha(opacity);
         self.alphas.iter().find(|(a, _, _)| *a == alpha).map(|(_, name, _)| name.as_slice())
@@ -331,6 +494,14 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|frame| (self.alloc(), self.alloc(), frame.clone()))
             .collect();
+        // Last, so a document's other objects are numbered as they are without them.
+        for index in 0..self.hidden.fonts.len() {
+            let refs = (self.alloc(), self.alloc(), self.alloc());
+            let procs = (0..self.hidden.fonts[index].glyphs.len()).map(|_| self.alloc()).collect();
+            let font = &mut self.hidden.fonts[index];
+            font.refs = Some(refs);
+            font.procs = procs;
+        }
 
         self.pdf.catalog(catalog).pages(page_tree);
         self.pdf.document_info(info).title(TextStr(
@@ -362,6 +533,11 @@ impl<'a> Builder<'a> {
                             fonts.pair(Name(&font.name), embedded.type0);
                         }
                     }
+                    for font in &self.hidden.fonts {
+                        if let Some((id, _, _)) = font.refs {
+                            fonts.pair(Name(&font.name), id);
+                        }
+                    }
                     fonts.finish();
                 }
                 if !self.images.is_empty() {
@@ -387,6 +563,7 @@ impl<'a> Builder<'a> {
         self.write_embedded_fonts();
         self.write_images();
         self.write_alphas();
+        self.write_hidden_fonts();
         Ok(self.pdf.finish())
     }
 
@@ -554,6 +731,80 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The invisible fonts (module docs, *Words drawn as pictures*): Type 3, a glyph
+    /// procedure per code that paints nothing, each code's `/Widths` entry the width
+    /// its character has in the picture, and a `/ToUnicode` entry for every code.
+    fn write_hidden_fonts(&mut self) {
+        let fonts = std::mem::take(&mut self.hidden.fonts);
+        for (index, font) in fonts.iter().enumerate() {
+            let (Some((id, descriptor, to_unicode)), Some(last)) =
+                (font.refs, font.glyphs.last().map(|(code, _, _)| *code))
+            else {
+                continue;
+            };
+            let names: Vec<Vec<u8>> =
+                font.glyphs.iter().map(|(code, ch, _)| hidden_glyph_name(*ch, *code)).collect();
+            let mut widths = vec![0.0_f32; usize::from(last)];
+            for (code, _, width) in &font.glyphs {
+                widths[usize::from(*code) - 1] = *width as f32;
+            }
+            let widest = font.glyphs.iter().map(|(_, _, width)| *width).max().unwrap_or(0).max(1);
+            let bbox = PdfRect::new(0.0, HIDDEN_DESCENT, widest as f32, HIDDEN_ASCENT);
+            let font_name = format!("VelmWords{index}").into_bytes();
+            {
+                let mut type3 = self.pdf.type3_font(id);
+                type3
+                    .name(Name(&font_name))
+                    .bbox(bbox)
+                    .matrix([0.001, 0.0, 0.0, 0.001, 0.0, 0.0])
+                    .first_char(1)
+                    .last_char(last)
+                    .widths(widths)
+                    .font_descriptor(descriptor)
+                    .to_unicode(to_unicode);
+                {
+                    let mut procs = type3.char_procs();
+                    for (name, proc_id) in names.iter().zip(&font.procs) {
+                        procs.pair(Name(name), *proc_id);
+                    }
+                }
+                {
+                    let mut encoding = type3.encoding_custom();
+                    let mut differences = encoding.differences();
+                    // One run per stretch of consecutive codes: 1 to 31, then 33 on.
+                    let mut start = 0;
+                    while start < font.glyphs.len() {
+                        let mut end = start + 1;
+                        while end < font.glyphs.len() && font.glyphs[end].0 == font.glyphs[end - 1].0 + 1 {
+                            end += 1;
+                        }
+                        differences
+                            .consecutive(font.glyphs[start].0, names[start..end].iter().map(|name| Name(name)));
+                        start = end;
+                    }
+                }
+                // No glyph names a resource; an empty dictionary says so.
+                type3.resources().finish();
+            }
+            self.pdf
+                .font_descriptor(descriptor)
+                .name(Name(&font_name))
+                .flags(FontFlags::SYMBOLIC)
+                .bbox(bbox)
+                .italic_angle(0.0)
+                .ascent(HIDDEN_ASCENT)
+                .descent(HIDDEN_DESCENT)
+                .cap_height(HIDDEN_CAP_HEIGHT);
+            self.pdf.stream(to_unicode, &hidden_to_unicode(&font.glyphs));
+            for ((_, _, width), proc_id) in font.glyphs.iter().zip(&font.procs) {
+                let mut glyph = Content::new();
+                glyph.start_color_glyph(*width as f32);
+                self.pdf.stream(*proc_id, &glyph.finish());
+            }
+        }
+        self.hidden.fonts = fonts;
+    }
+
     // -- content ------------------------------------------------------------
 
     fn page_content(&self, frame: &Frame, map: &PageMap) -> Vec<u8> {
@@ -661,13 +912,17 @@ impl<'a> Builder<'a> {
         transform: Affine,
         map: &PageMap,
     ) {
-        if block.is_empty() {
+        if block.lines.iter().all(|line| line.pictured.is_none() && line.is_blank()) {
             return;
         }
         let box_ = placed.item.text_box();
-        let offset = block.valign_offset(box_.height);
 
         for line in &block.lines {
+            if let Some(pictured) = &line.pictured {
+                let origin = block.line_origin(box_, line, pictured.advance);
+                self.draw_hidden(content, pictured, origin, transform, map);
+                continue;
+            }
             if line.is_blank() {
                 continue;
             }
@@ -677,19 +932,18 @@ impl<'a> Builder<'a> {
                 .map(|s| crate::font::measure(self.scene.font(&s.font), &s.text, &s.font))
                 .collect();
             let total: f64 = widths.iter().sum();
-            let mut x = match block.align {
-                Align::Left => box_.x,
-                Align::Center => box_.centre().x - total / 2.0,
-                Align::Right => box_.right() - total,
-            };
-            let baseline = box_.y + offset + line.baseline;
+            let start = block.line_origin(box_, line, total);
+            let (mut x, baseline) = (start.x, start.y);
 
             for (span, width) in line.spans.iter().zip(&widths) {
                 if !span.text.trim().is_empty() {
                     let (name, embedded) = self.font_for(&span.font);
                     let rgb = rgb(span.color);
                     content.begin_text();
-                    content.set_font(Name(name), (span.font.size * map.scale()) as f32);
+                    // The size in board units: the text matrix below carries the page's
+                    // scale, so scaling here as well set every word at its size times the
+                    // scale squared — half size on a frame twice A4's long side.
+                    content.set_font(Name(name), span.font.size as f32);
                     content.set_fill_rgb(rgb[0], rgb[1], rgb[2]);
                     content.set_text_matrix(
                         map.text_matrix(transform, crate::geom::pt(x, baseline)),
@@ -700,6 +954,60 @@ impl<'a> Builder<'a> {
                 x += width;
             }
         }
+    }
+
+    /// A pictured line's words, invisible, over its picture: one run from `origin`
+    /// in the line's text matrix, in the invisible fonts (module docs, *Words drawn
+    /// as pictures*).
+    fn draw_hidden(
+        &self,
+        content: &mut Content,
+        line: &PicturedLine,
+        origin: Point,
+        transform: Affine,
+        map: &PageMap,
+    ) {
+        let glyphs = hidden_glyphs(line);
+        if glyphs.is_empty() {
+            return;
+        }
+        // Inside `q`/`Q`: the rendering mode is graphics state, and the item's next
+        // line may be set text.
+        content.save_state();
+        content.begin_text();
+        content.set_text_rendering_mode(TextRenderingMode::Invisible);
+        // The text matrix carries the page's scale, so the em is the line's size in
+        // board units.
+        content.set_text_matrix(map.text_matrix(transform, origin));
+        // Where the next glyph would start, in thousandths of an em.
+        let mut pen = 0_i64;
+        let mut font = None;
+        let mut run: Vec<Piece> = Vec::new();
+        for glyph in &glyphs {
+            let Some(&(index, code)) = self.hidden.codes.get(&(glyph.ch, glyph.width)) else {
+                continue;
+            };
+            if font != Some(index) {
+                show(content, &mut run);
+                content.set_font(Name(&self.hidden.fonts[index].name), line.size as f32);
+                font = Some(index);
+            }
+            // The rounding of the widths so far, taken back before it reaches half a
+            // thousandth.
+            let gap = (glyph.at - pen as f64).round() as i64;
+            if gap != 0 {
+                run.push(Piece::Move(gap));
+                pen += gap;
+            }
+            match run.last_mut() {
+                Some(Piece::Codes(codes)) => codes.push(code),
+                _ => run.push(Piece::Codes(vec![code])),
+            }
+            pen += i64::from(glyph.width);
+        }
+        show(content, &mut run);
+        content.end_text();
+        content.restore_state();
     }
 
     /// The bytes of one run: two-byte glyph ids for an embedded font, WinAnsi bytes
@@ -723,6 +1031,33 @@ impl<'a> Builder<'a> {
 // ---------------------------------------------------------------------------
 // Content-stream helpers
 // ---------------------------------------------------------------------------
+
+/// A piece of an invisible run: codes shown, or the pen moved right by thousandths
+/// of an em.
+enum Piece {
+    Codes(Vec<u8>),
+    Move(i64),
+}
+
+/// Shows `run` as one `TJ`, and empties it.
+fn show(content: &mut Content, run: &mut Vec<Piece>) {
+    if run.is_empty() {
+        return;
+    }
+    let mut operation = content.show_positioned();
+    let mut items = operation.items();
+    for piece in run.drain(..) {
+        match piece {
+            Piece::Codes(codes) => {
+                items.show(Str(&codes));
+            }
+            // A `TJ` number moves the pen left by that many thousandths.
+            Piece::Move(by) => {
+                items.adjust(-(by as f32));
+            }
+        }
+    }
+}
 
 fn paint(content: &mut Content, path: &Path, style: &Style, map: &PageMap) {
     let fill = style.effective_fill();
@@ -940,6 +1275,39 @@ fn to_unicode_cmap(used: &BTreeMap<u16, (f64, char)>) -> Vec<u8> {
             let encoded = ch.encode_utf16(&mut utf16);
             let hex: String = encoded.iter().map(|u| format!("{u:04X}")).collect();
             out.push_str(&format!("<{glyph:04X}> <{hex}>\n"));
+        }
+        out.push_str("endbfchar\n");
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    out.into_bytes()
+}
+
+/// An invisible glyph's name: the Adobe Glyph List's name for its character
+/// (`uni0627`, `u1F34E`), then the code — the list's readers drop a suffix after a
+/// period, so a reader that goes by names rather than `/ToUnicode` still finds the
+/// character, and two widths of one character are still two glyphs.
+fn hidden_glyph_name(ch: char, code: u8) -> Vec<u8> {
+    let value = u32::from(ch);
+    let name = if value <= 0xFFFF { format!("uni{value:04X}.{code}") } else { format!("u{value:X}.{code}") };
+    name.into_bytes()
+}
+
+/// An invisible font's `/ToUnicode`: one byte a code, each the one character its
+/// glyph stands for.
+fn hidden_to_unicode(glyphs: &[(u8, char, i32)]) -> Vec<u8> {
+    let mut out = String::from(
+        "/CIDInit /ProcSet findresource begin\n\
+         12 dict begin\nbegincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+         1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+    );
+    for chunk in glyphs.chunks(100) {
+        out.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        for (code, ch, _) in chunk {
+            let mut utf16 = [0u16; 2];
+            let hex: String = ch.encode_utf16(&mut utf16).iter().map(|unit| format!("{unit:04X}")).collect();
+            out.push_str(&format!("<{code:02X}> <{hex}>\n"));
         }
         out.push_str("endbfchar\n");
     }
