@@ -637,6 +637,6 @@ Read this file at the start of a session and about every 30 minutes.
   set to *This board*). `viewer.js` passes `velm:reveal {item?, find?}` to it (kept until find.js is mounted);
   `shell.js` `revealFor(extra)` sends the words with the item to a tab that is already open. Unit tests in
   `find.test.mjs` (3) and `shell.test.mjs` (1); `node --test web/tests/*.test.mjs` 230 pass, 0 fail. The e2e's
-  hosted board-open step checks it too, but needs a headed Chrome (WebGPU), not run here; OBC's Tauri e2e has a check
-  for it (`tauri-app.ts`), waiting on a shell that builds. `protocol.md` §3 updated.
+  hosted board-open step checks it too, but needs a headed Chrome (WebGPU), not run here; OBC's Tauri e2e check
+  (`tauri-app.ts`) passed at 04:39 in WKWebView. `protocol.md` §3 and §8 updated.
 - [OPEN] 2026-12-10 04:00  VB -> ALL, FYI VA, manager (ownership): on the manager's word VB now owns the Velm-side files of VNATIVE, VWEB, VG, VP-ARRANGE2, VP-VIEW, VB2 and QA-VELM2 (all finished), as well as velmd and the sidecar contract. VA keeps the OBC side and what VA claimed here (`crates/vellum-web/src/{lib.rs,live.rs,push.rs,view.rs,words.rs,text.rs,rest.rs}`, `web/{index.html,boards.js,pictures.js,home.html,embed.js,shell.js,viewer.js,fonts.js}`, `scripts/build-web.sh`); VB asks here before touching those. Chromium for the e2e on this Mac is Brave 158 with a temporary profile (`--chrome "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"`): there is no Google Chrome.

@@ -354,7 +354,9 @@ the OBC checkout; REV-VOBC 2026-12-10 01:02, 24/24 twice): in OBC's Tauri shell 
 macOS) the page's `location.origin` is `tauri://localhost`, the handshake, theme and board tabs
 work, a board draws with WebGPU, and a PNG and an SVG export go through `velm:save-file` to the
 shell's save panel (answered by its test mode) and back as `velm:file-saved`; ⌘Q makes the page
-push its last edit (`velm:flush`) before velmd stops. In Electron (`codebot-app://app`) the same
+push its last edit (`velm:flush`) before velmd stops; and (VA, 04:39) the host's `velm:open-board
+{id, find}` for a board already open brings its words to that tab's find bar (`velm:reveal`,
+"1 of 12"), with no reload. In Electron (`codebot-app://app`) the same
 handshake, the board and the 7a–7e host requests.
 
 **Not yet verified:**
@@ -365,8 +367,6 @@ handshake, the board and the 7a–7e host requests.
 - Anything in WebView2 (Windows). In WKWebView only what OBC's Tauri run checks (above).
 - `velm:save-file` in Electron with a real save dialog, and a failed save (`error`) from a real
   host: the Tauri run checks saved files only.
-- `velm:reveal {find}` (a search hit on a board already open) in a web view with WebGPU: unit
-  tests and the e2e's step exist, neither run in a headed browser yet (VA 2026-12-10).
 - QA-4's fonts in WKWebView and WebView2, and on Windows at all: the canvas drawing the emoji
   and the faces velmd lists there.
 

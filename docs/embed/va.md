@@ -494,7 +494,7 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
 
 - **Handoff (2026-12-10 03:12, work paused by the manager).** Items 16 and 17 are done; nothing is
   half-edited. In order:
-  1. Settle the ⌘Q question (Open problems, first entry): rerun the A/B once OBC's shell builds.
+  1. ⌘Q settled 2026-12-10 04:45 (Open problems, first entry): OBC's shell, not Velm.
   2. Measure item 16 in WebView2 (Windows) when a Windows run exists.
   3. No open requests from VA to other workers; REV-VOBC 23:10 and VA 01:17 are closed in
      `coordination.md` (VA 03:12).
@@ -509,9 +509,9 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
 - VC and VD: run the host side against `protocol.md` in WKWebView and WebView2. Every check above
   ran in Chrome.
 - Search: done 2026-12-10 04:20. A hit on a board that is already open now brings its words
-  too (`velm:reveal {item, find}`, `find.js` `arrive`). Unit-tested; the e2e's hosted step and
-  OBC's Tauri e2e check it in a web view with WebGPU, neither run yet (no headed Chrome here,
-  and OBC's shell did not build at 04:00).
+  too (`velm:reveal {item, find}`, `find.js` `arrive`). Unit-tested, and passed in OBC's Tauri
+  e2e (WKWebView, 04:39: "measurement", 1 of 12, no reload). The e2e's hosted step checks it
+  in Chrome too, not run here (it needs a headed browser for WebGPU).
 - Copying items between two board tabs is VP-ARRANGE's (`arrange.rs` is compiled in;
   `web/arrange.js` was not in the tree at the last build, and the build skips it until it is).
 - Keep undo history across a tab's eviction or a reload. Today the tabs come back, but undo
@@ -519,22 +519,13 @@ owner listed); in VNATIVE's files, the `pub mod pictured;` line of
 
 ## Open problems
 
-- **OBC's Tauri e2e "⌘Q quits in order" failed in both runs after item 16, not yet tied to it.**
-  - The key never reached the quit: no `quit reason=` line until the test's SIGTERM, which then
-    stopped the page, velmd and the core in order. It passed in the run before (01:44), but
-    OBC's shell (`quit.rs`, `test_input.rs`, `main.rs`, uncommitted WIP) and other workers'
-    Velm pages changed in between too.
-  - How ⌘Q gets there: `shell_test_input` -> WKWebView -> the focused page; WebKit only hands
-    it on to the app menu if no `keydown` handler called `preventDefault`. The board is shown
-    and awake at that point, and item 16 adds no key handling, so a page handler (or OBC's
-    shell) is the likelier cause. Unverified.
-  - A/B (not run yet; the shell build failed on another worker's `codebot-connectors`): copy
-    `web/dist` to a scratch folder, add `velm.set_rest_delays(3600000, 3600000);` after
-    `wasmReady = true;` in its `viewer.js`, then in OBC run
-    `CODEBOT_VELM_WEB_DIST=<copy> ~/Developer/heavy-lock.sh e2e/velm/run.sh --tauri <out>`.
-    Passes: item 16 is the cause. Fails: hand it to REV-VOBC / the shell's owner. Afterwards
-    run `bun scripts/stage-velm-web.ts` and `run.sh --tauri` once without the override, so
-    the shared QA shell embeds the real bundle again (it does now: the A/B never built).
+- **OBC's Tauri e2e "⌘Q quits in order": not Velm's, cause found (2026-12-10 04:45).** OBC's
+  shell turned on Tauri's `unstable` feature at 02:48; every window's web view is then a wry
+  child web view, whose `performKeyEquivalent:` always answers NO, so the e2e's injected ⌘Q
+  went to the page only and never reached the app menu. Measured with a probe build; the page
+  never took the key (with or without a focused text field); A/B runs ruled out overlays and
+  the second start, and item 16 plays no part (the key never left the web view). Handed to
+  OBC's shell owners (`integration-health.md`, VA 04:45).
 - **What a PDF reader makes of words where directions meet is its own doing** (item 15).
   - PDFium turns a right-to-left run round by UTF-16 unit, so an emoji past the BMP among
     Arabic words loses its surrogate pair. It is left out or garbled (`🍎`, `👋🏽`).
