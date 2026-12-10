@@ -4,9 +4,13 @@ Stream VB owns `crates/velmd/**`, `crates/vellum-store/**`, `crates/vellum-link/
 `crates/vellum-words/**`, `crates/vellum-app/src/push.rs` (and the filing lines in
 `library.rs`/`actions.rs` it needs), and the root `Cargo.toml` and `Cargo.lock`; and, routed by
 the manager, RULES.md's Rule Zero bullet on Delete and `docs/08-web.md` §4 and "The filing". The
-contract for hosts is in `docs/embed/sidecar.md`. Nothing is committed: the manager commits. New
-files are staged by explicit path. Items 8-17 are VB2's (the manager's decisions 1-5 and the
-requests that came through coordination.md).
+contract for hosts is in `docs/embed/sidecar.md`. Items 8-17 are VB2's (the manager's decisions
+1-5 and the requests that came through coordination.md).
+
+**Since 2026-12-10 (new Mac, `$OBC/velm`)** VB also owns the Velm-side files of the finished
+workers VNATIVE, VWEB, VG, VP-ARRANGE2, VP-VIEW, VB2 and QA-VELM2 (so `docs/embed/qa-velm.md`,
+the native crates, and the web client except what VA claimed in coordination.md). VB commits its
+own paths itself (`git commit -- <paths>`), and never pushes.
 
 ## Done
 
@@ -142,9 +146,44 @@ requests that came through coordination.md).
       37; vellum-words 4; `vellum-app` `push::` 23; `vellum-project` `snap::` 16; clippy
       `-D warnings` clean for velmd, vellum-store, vellum-link, vellum-words.
 
+19. **QA, the workspace and Windows (2026-12-10).**
+    - **QA (`qa-velm.md`).** Every bug is fixed. QA-2 was the last open one: OBC sends
+      `files: "host"` and saves the file itself, and `qa_wkwebview.mjs` run `vd` (OBC's own
+      `connectVelmFrame`) now proves it in WKWebView. The harness had no save call in its host,
+      so it could not see the fix (2937b46). QA-6 is confirmed in WebKit, and QA-12 was
+      re-checked in Chromium. Parity is 75 yes and 1 n/a of 76. All suites pass: node 226,
+      e2e, tools 36, structured 17, arrange 31, vp_view 30, io, qa_velm2 19, WKWebView 37.
+      The e2e ran in Brave 158 (Chromium 158, temporary profile), because this Mac has no
+      Google Chrome. Coordination entries of the finished workers are closed (59bf90b).
+    - **Purge** now also drops the board's start view, in velmd and on the desktop (550afaa).
+    - **Workspace.** `cargo test --workspace`: 3199 passed, 1 failed. The failure was
+      `vellum-text` `an_italic_span_never_escapes_its_family`: this Mac has Inter's own italic
+      installed, and the test assumed no machine does. The test now accepts the family's
+      designed italic, with no extra lean (2a0febd). Re-run after all changes: 3200 passed,
+      0 failed, 4 ignored. Clippy `--workspace --all-targets -D warnings` is clean, and so is
+      wasm32 clippy of vellum-web.
+    - **Windows.** This Mac has mingw-w64, so the gnu target compiles the C code for real. Both
+      checks pass: `cargo clippy --target x86_64-pc-windows-gnu --workspace --exclude vellum-web
+      --all-targets -- -D warnings`, and `cargo test --no-run --target x86_64-pc-windows-gnu
+      -p velmd` (velmd and its three test binaries link to `.exe`). Nothing ran on Windows.
+
 ## Next
 
-- Run the velmd tests on a real Windows machine or in CI. Only the compile was checked here.
+- **Windows, what is left** (Mac and Windows first is the decision):
+  - Run the linked test binaries on Windows (the PC in OBC's HANDOFF, or CI): `velmd` unit,
+    `sidecar.rs` (spawns the real `velmd.exe`), `rule_zero.rs`. Not run: the console Ctrl
+    handler, the parent-process handle watch, `LockFileEx` on `velmd.lock`, a write to a closed
+    pipe, and the font routes over `C:\Windows\Fonts` (`.ttc` cuts, Segoe UI Emoji as COLR).
+  - The OBC Windows build is MSVC. The gnu check covers the Rust and the C. It does not cover
+    MSVC's linker, or `ring`/SQLite built by `cl.exe`.
+  - The web bundle in WebView2 has not been run at all. To check there: Tauri's origin
+    `http://tauri.localhost` is in velmd's `--app-origin` list, but Chromium's Local Network
+    Access toward `127.0.0.1` from that origin is untested. Ctrl replaces ⌘ in the key handling
+    (`commands.js` `isMacPlatform`/`chordMatches`), which only unit tests cover, never a real
+    Windows key event. Fonts are fetched from velmd, so Windows faces are untested. Downloads
+    go through `files: "host"` (OBC's save panel), which needs no WebView2 download policy.
+- The desktop's PDF could embed Inter for text past U+00FF, as velmd and the tab do (VA 23:55
+  suggestion): Turkish, Polish, Greek and Cyrillic would then stay text, not pictures.
 - Optional: a `POST /api/v1/library` over a `library.json` that will not parse writes the three
   filing keys over it, so the desktop-only keys in it are lost (QA-VELM2, "Noted, not bugs").
   The desktop's `Library::open` does the same, so it is parity; keeping a copy of the unreadable
@@ -188,6 +227,14 @@ cd $OBC/velm
 $OBC/tools/heavy.sh cargo test -p velmd -p vellum-store -p vellum-link -p vellum-words --no-fail-fast
 $OBC/tools/heavy.sh cargo clippy -p velmd -p vellum-store -p vellum-link -p vellum-words --all-targets -- -D warnings
 $OBC/tools/heavy.sh cargo test -p vellum-app --lib push::     # the desktop's filing rounds
+# Windows (mingw-w64 from Homebrew compiles the C; nothing runs)
+$OBC/tools/heavy.sh cargo clippy --target x86_64-pc-windows-gnu --workspace --exclude vellum-web --all-targets -- -D warnings
+$OBC/tools/heavy.sh cargo test --no-run --target x86_64-pc-windows-gnu -p velmd
+# the browser suites (Brave stands in for Chrome; throwaway folders under $OBC/data/velm-vb)
+B="/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+TMPDIR=$OBC/data/velm-vb/tmp $OBC/tools/heavy.sh node web/tests/e2e.mjs --velmd <velmd> --chrome "$B" --dist <copy of web/dist>
+#   same for tools, structured, arrange, vp_view, io, qa_velm2 (.e2e.mjs)
+TMPDIR=$OBC/data/velm-vb/tmp $OBC/tools/heavy.sh node web/tests/qa_wkwebview.mjs --velmd <velmd> --dist <copy> --obc $OBC/repo --only tauri,vd,ready,export
 $OBC/tools/heavy.sh cargo test --workspace --no-fail-fast       # the whole workspace
 # the tab's feature set, and the docs
 $OBC/tools/heavy.sh cargo test -p vellum-link --no-default-features
