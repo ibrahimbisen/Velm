@@ -240,15 +240,6 @@ struct SpaceRecord {
     pinned: bool,
 }
 
-/// A library's filing, as the server is told it. See [`Library::filing_for_wire`].
-#[derive(Debug, Clone, Default)]
-pub struct FilingWire {
-    pub spaces: Vec<Space>,
-    pub starred: Vec<PathBuf>,
-    /// The path and the time it was deleted, in **seconds** since the epoch.
-    pub trashed: Vec<(PathBuf, u64)>,
-}
-
 /// Every board on disk, plus the user's filing of them.
 #[derive(Debug)]
 pub struct Library {
@@ -357,27 +348,82 @@ impl Library {
         self.filing.starred.iter().any(|p| p == path)
     }
 
-    /// The three keys the server's `/api/v1/library` reports, in this Mac's own paths.
+    /// The folders, the stars and Recently deleted, in this Mac's own paths: what
+    /// `crate::push`'s filing sync merges with a server's.
     ///
     /// ⚠ **Paths, and the caller turns every one of them into a board id before it sends
     /// anything.** A path is `/Users/<name>/Library/Application Support/…`, and `crate::push`'s
     /// header states the rule this obeys: no path crosses the wire. It is returned as paths
-    /// anyway because that is the only name this struct has for a board — `crate::actions` owns
+    /// anyway because that is the only name this struct has for a board — `crate::push` owns
     /// the `RemoteIds` map that turns one into an id, and this module has never heard of a
     /// server.
     ///
     /// Everything, not only what is live. `rescan` has already pruned entries whose file has
     /// gone, and a board that is merely not on the server yet must keep its star for the run
     /// that puts it there.
-    pub fn filing_for_wire(&self) -> FilingWire {
-        FilingWire {
-            spaces: self.spaces(),
+    pub fn filing_by_path(&self) -> vellum_store::filing::Filing<PathBuf> {
+        vellum_store::filing::Filing {
+            folders: self
+                .filing
+                .spaces
+                .iter()
+                .map(|space| vellum_store::filing::Folder {
+                    name: space.name.clone(),
+                    pinned: space.pinned,
+                    boards: space.boards.clone(),
+                })
+                .collect(),
             starred: self.filing.starred.clone(),
             // ⚠ **Seconds, and it stays seconds all the way to the server.** That is what the
             // sidecar holds and what `velmd`'s own `TrashedBoard` parses; the same field on
             // the same wire in milliseconds puts every deleted board fifty thousand years out.
             trashed: self.filing.trashed.iter().map(|t| (t.path.clone(), t.at)).collect(),
         }
+    }
+
+    /// Makes the folders, the stars and Recently deleted say what `filing` says: the filing
+    /// `crate::push` merged from this Mac's and a server's. Whether anything changed; when
+    /// nothing did, nothing is written.
+    ///
+    /// Every other key in the sidecar stays as it is. Folders are sorted as every other change
+    /// leaves them, a board is in at most one of them and a name names one folder (the first
+    /// wins, as everywhere), and each card's star and deleted time follow without a rescan.
+    pub fn apply_filing(&mut self, filing: &vellum_store::filing::Filing<PathBuf>) -> bool {
+        if self.filing_by_path().agrees_with(filing) {
+            return false;
+        }
+        let mut names = BTreeSet::new();
+        let mut filed = BTreeSet::new();
+        self.filing.spaces = filing
+            .folders
+            .iter()
+            .filter(|folder| names.insert(folder.name.as_str()))
+            .map(|folder| SpaceRecord {
+                name: folder.name.clone(),
+                boards: folder.boards.iter().filter(|board| filed.insert(*board)).cloned().collect(),
+                pinned: folder.pinned,
+            })
+            .collect();
+        let mut starred = BTreeSet::new();
+        self.filing.starred =
+            filing.starred.iter().filter(|board| starred.insert(*board)).cloned().collect();
+        let mut trashed = BTreeSet::new();
+        self.filing.trashed = filing
+            .trashed
+            .iter()
+            .filter(|(board, _)| trashed.insert(board))
+            .map(|(path, at)| TrashedBoard { path: path.clone(), at: *at })
+            .collect();
+        self.sort_spaces();
+        let starred: BTreeSet<&PathBuf> = self.filing.starred.iter().collect();
+        let trashed: BTreeMap<&PathBuf, SystemTime> =
+            self.filing.trashed.iter().map(|t| (&t.path, t.when())).collect();
+        for card in &mut self.cards {
+            card.starred = starred.contains(&card.path);
+            card.deleted = trashed.get(&card.path).copied();
+        }
+        self.persist();
+        true
     }
 
     // ----- preferences that belong to the collection ------------------------

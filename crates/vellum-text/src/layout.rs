@@ -616,6 +616,11 @@ pub struct TextEngine {
     pub(crate) served: std::collections::HashMap<String, FontId>,
     /// Which families draw each script: the desktop's or a tab's. See [`crate::families`].
     pub(crate) families: crate::families::Families,
+    /// The language of CJK text that does not say: the locale's. See [`crate::cjk`].
+    pub(crate) lang: crate::cjk::CjkLang,
+    /// The family each [`crate::cjk::CjkLang`] is drawn in here, once looked up; cleared
+    /// when a face is added.
+    cjk_families: [Option<Option<&'static str>>; 3],
 }
 
 impl std::fmt::Debug for TextEngine {
@@ -682,7 +687,9 @@ impl TextEngine {
         // shape at regular weight.
         db.set_sans_serif_family(BUNDLED_FAMILY);
         let families = crate::families::Families::Desktop;
-        Self::from_font_system(locale, db, families)
+        let mut engine = Self::from_font_system(locale.clone(), db, families)?;
+        engine.set_locale(&locale);
+        Ok(engine)
     }
 
     /// Builds an engine over exactly the supplied font files, with no system scan.
@@ -764,13 +771,51 @@ impl TextEngine {
             drawn: crate::drawn::Drawn::default(),
             served: std::collections::HashMap::new(),
             families,
+            lang: crate::cjk::CjkLang::Chinese,
+            cjk_families: [None; 3],
         })
     }
 
     /// Adds a font from memory to an existing engine.
     pub fn load_font(&mut self, data: Vec<u8>) {
         self.fonts.db_mut().load_font_data(data);
+        self.faces_changed();
+    }
+
+    /// After faces were loaded: settles their weights and forgets which CJK families exist.
+    pub(crate) fn faces_changed(&mut self) {
         crate::families::settle_weights(self.fonts.db_mut());
+        self.cjk_families = [None; 3];
+    }
+
+    /// The language CJK text is drawn in when its block has no kana or Hangul to say:
+    /// Japanese for `ja…`, Korean for `ko…`, Chinese otherwise (see [`crate::cjk`]). The
+    /// desktop's engine starts with the machine's locale; a tab's starts Chinese and is
+    /// given the browser's (`navigator.language`), so both draw a kanji-only note alike.
+    /// Lay blocks out again after a change.
+    pub fn set_locale(&mut self, locale: &str) {
+        self.lang = crate::cjk::CjkLang::from_locale(locale);
+    }
+
+    /// The language CJK text without a cue is drawn in. See [`Self::set_locale`].
+    #[must_use]
+    pub fn cjk_lang(&self) -> crate::cjk::CjkLang {
+        self.lang
+    }
+
+    /// The family `lang`'s CJK is drawn in here: the first of its families with an upright
+    /// face in this engine, or `None` (then the script fallback decides, as before).
+    pub(crate) fn cjk_family(&mut self, lang: crate::cjk::CjkLang) -> Option<&'static str> {
+        let slot = lang as usize;
+        if let Some(known) = self.cjk_families[slot] {
+            return known;
+        }
+        let db = self.fonts.db();
+        let found = self.families.for_lang(lang).iter().copied().find(|family| {
+            db.faces().any(|face| face.style == Style::Normal && Self::in_family(face, family))
+        });
+        self.cjk_families[slot] = Some(found);
+        found
     }
 
     /// Every family the shaper can actually use, sorted and deduplicated.
@@ -989,6 +1034,42 @@ impl TextEngine {
         FamilyFaces { bold, italic: slant(Weight::NORMAL), bold_italic: bold.and_then(slant) }
     }
 
+    /// What [`Self::shape`] needs to set a block's CJK in its language's face, or `None` for a
+    /// block with no CJK.
+    fn cjk_plan(&mut self, text: &StyledText, params: &LayoutParams, any_italic: bool) -> Option<CjkPlan> {
+        use crate::cjk::{CjkLang, is_cjk, paragraph_langs};
+        if !text.spans().iter().any(|span| !span.text.is_ascii() && span.text.chars().any(is_cjk)) {
+            return None;
+        }
+        let whole: String = text.spans().iter().map(|span| span.text.as_str()).collect();
+        let langs = paragraph_langs(&whole, self.lang);
+        let mut families = [None; 3];
+        for lang in [CjkLang::Chinese, CjkLang::Japanese, CjkLang::Korean] {
+            if !langs.iter().any(|(_, used)| *used == lang) {
+                continue;
+            }
+            if let Some(family) = self.cjk_family(lang) {
+                families[lang as usize] = Some((family, self.family_faces(Some(family), any_italic)));
+            }
+        }
+        // What the block's own family draws stays in it: a board set in a CJK typeface the
+        // user chose keeps it, and a symbol Inter has stays Inter's, as before.
+        let resolved = self.resolved_family(params.font_family.as_deref());
+        let own = self
+            .fonts
+            .db()
+            .faces()
+            .filter(|face| {
+                face.style == Style::Normal
+                    && face.stretch == Stretch::Normal
+                    && Self::in_family(face, &resolved)
+            })
+            .min_by_key(|face| face.weight.0.abs_diff(Weight::NORMAL.0))
+            .map(|face| face.id);
+        let own = own.and_then(|id| self.fonts.get_font(id));
+        Some(CjkPlan { langs, families, own })
+    }
+
     fn shape(&mut self, text: &StyledText, params: &LayoutParams) -> Buffer {
         let mut buffer = Buffer::new_empty(params.metrics());
         buffer.set_wrap(
@@ -1004,18 +1085,44 @@ impl TextEngine {
         let defaults = base_attrs(params);
         // Asking for a weight or a slant the family has not got is worse than not asking.
         // See [`Self::family_bold_weight`] and [`span_attrs`].
-        let faces = self.family_faces(
-            params.font_family.as_deref(),
-            text.spans().iter().any(|span| span.style.italic),
-        );
-        let mut spans: Vec<_> = text
-            .spans()
-            .iter()
-            .enumerate()
-            .map(|(index, span)| {
-                (span.text.as_str(), span_attrs(&defaults, index, &span.style, &faces))
-            })
-            .collect();
+        let any_italic = text.spans().iter().any(|span| span.style.italic);
+        let faces = self.family_faces(params.font_family.as_deref(), any_italic);
+        // CJK is set in the face of its paragraph's language, named here because cosmic-text
+        // cannot tell a kanji from a hanzi (see `crate::cjk`). A span's CJK characters become
+        // spans of their own, with the same index, so decorations and links are unchanged.
+        let cjk = self.cjk_plan(text, params, any_italic);
+        let mut spans: Vec<(&str, Attrs<'_>)> = Vec::with_capacity(text.spans().len());
+        let mut offset = 0;
+        let mut next = 0;
+        for (index, span) in text.spans().iter().enumerate() {
+            let plain = span_attrs(&defaults, index, &span.style, &faces);
+            let Some(cjk) = &cjk else {
+                spans.push((span.text.as_str(), plain));
+                continue;
+            };
+            let attrs = |slot: Option<usize>| match slot.and_then(|slot| cjk.families[slot]) {
+                Some((family, faces)) => {
+                    span_attrs(&defaults.clone().family(Family::Name(family)), index, &span.style, &faces)
+                }
+                None => plain.clone(),
+            };
+            let mut start = 0;
+            let mut current = None;
+            for (at, c) in span.text.char_indices() {
+                let slot = cjk.slot(c, offset + at, &mut next);
+                if slot != current {
+                    if at > start {
+                        spans.push((&span.text[start..at], attrs(current)));
+                    }
+                    start = at;
+                    current = slot;
+                }
+            }
+            if start < span.text.len() || span.text.is_empty() {
+                spans.push((&span.text[start..], attrs(current)));
+            }
+            offset += span.text.len();
+        }
 
         // cosmic-text treats a trailing paragraph separator as a line *terminator*:
         // both `BidiParagraphs` (used by `set_rich_text`) and `LineIter` (used by
@@ -1064,6 +1171,31 @@ struct FamilyFaces {
     italic: Option<Style>,
     /// The family's slanted style at [`Self::bold`], if it has one.
     bold_italic: Option<Style>,
+}
+
+/// How a block's CJK is set: see [`TextEngine::cjk_plan`] and [`crate::cjk`].
+struct CjkPlan {
+    /// Each paragraph's language.
+    langs: Vec<(Range<usize>, crate::cjk::CjkLang)>,
+    /// Each language's family here and its faces, by `CjkLang as usize`; `None` where this
+    /// engine has none of its families, or no paragraph is in it.
+    families: [Option<(&'static str, FamilyFaces)>; 3],
+    /// The block's own family's regular face.
+    own: Option<std::sync::Arc<cosmic_text::Font>>,
+}
+
+impl CjkPlan {
+    /// The language slot `c`, at byte `at` of the block, is set in, or `None` to leave it in
+    /// the span's own family. `next` walks the paragraphs; see [`crate::cjk::lang_at`].
+    fn slot(&self, c: char, at: usize, next: &mut usize) -> Option<usize> {
+        if !crate::cjk::is_cjk(c)
+            || self.own.as_ref().is_some_and(|font| font.rustybuzz().glyph_index(c).is_some())
+        {
+            return None;
+        }
+        let slot = crate::cjk::lang_at(&self.langs, next, at) as usize;
+        self.families[slot].map(|_| slot)
+    }
 }
 
 /// One span's request to the shaper.

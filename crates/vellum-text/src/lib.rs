@@ -65,6 +65,7 @@ mod entity;
 mod families;
 
 pub mod autofit;
+pub mod cjk;
 pub mod drawn;
 pub mod error;
 pub mod fallback;
@@ -75,6 +76,7 @@ pub mod span;
 mod sfnt;
 
 pub use autofit::{AutoFit, FitBox, cuts_a_word};
+pub use cjk::CjkLang;
 pub use drawn::{DrawnGlyph, GlyphDrawer};
 pub use error::{Result, TextError};
 pub use fallback::{

@@ -66,10 +66,13 @@
 //! having written, so a read-only handle writes nothing on the way out. The precedent is
 //! already running: `Library::rescan` opens every `.vellum` in the folder at launch.
 //!
-//! The one durable local consequence of the whole feature is `remote-boards.json`, which
-//! holds three strings per board and no board content.
+//! The durable local consequences of the whole feature are `remote-boards.json`, which holds
+//! three strings per board and no board content, and `remote-filing.json`, the filing sync's
+//! base (see "the filing" below): folder names and board ids, and no board content either.
+//! The filing sync also changes the folders, stars and Recently deleted in `library.json`,
+//! through `Library::apply_filing`, as a click in the library would; it never opens a board.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,7 +81,10 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Duration;
 
 use vellum_doc::{Board, Item, ItemKind, Version};
+use vellum_store::filing::{Filing, Folder, merge};
 use vellum_store::{BlobStore, BoardDb, Hash};
+
+use crate::library::Library;
 
 /// Named so a server log can tell a first run apart from the steady-state sync.
 const USER_AGENT: &str = concat!("Velm/", env!("CARGO_PKG_VERSION"), " (push)");
@@ -306,11 +312,11 @@ pub struct PushState {
     pub(crate) ids: Option<RemoteIds>,
     /// What the Account page draws while a run is going.
     pub(crate) progress: Option<vellum_ui::UploadProgress>,
-    /// A filing request in flight. See [`send_filing`] for why there may only be one.
-    pub(crate) filing_busy: Arc<AtomicBool>,
-    /// The `Library::revision` the last filing request was built from.
+    /// The filing sync's round in flight, and when the last one ended. See [`sync_filing`].
+    pub(crate) filing: FilingRound,
+    /// The `Library::revision` the last filing round started from, or that its merge left.
     ///
-    /// `None` until the first one is sent, which is what makes a fresh sign-in send the whole
+    /// `None` until the first round, which is what makes a fresh sign-in sync the whole
     /// filing once rather than waiting for the person to move something.
     pub(crate) filing_sent: Option<u64>,
 }
@@ -1282,28 +1288,147 @@ pub(crate) fn hashes_in(body: &str) -> Vec<Hash> {
 
 // ----- the filing --------------------------------------------------------------------------
 
-/// `POST /api/v1/library` — the filing, so the browser draws the sidebar the Mac draws.
+/// `GET` and `POST /api/v1/library`: the filing, so the browser draws the sidebar the Mac draws,
+/// and the Mac draws what the browser filed.
 ///
 /// *"i want the folders that are in the mac app to be transmitted to the web version as
 /// well"*, and *"i also want the pinned all boards recently used to be transmitted"*. Sending
 /// the boards was never enough: the browser was drawing **Starred 0**, **Recently deleted 0**
 /// and *"No folders yet"* beside a library with four folders and three stars in it, because
 /// nothing had ever told the server how any of it was filed.
-const FILING_PATH: &str = "/api/v1/library";
-
-/// The filing, translated from this Mac's paths to the server's board ids, as JSON.
+///
+/// # Both ways, and neither side undoes the other
+///
+/// The filing used to go one way. The Mac sent all of it whenever anything moved and the
+/// server took it whole, and a tab served by that server files boards too, so every push undid
+/// what the tab had done since the one before. Now a **round** reads the server's filing,
+/// merges it with this Mac's field by field (`vellum_store::filing::merge`, against what the
+/// two last agreed), applies the result here, and writes it there with `If-Match`. A tab that
+/// wrote in between is never overwritten: its write makes ours a 409, and the next round merges
+/// again. Where both changed the same field, this Mac's change wins, as the later write.
+///
+/// A round starts when the library changes here, after a push run, and every
+/// [`FILING_PULL_EVERY`] otherwise, which is how what the tab did reaches this Mac.
+///
+/// # What the two last agreed
+///
+/// Kept per server in `remote-filing.json` beside `remote-boards.json`, by board id: the
+/// server's filing as this Mac last applied it, and then what this Mac last wrote there. Its
+/// own file for the reason [`RemoteIds`] gives: an older build rewriting `library.json` drops
+/// a key it does not know. Without it a round merges against nothing, which drops nothing
+/// either side holds and can bring back, once, a star or a folder one side had removed.
+///
+/// # Which boards take part
+///
+/// A board this Mac holds **and** the server lists is named by its id there. One only this Mac
+/// holds (never sent, or deleted for good on the server) keeps its filing here and is never
+/// sent. One only the server lists (made in the tab) keeps its filing there and is not drawn
+/// here. A folder belongs to both: deleted or renamed on one side, it is on the other, and the
+/// boards only one side knows follow the rename (see `vellum_store::filing`).
 ///
 /// # 🛑 No path crosses the wire
 ///
 /// This module's header states the rule for pictures and documents; this is the same rule in
-/// the one place where it is easy to break, because the filing is **made** of paths. Every
-/// entry goes through `id_of`, and an entry `id_of` cannot name is **dropped**. There is no
+/// the one place where it is easy to break, because the filing is **made** of paths. A path is
+/// turned into an id by [`RemoteIds`] or it stays a [`FilingKey::Here`], and [`filing_body`]
+/// is given the server's half alone, which holds no `Here` by construction. There is no
 /// fallback to the file stem: a stem is what the path looks like on this Mac, and the whole
 /// reason [`RemoteIds`] exists is that the server may have called the board something else.
+const FILING_PATH: &str = "/api/v1/library";
+
+/// How often the server's filing is read when nothing here changed.
 ///
-/// A board with no id is one that has never been sent. Dropping it costs a star that the next
-/// run puts back, and sending its local name instead would either name nothing on the server
-/// or — worse — name a **different** board and lend it somebody else's folder.
+/// What a tab files reaches this Mac within this. One `GET` of a few kilobytes, half a minute
+/// apart, is nothing next to the steady-state sync's round trip every few seconds.
+pub const FILING_PULL_EVERY: Duration = Duration::from_secs(30);
+
+/// A filing request is a few kilobytes. Not `REQUEST_TIMEOUT`, which is sized for a 23 MB
+/// picture: a minute is already generous for one of these.
+const FILING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A board, as a round of the filing sync names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FilingKey {
+    /// A board this Mac holds and the server lists: its id there.
+    Id(String),
+    /// A board only this Mac holds: its path, which never leaves this Mac.
+    Here(PathBuf),
+}
+
+/// The server's filing, as `GET /api/v1/library` answers it.
+#[derive(Debug, Clone, Default)]
+pub struct ServerFiling {
+    /// The revision to write against (`If-Match`). `None` from a server too old to send one,
+    /// which is then written without it.
+    pub revision: Option<String>,
+    /// Every board the server lists, by id, filed or not.
+    pub boards: BTreeSet<String>,
+    /// How they are filed, by id.
+    pub filing: Filing<String>,
+}
+
+/// Reads `GET /api/v1/library`'s answer. `None` for anything that is not one.
+///
+/// The answer is rows: each board's id, whether it is starred, its folder's name or `null`, and
+/// when it went into Recently deleted or `null`; and the folders, each with its pin. A folder's
+/// boards are the rows naming it, in the order the server listed them.
+pub fn server_filing(body: &str) -> Option<ServerFiling> {
+    #[derive(serde::Deserialize)]
+    struct Wire {
+        #[serde(default)]
+        revision: Option<String>,
+        boards: Vec<WireBoard>,
+        #[serde(default)]
+        spaces: Vec<WireFolder>,
+    }
+    #[derive(serde::Deserialize)]
+    struct WireBoard {
+        id: String,
+        #[serde(default)]
+        starred: bool,
+        #[serde(default)]
+        space: Option<String>,
+        #[serde(default)]
+        trashed: Option<u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct WireFolder {
+        name: String,
+        #[serde(default)]
+        pinned: bool,
+    }
+
+    let wire: Wire = serde_json::from_str(body).ok()?;
+    let folders = wire
+        .spaces
+        .iter()
+        .map(|folder| Folder {
+            name: folder.name.clone(),
+            pinned: folder.pinned,
+            boards: wire
+                .boards
+                .iter()
+                .filter(|board| board.space.as_deref() == Some(folder.name.as_str()))
+                .map(|board| board.id.clone())
+                .collect(),
+        })
+        .collect();
+    Some(ServerFiling {
+        revision: wire.revision,
+        boards: wire.boards.iter().map(|board| board.id.clone()).collect(),
+        filing: Filing {
+            folders,
+            starred: wire.boards.iter().filter(|b| b.starred).map(|b| b.id.clone()).collect(),
+            trashed: wire.boards.iter().filter_map(|b| Some((b.id.clone(), b.trashed?))).collect(),
+        },
+    })
+}
+
+/// The body `POST /api/v1/library` takes: the server's half of a merge, by id.
+///
+/// Each board in the `"<id>.vellum"` shape velmd's own `stem_of` reduces back. The extension is
+/// not decoration: `library.json` is a file of paths on the machine that wrote it, and velmd
+/// parses this field with `file_stem`.
 ///
 /// # Empty is a real answer
 ///
@@ -1312,118 +1437,509 @@ const FILING_PATH: &str = "/api/v1/library";
 /// answer standing, and the star would come back on the next reload with nothing to explain
 /// it.
 ///
-/// Pure, so the translation is tested without a socket or a server.
-pub fn filing_body(
-    filing: &crate::library::FilingWire,
-    id_of: &dyn Fn(&Path) -> Option<String>,
-) -> Vec<u8> {
-    /// A path list reduced to the ids the server knows, in the `"<id>.vellum"` shape its own
-    /// `stem_of` reduces back. The extension is not decoration: `library.json` is a file of
-    /// paths on the machine that wrote it, and velmd parses this field with `file_stem`.
-    fn ids(paths: &[PathBuf], id_of: &dyn Fn(&Path) -> Option<String>) -> Vec<String> {
-        paths.iter().filter_map(|path| id_of(path)).map(|id| format!("{id}.vellum")).collect()
-    }
-
+/// Pure, so the shape is tested without a socket or a server.
+pub fn filing_body(filing: &Filing<String>) -> Vec<u8> {
+    let path = |id: &String| format!("{id}.{}", vellum_store::BOARD_EXTENSION);
     let spaces: Vec<serde_json::Value> = filing
-        .spaces
+        .folders
         .iter()
-        .map(|space| {
+        .map(|folder| {
             serde_json::json!({
                 // ⚠ **The key is `spaces`, and the folder's own key is `name`.** The user calls
                 // these Folders and every visible string says Folder; the serialised names
                 // deliberately did not move. `crate::library`'s `Filing` and velmd's own both
                 // spell out why at length — serde reads a renamed field as absent, and absent
                 // here means a server that answers "no folders" to a Mac that has four.
-                "name": space.name,
-                "boards": ids(&space.boards, id_of),
-                "pinned": space.pinned,
+                "name": folder.name,
+                "boards": folder.boards.iter().map(path).collect::<Vec<_>>(),
+                "pinned": folder.pinned,
             })
         })
         .collect();
+    // ⚠ **`at` stays seconds.** It is seconds in the sidecar, seconds in velmd's
+    // `TrashedBoard`, and seconds here. The same number sent as milliseconds puts every
+    // deleted board fifty thousand years into the future; sent the other way it lands in 1970.
     let trashed: Vec<serde_json::Value> = filing
         .trashed
         .iter()
-        .filter_map(|(path, at)| {
-            // ⚠ **`at` stays seconds.** It is seconds in the sidecar, seconds in velmd's
-            // `TrashedBoard`, and seconds here. The same number sent as milliseconds puts
-            // every deleted board fifty thousand years into the future; sent the other way it
-            // lands in 1970. Two units on one wire is a thing to say out loud.
-            let id = id_of(path)?;
-            Some(serde_json::json!({ "path": format!("{id}.vellum"), "at": at }))
-        })
+        .map(|(id, at)| serde_json::json!({ "path": path(id), "at": at }))
         .collect();
     let body = serde_json::json!({
         "spaces": spaces,
-        "starred": ids(&filing.starred, id_of),
+        "starred": filing.starred.iter().map(path).collect::<Vec<_>>(),
         "trashed": trashed,
     });
-    // `to_vec` and not `to_vec_pretty`: this is a request body, and the server writes its own
-    // file in its own shape. Falling back to an empty object is unreachable — every value here
-    // is a string, a bool or a number — and is written rather than unwrapped because
-    // `[profile.release]` sets `panic = "abort"`, so an `unwrap` here would take the app.
-    serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec())
+    // `Value`'s `Display`, which cannot fail. A fallback body here would be a filing that
+    // empties the server's.
+    body.to_string().into_bytes()
 }
 
-/// Sends one filing, on its own thread, and forgets about it.
+/// This Mac's filing merged with the server's, as the two halves a round needs.
+#[derive(Debug, Clone)]
+pub struct FilingMerge {
+    /// For this Mac, by path: every board here. A board only the server lists is left out.
+    pub local: Filing<PathBuf>,
+    /// For the server, by id: every board it lists. A board only this Mac holds is left out.
+    pub remote: Filing<String>,
+    /// Whether `remote` says something the server's filing does not, so it must be written.
+    pub send: bool,
+}
+
+/// Merges this Mac's filing with the server's against `base`, what the two last agreed.
 ///
-/// # Why fire and forget
-///
-/// There is nothing for the person to do about a failure. The filing is a **copy** — the Mac
-/// holds the authority and rewrites it in full every time anything moves — so a request that
-/// does not arrive is corrected by the next star, the next folder change, or the next Send.
-/// A dialog saying *"your folders did not reach the server"* would be a thing to dismiss and
-/// not a thing to act on. It is logged, once, at `warn`.
-///
-/// # One at a time
-///
-/// `busy` is held for the length of the request and cleared however it ends, including on a
-/// transport error. velmd refuses rather than queues past `MAX_CONNECTIONS`, and this must
-/// never be the request that takes the owner's own browser's slot — so the caller checks the
-/// flag, and the caller also declines to send while a `Push` is running, since that worker's
-/// one-request-at-a-time guarantee is the whole reason a 1.3 GB run does not lock the server.
-pub fn send_filing(
+/// Pure apart from reading `library`, so the merge is tested without a server. See the section
+/// header for which boards take part and how each is named.
+pub fn merge_with_server(
+    library: &Library,
+    ids: &RemoteIds,
+    server: &str,
+    theirs: &ServerFiling,
+    base: &Filing<String>,
+) -> FilingMerge {
+    // Each board both hold, by its id there. Every board file here, not only the filed ones: an
+    // unfiled board is still one this Mac knows, and the base must be narrowed to it as well.
+    let mut both: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for card in library.cards() {
+        if let Some(id) = ids.id_for(&card.path, server)
+            && theirs.boards.contains(id)
+        {
+            both.entry(id.to_owned()).or_insert_with(|| card.path.clone());
+        }
+    }
+    let ours = library.filing_by_path().map_keys(|path| {
+        Some(match ids.id_for(path, server) {
+            Some(id) if both.get(id) == Some(path) => FilingKey::Id(id.to_owned()),
+            _ => FilingKey::Here(path.clone()),
+        })
+    });
+    // Narrowed to the boards both hold: one only a side knows is then never "changed" by the
+    // side that does not. `vellum_store::filing`'s header says why that matters.
+    let base = base.map_keys(|id| both.contains_key(id).then(|| FilingKey::Id(id.clone())));
+    let server_side = theirs.filing.map_keys(|id| Some(FilingKey::Id(id.clone())));
+    let merged = merge(&base, &ours, &server_side);
+    let local = merged.map_keys(|key| match key {
+        FilingKey::Id(id) => both.get(id).cloned(),
+        FilingKey::Here(path) => Some(path.clone()),
+    });
+    let remote = merged.map_keys(|key| match key {
+        FilingKey::Id(id) => Some(id.clone()),
+        FilingKey::Here(_) => None,
+    });
+    let send = !remote.agrees_with(&theirs.filing);
+    FilingMerge { local, remote, send }
+}
+
+/// What this Mac and each server last agreed the filing was, by board id: the base of the next
+/// round's merge. See the section header.
+#[derive(Debug, Default)]
+pub struct FilingBases {
+    file: PathBuf,
+    records: Vec<StoredFiling>,
+}
+
+/// One server's base, as the file keeps it.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct StoredFiling {
     server: String,
-    credential: crate::sync::Credential,
-    body: Vec<u8>,
-    busy: Arc<AtomicBool>,
-) {
-    // Cloned rather than moved, so the failure path below can clear the flag: a thread that
-    // never started is one that will never clear it, and the filing would then be stuck for
-    // the rest of the session.
-    let clear = Arc::clone(&busy);
-    let spawned = std::thread::Builder::new().name("velm-filing".to_owned()).spawn(move || {
-        let http = ureq::Agent::config_builder()
-            .user_agent(USER_AGENT)
-            .http_status_as_error(false)
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            // Not `REQUEST_TIMEOUT`. That five minutes is sized for a 23 MB picture; a filing
-            // is a few kilobytes, and a minute is already generous for one.
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build();
-        let agent: ureq::Agent = http.into();
-        let url = format!("{}{FILING_PATH}", server.trim_end_matches('/'));
-        let request = agent.post(&url).header("content-type", "application/json");
-        let request = match crate::sync::auth_header(&credential) {
-            Some((name, value)) => request.header(name, value),
-            None => request,
+    folders: Vec<StoredFolder>,
+    starred: Vec<String>,
+    trashed: Vec<StoredTrash>,
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct StoredFolder {
+    name: String,
+    pinned: bool,
+    boards: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct StoredTrash {
+    id: String,
+    /// Seconds, as everywhere the filing goes.
+    at: u64,
+}
+
+impl FilingBases {
+    /// The file name beside `library.json` and `remote-boards.json`.
+    const FILE: &'static str = "remote-filing.json";
+
+    /// Reads the bases rooted at the boards folder.
+    ///
+    /// Never fails: a file that will not parse is logged and read as no bases, which costs one
+    /// round merged against nothing.
+    pub fn open(root: &Path) -> Self {
+        let file = root.join(Self::FILE);
+        let records = match std::fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                log::warn!("{} could not be read: {error}", file.display());
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
         };
-        match request.send(body) {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                if !(200..300).contains(&status) {
-                    log::warn!("filing: the server answered {status}");
+        Self { file, records }
+    }
+
+    /// The base for `server`: empty when there is none yet.
+    pub fn base_for(&self, server: &str) -> Filing<String> {
+        let Some(stored) = self.records.iter().find(|record| record.server == server) else {
+            return Filing::default();
+        };
+        Filing {
+            folders: stored
+                .folders
+                .iter()
+                .map(|folder| Folder {
+                    name: folder.name.clone(),
+                    pinned: folder.pinned,
+                    boards: folder.boards.clone(),
+                })
+                .collect(),
+            starred: stored.starred.clone(),
+            trashed: stored.trashed.iter().map(|entry| (entry.id.clone(), entry.at)).collect(),
+        }
+    }
+
+    /// Records `filing` as what this Mac and `server` agree on now. Replaces, per server.
+    pub fn record(&mut self, server: &str, filing: &Filing<String>) {
+        let stored = StoredFiling {
+            server: server.to_owned(),
+            folders: filing
+                .folders
+                .iter()
+                .map(|folder| StoredFolder {
+                    name: folder.name.clone(),
+                    pinned: folder.pinned,
+                    boards: folder.boards.clone(),
+                })
+                .collect(),
+            starred: filing.starred.clone(),
+            trashed: filing
+                .trashed
+                .iter()
+                .map(|(id, at)| StoredTrash { id: id.clone(), at: *at })
+                .collect(),
+        };
+        self.records.retain(|record| record.server != server);
+        self.records.push(stored);
+        match serde_json::to_vec_pretty(&self.records) {
+            Ok(bytes) => {
+                if let Err(error) = std::fs::write(&self.file, bytes) {
+                    log::warn!("writing {}: {error}", self.file.display());
                 }
             }
-            Err(error) => log::warn!("filing: {error}"),
+            Err(error) => log::warn!("encoding the filing bases: {error}"),
         }
-        busy.store(false, Ordering::Release);
+    }
+}
+
+/// What a filing worker hands back to the frame loop.
+enum FilingStep {
+    /// The answer to the `GET`.
+    Read(Result<Answer, String>),
+    /// The answer to the `POST`.
+    Wrote(Result<Answer, String>),
+}
+
+/// The filing's half of [`PushState`]: the round in flight, and when the last one ended.
+#[derive(Debug, Default)]
+pub(crate) struct FilingRound {
+    /// The worker's answer, while a request is out. One at a time: see [`sync_filing`].
+    inbound: Option<Receiver<FilingStep>>,
+    /// The server the request out was sent to. An answer from a server the person has since
+    /// left is dropped rather than merged with the wrong one's ids.
+    server: String,
+    /// What the `POST` out says: the base once the server takes it.
+    writing: Option<Filing<String>>,
+    /// When the last round ended, for [`FILING_PULL_EVERY`].
+    ended: Option<std::time::Instant>,
+    /// Another round straight away: the write found the server's filing changed under it.
+    again: bool,
+    /// The server refused the session, or has no filing route (an older velmd). The clock no
+    /// longer starts rounds; a change here does.
+    refused: bool,
+    /// The last round failed. Its failure was logged, and the ones after it in the same
+    /// streak are not, so a Mac that is offline for an hour does not log twice a minute.
+    failing: bool,
+}
+
+/// One frame of the filing sync: takes what a request out answered, and starts the next round
+/// when one is due. Never blocks. Answers whether this Mac's library changed, so the caller
+/// redraws it.
+///
+/// # One request at a time, and none during a push run
+///
+/// velmd refuses rather than queues past `MAX_CONNECTIONS`, and this must never be the request
+/// that takes the owner's own browser's slot. So there is never more than one filing request
+/// out, and no round starts while a [`Push`] runs: that worker's one-request-at-a-time
+/// guarantee is the whole reason a 1.3 GB run does not lock the server. The run's end starts a
+/// round, with the ids it just recorded (`ActiveState::finish_push` clears `filing_sent`).
+///
+/// # Failure
+///
+/// There is nothing for the person to do about one, so the first of a streak is logged and the
+/// next change or the next [`FILING_PULL_EVERY`] tries again. A refused session or a server
+/// with no filing route (401, 403, 404) stops the clock until something changes here. A round
+/// is never retried in a loop: the revision it started from is recorded before its request
+/// goes, so a server that is simply not there sees one request per change, not one per frame.
+pub(crate) fn sync_filing(
+    state: &mut PushState,
+    library: &mut Library,
+    server: &str,
+    credential: &crate::sync::Credential,
+) -> bool {
+    if let Some(inbound) = &state.filing.inbound {
+        let step = match inbound.try_recv() {
+            Ok(step) => step,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                // The worker never started, or ended without a word: the round is over.
+                state.filing.writing = None;
+                end_round(state);
+                return false;
+            }
+        };
+        state.filing.inbound = None;
+        if state.filing.server != server {
+            state.filing.writing = None;
+            state.filing_sent = None;
+            end_round(state);
+            return false;
+        }
+        return take_step(state, library, server, credential, step);
+    }
+    if state.running.is_some() {
+        return false;
+    }
+    let revision = library.revision();
+    let clock = !state.filing.refused
+        && state.filing.ended.is_none_or(|at| at.elapsed() >= FILING_PULL_EVERY);
+    if !(state.filing.again || state.filing_sent != Some(revision) || clock) {
+        return false;
+    }
+    // ⚠ **Recorded before the request goes, not after it succeeds.** See the doc above.
+    state.filing_sent = Some(revision);
+    state.filing.again = false;
+    let (server_owned, credential) = (server.to_owned(), credential.clone());
+    state.filing.inbound = Some(on_its_own_thread(move || {
+        FilingStep::Read(read_library(&server_owned, &credential))
+    }));
+    state.filing.server = server.to_owned();
+    false
+}
+
+/// One answer, taken on the main thread. See [`sync_filing`].
+fn take_step(
+    state: &mut PushState,
+    library: &mut Library,
+    server: &str,
+    credential: &crate::sync::Credential,
+    step: FilingStep,
+) -> bool {
+    match step {
+        FilingStep::Read(answer) => {
+            let Some(theirs) = read_answered(state, answer) else {
+                end_round(state);
+                return false;
+            };
+            if state.running.is_some() {
+                // A push run began while this was out. Its end starts a fresh round.
+                state.filing_sent = None;
+                end_round(state);
+                return false;
+            }
+            let root = library.root().to_path_buf();
+            let mut bases = FilingBases::open(&root);
+            let merged = {
+                let ids = state.ids(&root);
+                merge_with_server(library, ids, server, &theirs, &bases.base_for(server))
+            };
+            // Applied here first, then the base moved to what the server holds: if the write
+            // below never lands, the next round must not read the server's changes, now
+            // applied here, as changes of this Mac's.
+            let changed = library.apply_filing(&merged.local);
+            state.filing_sent = Some(library.revision());
+            bases.record(server, &theirs.filing);
+            if merged.send {
+                let body = filing_body(&merged.remote);
+                let (server_owned, credential) = (server.to_owned(), credential.clone());
+                let revision = theirs.revision;
+                state.filing.writing = Some(merged.remote);
+                state.filing.inbound = Some(on_its_own_thread(move || {
+                    FilingStep::Wrote(write_library(&server_owned, &credential, body, revision.as_deref()))
+                }));
+            } else {
+                end_round(state);
+            }
+            changed
+        }
+        FilingStep::Wrote(answer) => {
+            let written = state.filing.writing.take();
+            match answer {
+                Ok(answer) if answer.ok() => {
+                    succeeded(state);
+                    if let Some(written) = written {
+                        FilingBases::open(library.root()).record(server, &written);
+                    }
+                }
+                // The server's filing changed between the read and this write: nothing was
+                // written, and the next round reads it again and merges.
+                Ok(answer) if answer.status == 409 => state.filing.again = true,
+                Ok(answer) => refused_or_logged(state, &answer, "writing the filing"),
+                Err(error) => failed(state, &format!("writing the filing: {error}")),
+            }
+            end_round(state);
+            false
+        }
+    }
+}
+
+/// The server's filing out of a `GET`'s answer, or `None` after saying why.
+fn read_answered(state: &mut PushState, answer: Result<Answer, String>) -> Option<ServerFiling> {
+    match answer {
+        Ok(answer) if answer.ok() => {
+            let parsed = server_filing(&answer.body);
+            match parsed {
+                Some(_) => succeeded(state),
+                None => failed(state, "the server's library is not one this build can read"),
+            }
+            parsed
+        }
+        Ok(answer) => {
+            refused_or_logged(state, &answer, "reading the filing");
+            None
+        }
+        Err(error) => {
+            failed(state, &format!("reading the filing: {error}"));
+            None
+        }
+    }
+}
+
+/// A request that went through: the next failure is news again, and the clock runs.
+fn succeeded(state: &mut PushState) {
+    state.filing.failing = false;
+    state.filing.refused = false;
+}
+
+/// A failure, logged when it starts a streak and not after.
+fn failed(state: &mut PushState, why: &str) {
+    if state.filing.failing {
+        log::debug!("filing: {why}");
+    } else {
+        log::warn!("filing: {why}");
+    }
+    state.filing.failing = true;
+}
+
+/// A refusal. A lost session or a missing route also stops the clock: asking again in half a
+/// minute would be refused the same way.
+fn refused_or_logged(state: &mut PushState, answer: &Answer, doing: &str) {
+    failed(state, &format!("{doing}: {}", answer.detail()));
+    if answer.session_lost() || answer.status == 404 {
+        state.filing.refused = true;
+    }
+}
+
+fn end_round(state: &mut PushState) {
+    state.filing.inbound = None;
+    state.filing.ended = Some(std::time::Instant::now());
+}
+
+/// Runs `work` on a thread of its own and hands back the receiver its answer arrives on. A
+/// thread that will not start drops the sender, which the receiver reads as the end of the
+/// round.
+fn on_its_own_thread(work: impl FnOnce() -> FilingStep + Send + 'static) -> Receiver<FilingStep> {
+    let (answer, inbound) = channel();
+    let spawned = std::thread::Builder::new().name("velm-filing".to_owned()).spawn(move || {
+        let _ = answer.send(work());
     });
     if let Err(error) = spawned {
-        // The thread never started, so nothing will clear the flag. Cleared here, or the
-        // filing would never be sent again for the rest of the session.
-        log::warn!("filing: could not start the sender ({error})");
-        clear.store(false, Ordering::Release);
+        log::warn!("filing: could not start the worker ({error})");
     }
+    inbound
+}
+
+fn filing_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .user_agent(USER_AGENT)
+        .http_status_as_error(false)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(FILING_TIMEOUT))
+        .build()
+        .into()
+}
+
+/// `GET /api/v1/library`, on the calling thread.
+fn read_library(server: &str, credential: &crate::sync::Credential) -> Result<Answer, String> {
+    let url = format!("{}{FILING_PATH}", server.trim_end_matches('/'));
+    let request = filing_agent().get(&url);
+    let request = match crate::sync::auth_header(credential) {
+        Some((name, value)) => request.header(name, value),
+        None => request,
+    };
+    request.call().map(read_answer).map_err(|error| error.to_string())
+}
+
+/// `POST /api/v1/library` with `If-Match`, on the calling thread.
+fn write_library(
+    server: &str,
+    credential: &crate::sync::Credential,
+    body: Vec<u8>,
+    revision: Option<&str>,
+) -> Result<Answer, String> {
+    let url = format!("{}{FILING_PATH}", server.trim_end_matches('/'));
+    let request = filing_agent().post(&url).header("content-type", "application/json");
+    let request = match revision {
+        Some(revision) => request.header("if-match", format!("\"{revision}\"")),
+        None => request,
+    };
+    let request = match crate::sync::auth_header(credential) {
+        Some((name, value)) => request.header(name, value),
+        None => request,
+    };
+    request.send(body).map(read_answer).map_err(|error| error.to_string())
+}
+
+/// One whole round on the calling thread: read, merge, apply here, write there, and on a 409
+/// the same again, up to three times. What the frame loop does over several frames, for a
+/// caller that may block: the tests that hold the round to a real velmd. Answers whether the
+/// library here changed.
+pub fn sync_filing_now(
+    library: &mut Library,
+    server: &str,
+    credential: &crate::sync::Credential,
+) -> Result<bool, String> {
+    let root = library.root().to_path_buf();
+    let ids = RemoteIds::open(&root);
+    let mut changed = false;
+    for _ in 0..3 {
+        let answer = read_library(server, credential)?;
+        if !answer.ok() {
+            return Err(format!("reading the filing: {}", answer.detail()));
+        }
+        let theirs = server_filing(&answer.body).ok_or("the server's library is not one this build can read")?;
+        let mut bases = FilingBases::open(&root);
+        let merged = merge_with_server(library, &ids, server, &theirs, &bases.base_for(server));
+        changed |= library.apply_filing(&merged.local);
+        bases.record(server, &theirs.filing);
+        if !merged.send {
+            return Ok(changed);
+        }
+        let answer =
+            write_library(server, credential, filing_body(&merged.remote), theirs.revision.as_deref())?;
+        if answer.ok() {
+            bases.record(server, &merged.remote);
+            return Ok(changed);
+        }
+        if answer.status != 409 {
+            return Err(format!("writing the filing: {}", answer.detail()));
+        }
+    }
+    Err("the server's filing changed under every one of three writes".to_owned())
 }
 
 #[cfg(test)]
@@ -1694,36 +2210,77 @@ mod tests {
 
     // ----- the filing ---------------------------------------------------------------------
 
+    const SERVER: &str = "https://velm.example/";
+
+    /// A library in a scratch folder with these boards in it, each sent to [`SERVER`] under the
+    /// id given (or not sent, for `None`).
+    fn library_with(dir: &Path, boards: &[(&str, Option<&str>)]) -> (Library, Vec<PathBuf>) {
+        let mut library = Library::open(dir);
+        let mut ids = RemoteIds::open(dir);
+        let mut paths = Vec::new();
+        for (title, id) in boards {
+            let path = library.create(title).expect("a board is created");
+            if let Some(id) = id {
+                ids.record(&path, SERVER, id);
+            }
+            paths.push(path);
+        }
+        (library, paths)
+    }
+
+    /// The server's side of a round, as `GET /api/v1/library` would describe it.
+    fn server(boards: &[&str], filing: Filing<String>) -> ServerFiling {
+        ServerFiling {
+            revision: Some("r1".to_owned()),
+            boards: boards.iter().map(|id| (*id).to_owned()).collect(),
+            filing,
+        }
+    }
+
+    fn folder(name: &str, pinned: bool, boards: &[&str]) -> Folder<String> {
+        Folder { name: name.to_owned(), pinned, boards: boards.iter().map(|b| (*b).to_owned()).collect() }
+    }
+
+    /// A round of the frame loop without the sockets: merge, apply here, and move the base to
+    /// what the server holds and then to what it was sent, as `take_step` does on a 204.
+    fn round(library: &mut Library, server_state: &mut ServerFiling) -> FilingMerge {
+        let root = library.root().to_path_buf();
+        let ids = RemoteIds::open(&root);
+        let mut bases = FilingBases::open(&root);
+        let merged = merge_with_server(library, &ids, SERVER, server_state, &bases.base_for(SERVER));
+        library.apply_filing(&merged.local);
+        bases.record(SERVER, &server_state.filing);
+        if merged.send {
+            server_state.filing = merged.remote.clone();
+            bases.record(SERVER, &merged.remote);
+        }
+        merged
+    }
+
     /// 🛑 **No path crosses the wire, in this direction either.**
     ///
-    /// The filing is made of absolute paths under the user's home directory, and this is the
-    /// one function that turns them into board ids. A single leak here puts the person's
+    /// The filing is made of absolute paths under the user's home directory, and a round turns
+    /// each into the board's id on the server or keeps it here. A single leak puts the person's
     /// account name into a browser.
     #[test]
     fn a_filing_carries_ids_and_never_a_path() {
-        let home = Path::new("/Users/somebody/Library/Application Support/Vellum/boards");
-        let one = home.join("my-truck.vellum");
-        let two = home.join("keyboard.vellum");
-        let filing = crate::library::FilingWire {
-            spaces: vec![vellum_ui::Space {
-                name: "cars".to_owned(),
-                boards: vec![one.clone()],
-                pinned: true,
-            }],
-            starred: vec![two.clone()],
-            trashed: vec![(one.clone(), 1_700_000_000)],
-        };
-        let body = filing_body(&filing, &|path| {
-            // The server renamed one of them, which is exactly why the mapping exists.
-            match path.file_stem().and_then(|s| s.to_str()) {
-                Some("my-truck") => Some("my-truck-2".to_owned()),
-                Some("keyboard") => Some("keyboard".to_owned()),
-                _ => None,
-            }
-        });
-        let text = String::from_utf8(body).expect("the body is not UTF-8");
-        assert!(!text.contains("somebody"), "a home directory reached the wire: {text}");
-        assert!(!text.contains("/Users"), "a path reached the wire: {text}");
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        // The server renamed one of them, which is exactly why the mapping exists.
+        let (mut library, paths) =
+            library_with(dir.path(), &[("My truck", Some("my-truck-2")), ("Keyboard", Some("keyboard"))]);
+        library.create_space("cars");
+        library.set_space_pinned("cars", true);
+        library.move_to_space(&paths[0], Some("cars"));
+        library.set_starred(&paths[1], true);
+        library.trash(&paths[0]);
+        let theirs = server(&["my-truck-2", "keyboard"], Filing::default());
+        let ids = RemoteIds::open(dir.path());
+        let merged = merge_with_server(&library, &ids, SERVER, &theirs, &Filing::default());
+        assert!(merged.send);
+        let text = String::from_utf8(filing_body(&merged.remote)).expect("the body is not UTF-8");
+        let home = dir.path().to_string_lossy();
+        assert!(!text.contains(home.as_ref()), "a path reached the wire: {text}");
+        assert!(!text.contains('/'), "a path reached the wire: {text}");
 
         let value: serde_json::Value = serde_json::from_str(&text).expect("not JSON");
         assert_eq!(value["spaces"][0]["name"], "cars");
@@ -1733,48 +2290,392 @@ mod tests {
         assert_eq!(value["trashed"][0]["path"], "my-truck-2.vellum");
         // ⚠ Seconds, not milliseconds. The same number sent as milliseconds puts this board
         // fifty thousand years out; `velmd`'s `TrashedBoard` reads it as seconds.
-        assert_eq!(value["trashed"][0]["at"].as_u64(), Some(1_700_000_000));
+        let at = value["trashed"][0]["at"].as_u64().expect("a number");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(at <= now && now - at < 600, "not seconds: {at}");
     }
 
-    /// A board the server has never heard of is dropped, never sent under its local stem.
+    /// A board the server has never heard of keeps its filing here and is never sent, under
+    /// its local stem or any other name.
     ///
-    /// Sending the stem would either name nothing there or — worse — name a **different**
-    /// board and lend it somebody else's folder. That is the whole reason [`RemoteIds`]
-    /// exists, and this asserts the filing obeys it too.
+    /// Sending the stem would either name nothing on the server or — worse — name a
+    /// **different** board and lend it somebody else's folder. That is the whole reason
+    /// [`RemoteIds`] exists. And a board whose id the server no longer lists (deleted for good
+    /// there) is one this Mac alone holds now, so it stays as it is here.
     #[test]
-    fn a_board_with_no_id_is_dropped_from_the_filing() {
-        let home = Path::new("/tmp/boards");
-        let known = home.join("known.vellum");
-        let unsent = home.join("unsent.vellum");
-        let filing = crate::library::FilingWire {
-            spaces: vec![vellum_ui::Space {
-                name: "Cars".to_owned(),
-                boards: vec![known.clone(), unsent.clone()],
-                pinned: false,
-            }],
-            starred: vec![unsent.clone()],
-            trashed: vec![(unsent, 5)],
-        };
-        let body = filing_body(&filing, &|path| {
-            (path.file_stem().and_then(|s| s.to_str()) == Some("known")).then(|| "known".to_owned())
-        });
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("not JSON");
-        assert_eq!(value["spaces"][0]["boards"].as_array().map(Vec::len), Some(1));
-        assert_eq!(value["spaces"][0]["boards"][0], "known.vellum");
-        // ⚠ Empty arrays, not absent keys. An omitted key leaves the server's old answer
-        // standing, so a star removed on the Mac would come back on the next reload.
-        assert_eq!(value["starred"].as_array().map(Vec::len), Some(0));
-        assert_eq!(value["trashed"].as_array().map(Vec::len), Some(0));
+    fn a_board_the_server_does_not_hold_stays_here_and_is_not_sent() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (mut library, paths) = library_with(
+            dir.path(),
+            &[("Known", Some("known")), ("Unsent", None), ("Gone there", Some("gone-there"))],
+        );
+        library.create_space("Cars");
+        for path in &paths {
+            library.move_to_space(path, Some("Cars"));
+            library.set_starred(path, true);
+        }
+        let theirs = server(&["known"], Filing::default());
+        let ids = RemoteIds::open(dir.path());
+        let merged = merge_with_server(&library, &ids, SERVER, &theirs, &Filing::default());
+        assert_eq!(merged.remote.folders, vec![folder("Cars", false, &["known"])]);
+        assert_eq!(merged.remote.starred, vec!["known"]);
+        assert!(merged.local.agrees_with(&library.filing_by_path()), "the boards here lost their filing");
+        let body = String::from_utf8(filing_body(&merged.remote)).unwrap();
+        assert!(!body.contains("unsent") && !body.contains("gone-there"), "{body}");
     }
 
-    /// An empty library says so, rather than saying nothing.
+    /// An empty library says so, rather than saying nothing: an omitted key leaves the
+    /// server's old answer standing, so a star removed on the Mac would come back.
     #[test]
     fn an_empty_filing_is_still_a_filing() {
-        let body = filing_body(&crate::library::FilingWire::default(), &|_| None);
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("not JSON");
+        let value: serde_json::Value =
+            serde_json::from_slice(&filing_body(&Filing::default())).expect("not JSON");
         for key in ["spaces", "starred", "trashed"] {
             assert_eq!(value[key].as_array().map(Vec::len), Some(0), "{key} is not an empty array");
         }
     }
 
+    /// The server's answer, as velmd renders it, read back into a filing by id.
+    #[test]
+    fn the_servers_library_is_read_as_a_filing() {
+        let body = r#"{"revision":"abc","boards":[
+            {"id":"bmw","title":"BMW","items":3,"modified":1,"starred":true,"space":"Cars","trashed":null,"thumbnail":null},
+            {"id":"old","title":"Old","items":0,"modified":1,"starred":false,"space":"Cars","trashed":1700000000,"thumbnail":null},
+            {"id":"loose","title":"Loose","items":0,"modified":1,"starred":false,"space":null,"trashed":null,"thumbnail":null}],
+            "spaces":[{"name":"Cars","pinned":true,"boards":1},{"name":"Empty","pinned":false,"boards":0}]}"#;
+        let read = server_filing(body).expect("a library");
+        assert_eq!(read.revision.as_deref(), Some("abc"));
+        assert_eq!(read.boards, BTreeSet::from(["bmw".to_owned(), "old".to_owned(), "loose".to_owned()]));
+        assert_eq!(read.filing.folders, vec![folder("Cars", true, &["bmw", "old"]), folder("Empty", false, &[])]);
+        assert_eq!(read.filing.starred, vec!["bmw"]);
+        assert_eq!(read.filing.trashed, vec![("old".to_owned(), 1_700_000_000)]);
+        assert!(server_filing("[]").is_none());
+        assert!(server_filing("{\"spaces\":[]}").is_none(), "no boards is not a library");
+    }
+
+    /// The bug, with both writers: the Mac and the tab each change the filing between rounds,
+    /// and after the next round both changes are on both sides. Nothing either did is undone.
+    #[test]
+    fn the_mac_and_the_tab_both_keep_their_changes() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (mut library, paths) =
+            library_with(dir.path(), &[("BMW", Some("bmw")), ("Audi", Some("audi")), ("Dune", Some("dune"))]);
+        let (bmw, audi, dune) = (paths[0].clone(), paths[1].clone(), paths[2].clone());
+        library.create_space("Cars");
+        library.move_to_space(&bmw, Some("Cars"));
+        library.move_to_space(&audi, Some("Cars"));
+        library.set_starred(&bmw, true);
+        let mut there = server(&["bmw", "audi", "dune", "tab-made"], Filing::default());
+        // The first round: the server had nothing, so it takes the Mac's filing.
+        let first = round(&mut library, &mut there);
+        assert!(first.send);
+        assert_eq!(there.filing.folders, vec![folder("Cars", false, &["bmw", "audi"])]);
+
+        // The tab: deletes `audi`, makes a folder holding its own board and `dune`, pins Cars.
+        there.filing.folders[0].pinned = true;
+        there.filing.folders.push(folder("Tab", false, &["tab-made", "dune"]));
+        there.filing.trashed.push(("audi".to_owned(), 1_700_000_000));
+        // The Mac, meanwhile: unstars `bmw`, stars `dune`.
+        library.set_starred(&bmw, false);
+        library.set_starred(&dune, true);
+
+        let second = round(&mut library, &mut there);
+        assert!(second.send);
+        // Here: the tab's pin, its folder (holding the one board this Mac has) and its delete.
+        let here = library.filing_by_path();
+        let pinned: BTreeMap<&str, bool> = here.folders.iter().map(|f| (f.name.as_str(), f.pinned)).collect();
+        assert_eq!(pinned, BTreeMap::from([("Cars", true), ("Tab", false)]));
+        assert_eq!(here.folders.iter().find(|f| f.name == "Tab").unwrap().boards, vec![dune.clone()]);
+        assert!(library.is_trashed(&audi), "the tab's delete did not reach the Mac");
+        assert!(library.cards().iter().any(|c| c.path == audi && c.deleted.is_some()), "the card did not follow");
+        // There: the Mac's stars, and everything the tab did, its own board included.
+        assert_eq!(there.filing.starred, vec!["dune"]);
+        assert_eq!(
+            there.filing.folders.iter().find(|f| f.name == "Tab").unwrap().boards,
+            vec!["tab-made", "dune"]
+        );
+        assert_eq!(there.filing.trashed, vec![("audi".to_owned(), 1_700_000_000)]);
+
+        // A round with nothing new on either side writes nothing and changes nothing.
+        let revision = library.revision();
+        let third = round(&mut library, &mut there);
+        assert!(!third.send, "an idle round wrote");
+        assert_eq!(library.revision(), revision, "an idle round rewrote the library");
+    }
+
+    /// A folder renamed in the tab takes the boards this Mac alone holds with it, and one
+    /// renamed here takes the tab's own boards: a rename is not a delete.
+    #[test]
+    fn a_rename_on_either_side_keeps_the_other_sides_boards() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (mut library, paths) = library_with(dir.path(), &[("Sent", Some("sent")), ("Unsent", None)]);
+        library.create_space("Work");
+        library.move_to_space(&paths[0], Some("Work"));
+        library.move_to_space(&paths[1], Some("Work"));
+        let mut there = server(&["sent", "tab-made"], Filing::default());
+        round(&mut library, &mut there);
+        there.filing.folders[0].boards.push("tab-made".to_owned());
+        round(&mut library, &mut there);
+
+        // The tab renames Work to Job.
+        there.filing.folders[0].name = "Job".to_owned();
+        round(&mut library, &mut there);
+        let here = library.filing_by_path();
+        assert_eq!(here.folders.len(), 1, "{here:?}");
+        assert_eq!(here.folders[0].name, "Job");
+        let boards: BTreeSet<&PathBuf> = here.folders[0].boards.iter().collect();
+        assert_eq!(boards, BTreeSet::from([&paths[0], &paths[1]]), "the unsent board fell out of the folder");
+
+        // The Mac renames Job to Projects.
+        assert!(library.rename_space("Job", "Projects"));
+        round(&mut library, &mut there);
+        assert_eq!(there.filing.folders.len(), 1);
+        assert_eq!(there.filing.folders[0].name, "Projects");
+        let boards: BTreeSet<&str> = there.filing.folders[0].boards.iter().map(String::as_str).collect();
+        assert_eq!(boards, BTreeSet::from(["sent", "tab-made"]), "the tab's board fell out of the folder");
+    }
+
+    /// The base is kept per server, survives a restart, and a damaged file reads as none.
+    #[test]
+    fn the_base_is_kept_per_server_and_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let one = Filing { folders: vec![folder("A", true, &["x"])], starred: vec!["x".to_owned()], trashed: vec![("y".to_owned(), 7)] };
+        let two = Filing { folders: Vec::new(), starred: vec!["z".to_owned()], trashed: Vec::new() };
+        let mut bases = FilingBases::open(dir.path());
+        assert_eq!(bases.base_for(SERVER), Filing::default());
+        bases.record(SERVER, &one);
+        bases.record("https://two.example/", &two);
+        bases.record(SERVER, &one);
+        let reopened = FilingBases::open(dir.path());
+        assert_eq!(reopened.base_for(SERVER), one);
+        assert_eq!(reopened.base_for("https://two.example/"), two);
+        assert_eq!(reopened.records.len(), 2);
+
+        std::fs::write(dir.path().join(FilingBases::FILE), b"{ not json").expect("the test writes");
+        assert_eq!(FilingBases::open(dir.path()).base_for(SERVER), Filing::default());
+    }
+
+    /// `apply_filing` writes only when the filing says something new, and the cards follow.
+    #[test]
+    fn applying_a_filing_writes_only_a_change_and_the_cards_follow() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (mut library, paths) = library_with(dir.path(), &[("One", None), ("Two", None)]);
+        let revision = library.revision();
+        assert!(!library.apply_filing(&library.filing_by_path()));
+        assert_eq!(library.revision(), revision);
+        let filing = Filing {
+            folders: vec![
+                Folder { name: "b".to_owned(), pinned: false, boards: vec![paths[0].clone()] },
+                Folder { name: "a".to_owned(), pinned: true, boards: vec![paths[0].clone(), paths[1].clone()] },
+            ],
+            starred: vec![paths[1].clone(), paths[1].clone()],
+            trashed: vec![(paths[0].clone(), 1_700_000_000)],
+        };
+        assert!(library.apply_filing(&filing));
+        assert!(library.revision() > revision);
+        // Sorted as the library sorts, pinned first; a board in one folder only.
+        let spaces = library.spaces();
+        assert_eq!(spaces.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(spaces[0].boards, vec![paths[1].clone()]);
+        assert_eq!(spaces[1].boards, vec![paths[0].clone()]);
+        assert!(library.is_starred(&paths[1]));
+        let card = |path: &PathBuf| library.cards().iter().find(|c| &c.path == path).unwrap().clone();
+        assert!(card(&paths[1]).starred);
+        assert!(card(&paths[0]).deleted.is_some());
+        // And it is what the sidecar says after a restart.
+        let reopened = Library::open(dir.path());
+        assert!(reopened.filing_by_path().agrees_with(&library.filing_by_path()));
+    }
+
+    /// What one request to a [`stub`] said.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        path: String,
+        if_match: Option<String>,
+        body: String,
+    }
+
+    /// A server on a loopback port that answers each request with the next answer in
+    /// `script`, one connection at a time, and keeps what each request said.
+    fn stub(script: Vec<(u16, String)>) -> (String, Arc<std::sync::Mutex<Vec<Seen>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let url = format!("http://{}/", listener.local_addr().expect("an address"));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for (status, body) in script {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let mut reader = BufReader::new(stream.try_clone().expect("a second handle"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("a request line");
+                let mut words = line.split_whitespace();
+                let method = words.next().unwrap_or_default().to_owned();
+                let path = words.next().unwrap_or_default().to_owned();
+                let (mut length, mut if_match) = (0, None);
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).expect("a header");
+                    let header = header.trim_end();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        match name.trim().to_ascii_lowercase().as_str() {
+                            "content-length" => length = value.trim().parse().expect("a length"),
+                            "if-match" => if_match = Some(value.trim().to_owned()),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut sent = vec![0; length];
+                reader.read_exact(&mut sent).expect("the body");
+                log.lock().expect("the log").push(Seen {
+                    method,
+                    path,
+                    if_match,
+                    body: String::from_utf8_lossy(&sent).into_owned(),
+                });
+                let head = format!(
+                    "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    /// Frames until `done`, or a failure after twenty seconds. Whether the library changed.
+    fn frames(
+        state: &mut PushState,
+        library: &mut Library,
+        server: &str,
+        done: impl Fn(&PushState) -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut changed = false;
+        while !done(state) {
+            changed |= sync_filing(state, library, server, &crate::sync::Credential::None);
+            assert!(std::time::Instant::now() < deadline, "the filing rounds did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        changed
+    }
+
+    /// The library as a server answers it, with these boards starred.
+    fn answer(revision: &str, starred: &[&str]) -> String {
+        let row = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","title":"{id}","items":0,"modified":1,"starred":{},"space":null,"trashed":null,"thumbnail":null}}"#,
+                starred.contains(&id)
+            )
+        };
+        format!(r#"{{"revision":"{revision}","boards":[{},{}],"spaces":[]}}"#, row("a"), row("b"))
+    }
+
+    /// The frame loop's round, over real sockets: read, merge, write with `If-Match`; a 409
+    /// (the tab wrote in between) reads again at once and merges what the tab did; a 204 makes
+    /// what was written the base. One request out at a time throughout.
+    #[test]
+    fn a_round_writes_with_if_match_and_a_409_merges_again() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (url, seen) = stub(vec![
+            (200, answer("r1", &[])),
+            (409, "the filing changed since you read it\n".to_owned()),
+            (200, answer("r2", &["b"])),
+            (204, String::new()),
+        ]);
+        let mut library = Library::open(dir.path());
+        let (a, b) = (library.create("A").unwrap(), library.create("B").unwrap());
+        let mut ids = RemoteIds::open(dir.path());
+        ids.record(&a, &url, "a");
+        ids.record(&b, &url, "b");
+        library.set_starred(&a, true);
+
+        let mut state = PushState::default();
+        let count = Arc::clone(&seen);
+        let changed = frames(&mut state, &mut library, &url, move |state| {
+            count.lock().unwrap().len() == 4 && state.filing.inbound.is_none()
+        });
+
+        let seen = seen.lock().unwrap().clone();
+        let shape: Vec<(&str, &str, Option<&str>)> =
+            seen.iter().map(|s| (s.method.as_str(), s.path.as_str(), s.if_match.as_deref())).collect();
+        assert_eq!(
+            shape,
+            [
+                ("GET", "/api/v1/library", None),
+                ("POST", "/api/v1/library", Some("\"r1\"")),
+                ("GET", "/api/v1/library", None),
+                ("POST", "/api/v1/library", Some("\"r2\"")),
+            ]
+        );
+        let starred = |body: &str| -> BTreeSet<String> {
+            let value: serde_json::Value = serde_json::from_str(body).expect("JSON");
+            value["starred"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(starred(&seen[1].body), BTreeSet::from(["a.vellum".to_owned()]));
+        assert_eq!(starred(&seen[3].body), BTreeSet::from(["a.vellum".to_owned(), "b.vellum".to_owned()]));
+        // The tab's star reached the Mac, and the Mac's own is still there.
+        assert!(changed);
+        assert!(library.is_starred(&a) && library.is_starred(&b));
+        // What was written is the base now, and nothing is due until something changes.
+        let base = FilingBases::open(dir.path()).base_for(&url);
+        assert_eq!(base.starred.iter().collect::<BTreeSet<_>>(), BTreeSet::from([&"a".to_owned(), &"b".to_owned()]));
+        assert!(!state.filing.again);
+        assert_eq!(state.filing_sent, Some(library.revision()));
+        assert!(!sync_filing(&mut state, &mut library, &url, &crate::sync::Credential::None));
+        assert!(state.filing.inbound.is_none(), "a round started with nothing due");
+    }
+
+    /// A lost session stops the clock but not a change: after a 401 the half-minute read is
+    /// not made, and the next change here starts a round that clears the refusal.
+    #[test]
+    fn a_refused_session_waits_for_a_change_here() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (url, seen) = stub(vec![
+            (401, "sign in\n".to_owned()),
+            (200, answer("r1", &[])),
+            (204, String::new()),
+        ]);
+        let mut library = Library::open(dir.path());
+        let a = library.create("A").unwrap();
+        RemoteIds::open(dir.path()).record(&a, &url, "a");
+
+        let mut state = PushState::default();
+        let count = Arc::clone(&seen);
+        frames(&mut state, &mut library, &url, move |state| {
+            count.lock().unwrap().len() == 1 && state.filing.inbound.is_none()
+        });
+        assert!(state.filing.refused);
+        // The clock is due, and still nothing goes.
+        state.filing.ended = std::time::Instant::now().checked_sub(FILING_PULL_EVERY * 2);
+        for _ in 0..20 {
+            sync_filing(&mut state, &mut library, &url, &crate::sync::Credential::None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "a refused session was asked again by the clock");
+        // A change here goes.
+        library.set_starred(&a, true);
+        let count = Arc::clone(&seen);
+        frames(&mut state, &mut library, &url, move |state| {
+            count.lock().unwrap().len() == 3 && state.filing.inbound.is_none()
+        });
+        assert!(!state.filing.refused);
+        assert!(seen.lock().unwrap()[2].body.contains("a.vellum"));
+
+        // A server with no filing route (an older velmd) is asked again only on a change too.
+        let (old, seen) = stub(vec![(404, "not found\n".to_owned())]);
+        RemoteIds::open(dir.path()).record(&a, &old, "a");
+        let mut state = PushState::default();
+        let count = Arc::clone(&seen);
+        frames(&mut state, &mut library, &old, move |state| {
+            count.lock().unwrap().len() == 1 && state.filing.inbound.is_none()
+        });
+        assert!(state.filing.refused && state.filing.failing);
+    }
 }

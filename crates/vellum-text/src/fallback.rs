@@ -26,10 +26,14 @@
 //! **How much of each.** One face, never the collection it came in, and for a colour face its
 //! metrics only, because the browser draws those glyphs itself (see [`crate::sfnt`] and
 //! [`crate::drawn`]). Measured on this Mac: Arabic 0.30 MB (Geeza Pro), Hebrew 0.76 MB
-//! (Arial), Chinese 11.62 MB (Hiragino Sans GB W3; bold W6 12.15 MB), Japanese 18.85 MB
-//! (Hiragino Sans W4 for kana, 7.23 MB, and Hiragino Sans GB for kanji, as the desktop draws
-//! them), Korean 3.2 MB (one face of the 55 MB Apple SD Gothic Neo), Thai 0.30 MB, Devanagari
-//! 0.52 MB, emoji 0.62 MB (from 192 MB).
+//! (Arial), Chinese 11.62 MB (Hiragino Sans GB W3; bold W6 12.15 MB), Japanese 7.23 MB
+//! (Hiragino Sans W4, for its kana and kanji alike), Korean 3.2 MB (one face of the 55 MB Apple
+//! SD Gothic Neo), Thai 0.30 MB, Devanagari 0.52 MB, emoji 0.62 MB (from 192 MB).
+//!
+//! **CJK by language.** A Han character is asked for with the language of its line (see
+//! [`crate::cjk`]), because a kanji and the same hanzi are drawn in different faces. The
+//! request says it with a kana or Hangul cue (see [`FontWant`]), so the route needs no
+//! parameter for it.
 //!
 //! **When.** Only when a board's words need it: [`FallbackRequests`] asks once per character
 //! and weight, and a face is fetched once. A board in Latin script costs nothing.
@@ -54,6 +58,7 @@ use cosmic_text::fontdb::{self, Source};
 
 use unicode_script::UnicodeScript;
 
+use crate::cjk::CjkLang;
 use crate::drawn::GlyphDrawer;
 use crate::error::{Result, TextError};
 use crate::layout::{BUNDLED_FAMILY, FontId, Layout, LayoutParams, TextEngine};
@@ -94,18 +99,29 @@ pub fn needs_no_glyph(c: char) -> bool {
         )
 }
 
-/// A character a tab cannot draw, and whether a bold run asked for it.
+/// A character a tab cannot draw, whether a bold run asked for it, and for a CJK character the
+/// language of its paragraph.
 ///
 /// Weight is part of it because the browser has no synthetic bold: bold Korean drawn with the
 /// only Korean face the tab has would come out regular, where the desktop draws it bold. Slant
-/// is not: an italic the face has not got is leant by the shaper (see `span_attrs`).
+/// is not: an italic the face has not got is leant by the shaper (see `span_attrs`). The
+/// language is, because 直 in a Japanese line and 直 in a Chinese one are drawn in different
+/// faces (see [`crate::cjk`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Wanted {
     pub ch: char,
     pub bold: bool,
+    /// `Some` exactly for a character [`crate::cjk::is_cjk`] accepts.
+    pub lang: Option<CjkLang>,
 }
 
 /// One request to the fonts route: characters, and the weight they are wanted in.
+///
+/// The language CJK characters are wanted in travels in the characters themselves: a request
+/// for Japanese holds a kana, and one for Korean a Hangul syllable, adding one (の, 한) when its
+/// characters have none. velmd lays the request out as one line, so it reads the same cue
+/// the tab did and answers with that language's face, which draws the cue too. A request with
+/// no cue is answered in Chinese.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontWant {
     /// Distinct characters, at most [`MAX_WANTED_CHARS`].
@@ -165,14 +181,30 @@ impl FallbackRequests {
         fresh
     }
 
-    /// The requests to send now, each at most [`MAX_WANTED_CHARS`] characters, regular first.
+    /// The requests to send now, each at most [`MAX_WANTED_CHARS`] characters, regular first:
+    /// Chinese and everything not CJK, then Japanese, then Korean, each carrying its cue (see
+    /// [`FontWant`]).
     pub fn take(&mut self) -> Vec<FontWant> {
         let mut wants = Vec::new();
         for bold in [false, true] {
-            let chars: Vec<char> =
-                self.queued.iter().filter(|w| w.bold == bold).map(|w| w.ch).collect();
-            for chunk in chars.chunks(MAX_WANTED_CHARS) {
-                wants.push(FontWant { chars: chunk.iter().collect(), bold });
+            for lang in [CjkLang::Chinese, CjkLang::Japanese, CjkLang::Korean] {
+                let chars: Vec<char> = self
+                    .queued
+                    .iter()
+                    .filter(|w| w.bold == bold && w.lang.unwrap_or(CjkLang::Chinese) == lang)
+                    .map(|w| w.ch)
+                    .collect();
+                let marker = lang.marker();
+                let room = MAX_WANTED_CHARS - usize::from(marker.is_some());
+                for chunk in chars.chunks(room) {
+                    let mut chars: String = chunk.iter().collect();
+                    if let Some(marker) = marker
+                        && crate::cjk::cue_of(&chars) != Some(lang)
+                    {
+                        chars.push(marker);
+                    }
+                    wants.push(FontWant { chars, bold });
+                }
             }
         }
         self.queued.clear();
@@ -180,11 +212,10 @@ impl FallbackRequests {
     }
 
     /// A request that failed (velmd restarting, a network error): its characters may be
-    /// noted and asked for again.
+    /// noted and asked for again, in whichever language they were asked.
     pub fn retry(&mut self, want: &FontWant) {
-        for ch in want.chars.chars() {
-            self.asked.remove(&Wanted { ch, bold: want.bold });
-        }
+        let chars: HashSet<char> = want.chars.chars().collect();
+        self.asked.retain(|w| w.bold != want.bold || !chars.contains(&w.ch));
     }
 
     /// `true` the first time `id` is seen: fetch it. `false` after: it is loaded or on its way.
@@ -243,14 +274,25 @@ impl TextEngine {
     ///
     /// Asks every face for every character: meant for a tab's engine, which holds a few.
     pub fn uncovered(&mut self, text: &StyledText) -> Vec<Wanted> {
-        let wanted: BTreeSet<Wanted> = text
-            .spans()
-            .iter()
-            .flat_map(|span| {
-                span.text.chars().map(|ch| Wanted { ch, bold: span.style.bold })
-            })
-            .filter(|w| !w.ch.is_ascii() && !needs_no_glyph(w.ch))
-            .collect();
+        let whole: String = text.spans().iter().map(|span| span.text.as_str()).collect();
+        if whole.is_ascii() {
+            return Vec::new();
+        }
+        let langs = crate::cjk::paragraph_langs(&whole, self.lang);
+        let mut next = 0;
+        let mut offset = 0;
+        let mut wanted: BTreeSet<Wanted> = BTreeSet::new();
+        for span in text.spans() {
+            for (at, ch) in span.text.char_indices() {
+                if ch.is_ascii() || needs_no_glyph(ch) {
+                    continue;
+                }
+                let lang = crate::cjk::is_cjk(ch)
+                    .then(|| crate::cjk::lang_at(&langs, &mut next, offset + at));
+                wanted.insert(Wanted { ch, bold: span.style.bold, lang });
+            }
+            offset += span.text.len();
+        }
         if wanted.is_empty() {
             return Vec::new();
         }
@@ -267,13 +309,13 @@ impl TextEngine {
         wanted
             .into_iter()
             .filter(|w| {
-                let script = w.ch.script();
-                let named = families.for_script(script);
+                // A script that names no family is drawn by whatever maps it.
+                let anyone = w.lang.is_none() && families.for_script(w.ch.script()).is_empty();
                 let drawn_as_the_desktop_does = faces.iter().any(|(font, info, drawn)| {
                     (*drawn || (info.weight.0 >= 600) == w.bold)
                         && font.rustybuzz().glyph_index(w.ch).is_some()
-                        && (named.is_empty()
-                            || families.names(script, info)
+                        && (anyone
+                            || families.draws(w.ch, w.lang, info)
                             || info.families.iter().any(|(name, _)| name == BUNDLED_FAMILY))
                 });
                 !drawn_as_the_desktop_does
@@ -293,7 +335,7 @@ impl TextEngine {
         let before: HashSet<FontId> = self.fonts.db().faces().map(|face| face.id).collect();
         self.fonts.db_mut().load_font_data(bytes);
         // At the weight the desktop registered it at, which the route listed.
-        crate::families::settle_weights(self.fonts.db_mut());
+        self.faces_changed();
         let added: Vec<FontId> = self
             .fonts
             .db()
@@ -324,8 +366,9 @@ impl TextEngine {
     /// bundled family the tab already has.
     ///
     /// Every face the desktop draws a script with is listed, so the tab, which tries the same
-    /// families in the same order, draws each character in the face the desktop does: Japanese
-    /// is its kana's Hiragino Sans and its kanji's Hiragino Sans GB. A face the desktop reached
+    /// families in the same order, draws each character in the face the desktop does. CJK is
+    /// in the face of the request's language, read from its cue as the tab's line was (see
+    /// [`FontWant`]): a Japanese request lists the Japanese face alone. A face the desktop reached
     /// only as a last resort (its common list, or any face at all, as Arial Unicode MS can be)
     /// is listed only for characters no face already listed maps: there the tab draws in a
     /// listed face rather than hold 23 MB for a symbol.
@@ -347,11 +390,16 @@ impl TextEngine {
         let line: String = chars.iter().collect();
         let style = SpanStyle { bold, ..SpanStyle::default() };
         let text = StyledText::from_spans([TextSpan::new(line.clone(), style)]);
+        // The request says its language with a cue (see `FontWant`); without one it is
+        // Chinese, whatever this machine's locale, because the tab has already applied its own.
+        let lang = crate::cjk::cue_of(&line).unwrap_or(CjkLang::Chinese);
+        let locale = std::mem::replace(&mut self.lang, lang);
         let layout = self.layout(&text, &LayoutParams::default());
+        self.lang = locale;
 
-        // Which characters each face drew, and whether it drew any of them as the family named
-        // for that character's script. One paragraph (no character here breaks a line), so a
-        // cluster indexes `line` directly.
+        // Which characters each face drew, and whether it drew any of them as the face the
+        // desktop names for it. One paragraph (no character here breaks a line), so a cluster
+        // indexes `line` directly.
         let mut drew: BTreeMap<FontId, (BTreeSet<char>, bool)> = BTreeMap::new();
         for glyph in layout.glyphs() {
             if glyph.glyph_id == 0 {
@@ -359,7 +407,9 @@ impl TextEngine {
             }
             let Some(cluster) = line.get(glyph.cluster.clone()) else { continue };
             let Some(info) = self.fonts.db().face(glyph.font) else { continue };
-            let named = cluster.chars().any(|c| self.families.names(c.script(), info));
+            let named = cluster.chars().any(|c| {
+                self.families.draws(c, crate::cjk::is_cjk(c).then_some(lang), info)
+            });
             let entry = drew.entry(glyph.font).or_default();
             entry.0.extend(cluster.chars().filter(|&c| !needs_no_glyph(c)));
             entry.1 |= named;
@@ -483,7 +533,7 @@ mod tests {
     ];
 
     fn wanted(ch: char, bold: bool) -> Wanted {
-        Wanted { ch, bold }
+        Wanted { ch, bold, lang: None }
     }
 
     #[test]
@@ -626,18 +676,24 @@ mod tests {
         }
     }
 
-    /// The family of the face each glyph of `text` is drawn with, by cluster.
-    fn drawn_with(engine: &mut TextEngine, text: &str, bold: bool) -> Vec<(String, String)> {
+    /// The family and weight of the face each glyph of `text` is drawn with, by cluster.
+    fn drawn_with(engine: &mut TextEngine, text: &str, bold: bool) -> Vec<(String, String, u16)> {
         let styled = StyledText::from_spans([TextSpan::new(text, SpanStyle { bold, ..SpanStyle::default() })]);
         let layout = engine.layout(&styled, &LayoutParams::default());
-        layout
-            .glyphs()
-            .filter(|glyph| text.get(glyph.cluster.clone()).is_some_and(|c| !c.trim().is_empty()))
-            .map(|glyph| {
-                let family = engine.fonts.db().face(glyph.font).map_or_else(String::new, |face| face.families[0].0.clone());
-                (text[glyph.cluster.clone()].to_owned(), family)
-            })
-            .collect()
+        // A cluster indexes its own paragraph.
+        let starts = crate::layout::paragraph_starts(text);
+        let mut drawn = Vec::new();
+        for line in &layout.lines {
+            for glyph in &line.glyphs {
+                let start = starts[line.paragraph];
+                let range = start + glyph.cluster.start..start + glyph.cluster.end;
+                let Some(cluster) = text.get(range).filter(|c| !c.trim().is_empty()) else { continue };
+                let face = engine.fonts.db().face(glyph.font);
+                let family = face.map_or_else(String::new, |face| face.families[0].0.clone());
+                drawn.push((cluster.to_owned(), family, face.map_or(0, |face| face.weight.0)));
+            }
+        }
+        drawn
     }
 
     /// One round of the exchange: what the tab has noted goes to velmd's engine, and every face
@@ -674,6 +730,8 @@ mod tests {
     #[test]
     fn chinese_is_drawn_in_one_small_face_on_the_desktop_and_in_the_tab() {
         let mut desktop = engine();
+        // A Japanese or Korean locale would make this kanji-only text Japanese or Korean.
+        let locale = std::mem::replace(&mut desktop.lang, CjkLang::Chinese);
         let Some(han) = han_family(&desktop) else {
             eprintln!("skipped: no face named for Han on this machine");
             return;
@@ -686,7 +744,7 @@ mod tests {
         }
         let chinese = "中文文本，这是语言";
         for bold in [false, true] {
-            for (cluster, family) in drawn_with(&mut desktop, chinese, bold) {
+            for (cluster, family, _) in drawn_with(&mut desktop, chinese, bold) {
                 assert_eq!(family, han, "{cluster} (bold {bold})");
             }
             // velmd lists that one face, at the weight asked for.
@@ -702,10 +760,10 @@ mod tests {
             eprintln!("Chinese (bold {bold}): {} {:.2} MB", faces[0].family, faces[0].bytes as f64 / 1e6);
         }
         if cfg!(target_os = "macos") {
-            for (cluster, family) in drawn_with(&mut desktop, "のテキスト", false) {
+            for (cluster, family, _) in drawn_with(&mut desktop, "のテキスト", false) {
                 assert_eq!(family, "Hiragino Sans", "{cluster}");
             }
-            for (cluster, family) in drawn_with(&mut desktop, "한국어", false) {
+            for (cluster, family, _) in drawn_with(&mut desktop, "한국어", false) {
                 assert_eq!(family, "Apple SD Gothic Neo", "{cluster}");
             }
         }
@@ -724,6 +782,7 @@ mod tests {
             let text = StyledText::from_spans([TextSpan::new(chinese, SpanStyle { bold, ..SpanStyle::default() })]);
             assert!(tab.uncovered(&text).is_empty());
         }
+        desktop.lang = locale;
     }
 
     /// A face the tab holds for one script can map another's characters: Korean's Apple SD
@@ -732,6 +791,7 @@ mod tests {
     #[test]
     fn a_face_fetched_for_another_script_does_not_stand_in_for_chinese() {
         let mut desktop = engine();
+        let locale = std::mem::replace(&mut desktop.lang, CjkLang::Chinese);
         let Some(han) = han_family(&desktop) else {
             eprintln!("skipped: no face named for Han on this machine");
             return;
@@ -749,6 +809,136 @@ mod tests {
         assert_eq!(drawn_with(&mut tab, "中文", false), drawn_with(&mut desktop, "中文", false));
         assert!(!requests.note(&mut tab, &chinese), "asked once");
         eprintln!("the Korean face maps Chinese too: {korean_maps_it}");
+        desktop.lang = locale;
+    }
+
+    /// 直, 骨 and 次 are drawn differently in Japanese and Chinese, so the face is chosen by
+    /// the line's language, never per character: a line with kana sets them in the Japanese
+    /// face, a line with Hangul in the Korean one, a kanji-only line takes its block's
+    /// language, then the locale, and only then Chinese. Regular and bold each come at the
+    /// face's own weight. The tab, given the same locale, draws each the same once velmd
+    /// answers, and a Japanese board costs it the Japanese face alone.
+    #[test]
+    fn han_is_drawn_in_the_face_of_its_lines_language() {
+        let mut desktop = engine();
+        let locale = std::mem::replace(&mut desktop.lang, CjkLang::Chinese);
+        let faces: Vec<Option<&str>> = [CjkLang::Chinese, CjkLang::Japanese, CjkLang::Korean]
+            .into_iter()
+            .map(|lang| desktop.cjk_family(lang))
+            .collect();
+        let [Some(chinese), Some(japanese), Some(korean)] = faces[..] else {
+            eprintln!("skipped: this machine lacks a Chinese, Japanese or Korean face: {faces:?}");
+            desktop.lang = locale;
+            return;
+        };
+        if cfg!(target_os = "macos") {
+            assert_eq!([chinese, japanese, korean], ["Hiragino Sans GB", "Hiragino Sans", "Apple SD Gothic Neo"]);
+        }
+        if cfg!(target_os = "windows") {
+            assert_eq!([chinese, japanese, korean], ["Microsoft YaHei", "Yu Gothic", "Malgun Gothic"]);
+        }
+        let forms = ['直', '骨', '次'];
+        let cases = [
+            ("直骨次の説明", japanese),
+            ("会議室\n直骨次の説明", japanese),
+            ("骨の髄。直次！", japanese),
+            ("直骨次，说明", chinese),
+            ("한국 直骨次", korean),
+            ("Bone 骨 and 次", chinese),
+        ];
+        for bold in [false, true] {
+            for (text, face) in cases {
+                let drawn = drawn_with(&mut desktop, text, bold);
+                for (cluster, family, weight) in &drawn {
+                    let c = cluster.chars().next().unwrap();
+                    if forms.contains(&c) || crate::cjk::is_cjk(c) && crate::cjk::CjkLang::cue(c).is_none() {
+                        assert_eq!(family, face, "{cluster} in {text:?} (bold {bold})");
+                        if cfg!(target_os = "macos") {
+                            assert_eq!(*weight, if bold { 700 } else { 400 }, "{cluster} in {text:?}");
+                        }
+                        assert_eq!(*weight >= 600, bold, "{cluster} in {text:?}");
+                    }
+                }
+                assert!(drawn.iter().any(|(cluster, ..)| cluster.contains('骨') || cluster.contains('直')), "{text:?}");
+            }
+        }
+        // A kanji-only block follows the locale.
+        for (lang, face) in [(CjkLang::Japanese, japanese), (CjkLang::Korean, korean), (CjkLang::Chinese, chinese)] {
+            desktop.lang = lang;
+            for (cluster, family, _) in drawn_with(&mut desktop, "直骨次", false) {
+                assert_eq!(family, face, "{cluster} with a {lang:?} locale");
+            }
+        }
+
+        // The tab, Chinese locale: a Japanese line is asked for with its kana and comes back
+        // in the Japanese face alone; a Chinese line then brings the Chinese face.
+        desktop.lang = CjkLang::Chinese;
+        let mut tab = bundle_only();
+        let mut requests = FallbackRequests::default();
+        let japanese_line = StyledText::plain("直骨次の説明");
+        requests.note(&mut tab, &japanese_line);
+        let fetched = answer(&mut desktop, &mut tab, &mut requests);
+        assert_eq!(fetched.iter().map(|face| face.family.as_str()).collect::<Vec<_>>(), [japanese]);
+        if cfg!(target_os = "macos") {
+            assert!(fetched[0].bytes < 8_000_000, "a Japanese board is about 7 MB: {fetched:?}");
+            eprintln!("Japanese: {} {:.2} MB", fetched[0].family, fetched[0].bytes as f64 / 1e6);
+        }
+        assert_eq!(drawn_with(&mut tab, "直骨次の説明", false), drawn_with(&mut desktop, "直骨次の説明", false));
+        // The Japanese face maps 直, 骨 and 次, and still does not stand in for a Chinese line.
+        let chinese_line = StyledText::plain("直骨次，说明");
+        assert!(!tab.layout(&StyledText::plain("直骨次"), &LayoutParams::default()).misses_glyphs());
+        assert!(requests.note(&mut tab, &chinese_line));
+        let fetched = answer(&mut desktop, &mut tab, &mut requests);
+        assert_eq!(fetched.iter().map(|face| face.family.as_str()).collect::<Vec<_>>(), [chinese]);
+        for text in ["直骨次の説明", "直骨次，说明", "会議室\n直骨次の説明", "直骨次"] {
+            assert_eq!(drawn_with(&mut tab, text, false), drawn_with(&mut desktop, text, false), "{text:?}");
+        }
+        // Given a Japanese locale, the tab draws a kanji-only note as the desktop then does.
+        tab.set_locale("ja-JP");
+        desktop.lang = CjkLang::Japanese;
+        assert!(tab.uncovered(&StyledText::plain("直骨次")).is_empty());
+        assert_eq!(drawn_with(&mut tab, "直骨次", false), drawn_with(&mut desktop, "直骨次", false));
+        desktop.lang = locale;
+    }
+
+    /// A request carries its language: a Japanese one holds a kana and a Korean one a Hangul
+    /// syllable, one added when the characters have none, within the route's limit.
+    #[test]
+    fn a_request_says_its_language_with_a_cue() {
+        let mut tab = bundle_only();
+        let mut requests = FallbackRequests::default();
+        // Three blocks: one block's kana would make all three of its lines Japanese.
+        for block in ["直の", "한 直", "直 ש"] {
+            requests.note(&mut tab, &StyledText::plain(block));
+        }
+        let wants = requests.take();
+        assert_eq!(
+            wants.iter().map(|want| want.chars.as_str()).collect::<Vec<_>>(),
+            ["ש直", "の直", "直한"],
+            "Chinese (no cue) and Hebrew, then Japanese, then Korean"
+        );
+        assert_eq!(
+            wants.iter().map(|want| crate::cjk::cue_of(&want.chars)).collect::<Vec<_>>(),
+            [None, Some(CjkLang::Japanese), Some(CjkLang::Korean)]
+        );
+        // One block, two lines: the line without kana is Japanese too.
+        requests.note(&mut tab, &StyledText::plain("骨の\n次"));
+        assert_eq!(requests.take(), [FontWant { chars: "次骨の".to_owned(), bold: false }], "the cue added: の was asked already");
+
+        tab.set_locale("ja");
+        let han: String = (0x4E00u32..0x4E00 + 300).filter_map(char::from_u32).collect();
+        requests.note(&mut tab, &StyledText::plain(han));
+        let wants = requests.take();
+        assert_eq!(wants.len(), 2);
+        for want in &wants {
+            assert!(want.chars.chars().count() <= MAX_WANTED_CHARS);
+            assert_eq!(crate::cjk::cue_of(&want.chars), Some(CjkLang::Japanese), "{want:?}");
+            assert_eq!(want.chars.chars().filter(|&c| c == 'の').count(), 1);
+        }
+        assert_eq!(wants[0].chars.chars().count(), MAX_WANTED_CHARS);
+        // A retry frees the characters, whatever their language, and not the cue's own.
+        requests.retry(&wants[0]);
+        assert!(requests.note(&mut tab, &StyledText::plain("丁")));
     }
 
     /// QA-4, end to end at the engine level: the tab's engine draws NO GLYPH boxes for every
@@ -759,6 +949,8 @@ mod tests {
     fn every_script_qa_found_missing_draws_in_the_tab_once_velmd_answers() {
         let mut desktop = engine();
         let mut tab = bundle_only();
+        // The tab is given the machine's locale, as the browser's glue does.
+        tab.lang = desktop.lang;
         let recorder = Recorder::default();
         tab.set_glyph_drawer(Box::new(recorder.clone()));
         let mut requests = FallbackRequests::default();
@@ -769,11 +961,10 @@ mod tests {
                 eprintln!("skipped {script}: this machine cannot draw it either");
                 continue;
             }
-            if !tab.layout(&text, &LayoutParams::default()).misses_glyphs() {
-                // A face fetched for an earlier script covers this one too (Chinese, once
-                // Japanese brought Hiragino Sans GB for its kanji), so nothing more is fetched.
+            if tab.uncovered(&text).is_empty() {
+                // A face fetched for an earlier sample is the one the desktop draws this one
+                // with too, so nothing more is fetched.
                 assert!(!held.is_empty(), "{script}: the bundle alone cannot draw it");
-                assert!(tab.uncovered(&text).is_empty(), "{script}");
                 assert!(!requests.note(&mut tab, &text), "{script}");
                 eprintln!("{script}: drawn by a face already fetched");
                 continue;

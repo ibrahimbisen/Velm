@@ -13,28 +13,35 @@
 //!    Hiragino Sans GB W3 11.62 MB and W6 12.15 MB, and Hiragino Sans GB maps all 6,763 hanzi
 //!    of GB 2312. The smaller one that covers common Chinese is Hiragino Sans GB. On Windows,
 //!    Microsoft YaHei (the document face of `msyh.ttc`), with its UI face after it.
-//! 2. **The locale does not choose.** cosmic-text picks the Han family by the machine's
-//!    locale, so one board would draw its Chinese in different faces on two machines, and a
-//!    tab (which has no locale of its own to match) could not follow. A board is a document:
-//!    the same face everywhere, like the bundled Inter.
+//! 2. **The lists do not depend on the locale.** cosmic-text picks its Han family by the
+//!    machine's locale, out of sight of a tab. Here the locale only says what language a CJK
+//!    block that has no kana or Hangul is in (see `crate::cjk`), and a tab is told the same
+//!    one, so both draw it alike.
 //! 3. **A tab uses the macOS and the Windows lists together** ([`Families::Tab`]). Its faces
 //!    are only the ones velmd sent, from the one machine it runs on, so the other platform's
 //!    names match nothing, and the tab then picks among its faces in the order the desktop
-//!    does. Without that order a tab holding Hiragino Sans and Hiragino Sans GB would draw a
-//!    kanji with whichever it loaded first.
+//!    does. Without that order a tab holding Geeza Pro and Arial Unicode MS would draw Arabic
+//!    in whichever it loaded first.
+//!
+//! These lists decide a character's face only where nothing else has. CJK is first set in the
+//! face of its line's language ([`Families::for_lang`], see `crate::cjk`); the Han list is
+//! what a Chinese line falls back to, and what any line uses for a Han character its own face
+//! lacks.
 //!
 //! Hiragino Sans GB comes in W3 and W6 only (OS/2 weights 300 and 600), and cosmic-text's
 //! script fallback takes a face only at exactly the weight asked for, so neither would ever be
-//! chosen for regular (400) or bold (700) text. macOS pairs them as regular and bold, as a
-//! browser's font matching would, and so does Velm: [`settle_weights`] registers them at 400
-//! and 700 in both engines.
+//! chosen for regular (400) or bold (700) text. The files mark W3 as the regular face and W6 as
+//! the bold one (OS/2 `fsSelection`), and a browser's font matching pairs them the same way, so
+//! [`settle_weights`] registers them at 400 and 700 in both engines.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use cosmic_text::fontdb::{Database, FaceInfo, Weight};
 use cosmic_text::{Fallback, PlatformFallback};
-use unicode_script::Script;
+use unicode_script::{Script, UnicodeScript};
+
+use crate::cjk::CjkLang;
 
 /// The Han families on macOS, smallest first. PingFang SC is cosmic-text's own choice, kept
 /// for a macOS where it is visible and Hiragino Sans GB is not.
@@ -66,9 +73,39 @@ impl Families {
     /// Whether `face` is one of the families named for `script`: the face the desktop draws
     /// that script with, where it has it.
     pub(crate) fn names(self, script: Script, face: &FaceInfo) -> bool {
-        let named = self.for_script(script);
-        face.families.iter().any(|(family, _)| named.contains(&family.as_str()))
+        has_family(face, self.for_script(script))
     }
+
+    /// The families a run in `lang` draws its CJK with (see `crate::cjk`): Japanese's are
+    /// kana's, Korean's are Hangul's, Chinese's are Han's.
+    pub(crate) fn for_lang(self, lang: CjkLang) -> &'static [&'static str] {
+        self.for_script(match lang {
+            CjkLang::Chinese => Script::Han,
+            CjkLang::Japanese => Script::Hiragana,
+            CjkLang::Korean => Script::Hangul,
+        })
+    }
+
+    /// Whether `face` draws `c` the way the desktop does, in a run whose CJK is in `lang`
+    /// (`None` for a character that is not CJK): one of `lang`'s families for Han and CJK
+    /// punctuation, which every language shares, and for kana or Hangul also one of their
+    /// script's (Hangul in a Japanese line is the Korean face's); otherwise one of the
+    /// families named for its script.
+    pub(crate) fn draws(self, c: char, lang: Option<CjkLang>, face: &FaceInfo) -> bool {
+        let script = c.script();
+        let own = || self.names(script, face);
+        match lang {
+            Some(lang) => {
+                has_family(face, self.for_lang(lang))
+                    || (!matches!(script, Script::Han | Script::Common | Script::Inherited) && own())
+            }
+            None => own(),
+        }
+    }
+}
+
+fn has_family(face: &FaceInfo, named: &[&str]) -> bool {
+    face.families.iter().any(|(family, _)| named.contains(&family.as_str()))
 }
 
 /// cosmic-text's lists for the platform this was built for. A `static` so the lists it lends

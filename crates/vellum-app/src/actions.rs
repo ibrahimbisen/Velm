@@ -1209,7 +1209,8 @@ impl ActiveState {
         }
     }
 
-    /// Sends the filing to the server when it has changed since the last time it was sent.
+    /// Keeps the filing in step with the server's, both ways: one frame of
+    /// [`crate::push::sync_filing`], which owns the rounds, the merge and the requests.
     ///
     /// # Why it is driven from the frame rather than from the events
     ///
@@ -1219,46 +1220,22 @@ impl ActiveState {
     /// fifteen places to remember, and the one that was forgotten would be a star that never
     /// reached the browser with nothing on either machine to say so. `Library::revision`
     /// counts sidecar writes instead: every one of the fifteen ends in `persist`, so there is
-    /// one signal and it cannot be missed.
+    /// one signal and it cannot be missed. And what the browser filed arrives on a clock, which
+    /// is a frame's business too.
     ///
-    /// # What it declines to do
-    ///
-    /// Nothing goes while a [`crate::push`] run is in flight. That worker holds one request at
-    /// a time deliberately — velmd's `MAX_CONNECTIONS` is 16 for the whole server and refuses
-    /// rather than queues — and a second client of ours taking a slot during a 1.3 GB run is
-    /// exactly how the owner's own browser gets locked out of their boards. The filing goes
-    /// afterwards, from [`Self::finish_push`], with the ids that run just recorded.
+    /// Nothing goes while a [`crate::push`] run is in flight; [`Self::finish_push`] starts a
+    /// round when it ends. When a round changed the library here, the cards are redrawn.
     pub(crate) fn sync_filing(&mut self) {
         let Some(config) = self.sync.as_ref() else { return };
-        if self.push.running.is_some()
-            || self.push.filing_busy.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return;
-        }
-        let revision = self.shell.library.revision();
-        if self.push.filing_sent == Some(revision) {
-            return;
-        }
-        let server = config.options.server.clone();
-        let credential = config.credential.clone();
-        let filing = self.shell.library.filing_for_wire();
-        let root = self.shell.library.root().to_path_buf();
-        let ids = self.push.ids(&root);
-        let body = crate::push::filing_body(&filing, &|path| {
-            ids.id_for(path, &server).map(str::to_owned)
-        });
-        // ⚠ **Recorded before the request goes, not after it succeeds.** A failed send is not
-        // retried in a loop: the filing is a copy the Mac rewrites in full whenever anything
-        // moves, so the next star fixes it. Retrying on failure would put a request on the
-        // wire every frame against a server that is simply not there.
-        self.push.filing_sent = Some(revision);
-        self.push.filing_busy.store(true, std::sync::atomic::Ordering::Release);
-        crate::push::send_filing(
-            server,
-            credential,
-            body,
-            std::sync::Arc::clone(&self.push.filing_busy),
+        let changed = crate::push::sync_filing(
+            &mut self.push,
+            &mut self.shell.library,
+            &config.options.server,
+            &config.credential,
         );
+        if changed {
+            self.shell.refresh_cards();
+        }
     }
 
     /// The one sentence the Account page shows when a run ends.
@@ -1270,11 +1247,11 @@ impl ActiveState {
     fn finish_push(&mut self, summary: crate::push::PushSummary) {
         self.push.running = None;
         self.push.progress = None;
-        // ⚠ **Cleared so the filing goes again on the next frame.** The run just recorded an
-        // id for every board it created, and the filing that went before it named none of
-        // them — `filing_body` drops an entry it cannot turn into an id, so a first run would
+        // ⚠ **Cleared so a filing round starts on the next frame.** The run just recorded an
+        // id for every board it created, and the round before it named none of them — a board
+        // with no id there keeps its filing here and is not sent — so a first run would
         // otherwise land 44 boards on the server with no folders and no stars on any of them,
-        // and nothing would send again until the person happened to move something.
+        // until the person happened to move something or the next read came round.
         self.push.filing_sent = None;
         // ⚠ **This is the half of the first run that ships silently when it is missed.**
         // [`Self::attach_sync_to_hot_board`] reads the recorded id, but it returns early on a

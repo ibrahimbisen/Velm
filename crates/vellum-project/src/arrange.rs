@@ -1062,6 +1062,16 @@ mod tests {
         }
         assert_eq!(board.undo().ok(), Some(true), "ungroup is one step");
         assert_eq!(board.item_count(), 4);
+        // The wrap is back whole: a group, where it was, around the same two. Loro's undo
+        // re-creates a deleted tree node rather than reviving it, so the group comes back under a
+        // new id — as undoing any delete does, here and on the desktop alike.
+        let Some(back) = board.item_ids().into_iter().find(|id| item(&board, *id).kind == ItemKind::Group)
+        else {
+            panic!("undo did not bring the group back");
+        };
+        assert_eq!(board.children(Some(back)), freed);
+        assert_eq!(item(&board, back).placement, Placement::new(225.0, 150.0, 550.0, 400.0));
+        assert_eq!(board.parent_of(back), None);
     }
 
     #[test]
