@@ -263,14 +263,13 @@ pub fn velm_present_show(scene: f64) -> String {
     "ok".to_owned()
 }
 
-/// *Fill in link cards*' scope, as JSON: `{"cards": n, "wants": [{"doc","url","image"}]}` —
-/// the link cards in the selection, or on the whole board when nothing is selected (the
-/// desktop's `fetch_link_previews`), `cards` counting every one with a web address and `wants`
-/// the ones that still lack a name, an icon or a picture their mode draws (`caret::links::wants`,
-/// the rule the on-screen fill uses). Unlike `velm_link_wants` it is not limited to what is on
-/// screen: the command is how a person asks for the cards they cannot see. `"busy"` while a
-/// frame holds the viewer, `"none"` before boot, and no wants on a board this tab cannot write
-/// to (a fill is a write).
+/// *Fill in link cards*' scope, as JSON: `[{"doc", "url", "image"}, …]` — every link card (or
+/// embed) with an address in the selection, or on the whole board when nothing is selected,
+/// and whether its mode draws a picture (`image`, the desktop's `mode.shows_image()`). The
+/// desktop's `fetch_link_previews` asks for every one of them, filled or not, deduplicated per
+/// session; the page does the same (`board-extras.js`). Unlike `velm_link_wants` it is not
+/// limited to what is on screen: the command is how a person asks for the cards they cannot
+/// see. `"busy"` while a frame holds the viewer, `"none"` before boot.
 #[wasm_bindgen]
 pub fn velm_link_targets() -> String {
     VIEWER.with(|slot| match slot.borrow().as_ref() {
@@ -282,32 +281,21 @@ pub fn velm_link_targets() -> String {
                 } else {
                     selected.to_vec()
                 };
-                let mut cards = 0usize;
-                let mut wants = Vec::new();
+                let mut cards = Vec::new();
                 for scene in scope {
                     let Some(projected) = viewer.projection.get(scene) else { continue };
-                    let url = match &projected.item.kind {
-                        ItemKind::LinkPreview { url, .. } | ItemKind::Embed { url, .. } => {
-                            url.as_deref()
-                        }
-                        _ => None,
+                    let (url, mode) = match &projected.item.kind {
+                        ItemKind::LinkPreview { url: Some(url), mode, .. }
+                        | ItemKind::Embed { url: Some(url), mode, .. } => (url, *mode),
+                        _ => continue,
                     };
-                    if url.and_then(vellum_link::host_of).is_none() {
-                        continue;
-                    }
-                    cards += 1;
-                    if !viewer.edit.enabled() {
-                        continue;
-                    }
-                    if let Some((url, image)) = crate::caret::links::wants(&projected.item.kind) {
-                        wants.push(serde_json::json!({
-                            "doc": projected.doc_id.to_string(),
-                            "url": url,
-                            "image": image,
-                        }));
-                    }
+                    cards.push(serde_json::json!({
+                        "doc": projected.doc_id.to_string(),
+                        "url": url,
+                        "image": mode.shows_image(),
+                    }));
                 }
-                serde_json::json!({ "cards": cards, "wants": wants }).to_string()
+                serde_json::Value::Array(cards).to_string()
             }
             Err(_) => "busy".to_owned(),
         },

@@ -131,14 +131,11 @@ pub(super) fn paint(viewer: &mut crate::Viewer, sheet: &Sheet<'_>) -> DrawList {
             | ItemKind::Chart { .. }
             | ItemKind::MindMap { .. }
             | ItemKind::Kanban { .. } => {
-                widgets.push(
-                    &mut list,
-                    camera,
-                    item.id,
-                    projection,
-                    theme,
-                    text.engine_mut(),
-                );
+                // The shaper, as `frame` passes it: what a widget measures here asks for its
+                // faces (QA-4). A widget no screen frame has laid out — off screen, or never
+                // shown in this tab — is first measured by its export, and a chart's words,
+                // which nothing draws, can ask for their faces nowhere else.
+                widgets.push(&mut list, camera, item.id, projection, theme, text.shaper());
             }
             _ => {
                 let fill = vellum_project::project::swatch(projected, *theme);
