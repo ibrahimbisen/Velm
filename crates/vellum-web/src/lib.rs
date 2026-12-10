@@ -209,6 +209,22 @@ thread_local! {
     /// The ratio the camera's zoom was last expressed for. Differs from `CANVAS_RATIO` for the
     /// one frame between a re-size and [`follow_density`] rescaling the zoom to match.
     static CAMERA_RATIO: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+    /// The locale the page gave ([`velm_set_locale`]) and how many times it changed: the text
+    /// layer applies a newer one at its next frame. Empty until the page says, and then the
+    /// browser's own language is used ([`locale_wanted`]). Its own cell, like `FIT_INSET`:
+    /// it is set before [`start`] and outlives any one viewer.
+    static LOCALE: RefCell<(u32, String)> = const { RefCell::new((0, String::new())) };
+}
+
+/// The locale tag Han is read by, and its generation: what the page gave, else the browser's
+/// `navigator.language`, else nothing (which reads as Chinese, the engine's default).
+pub(crate) fn locale_wanted() -> (u32, String) {
+    let (generation, said) = LOCALE.with(|cell| cell.borrow().clone());
+    if !said.is_empty() {
+        return (generation, said);
+    }
+    let browser = web_sys::window().and_then(|window| window.navigator().language());
+    (generation, browser.unwrap_or_default())
 }
 
 /// Device pixels per CSS pixel of the canvas as it is sized now: what turns the camera's
@@ -877,8 +893,39 @@ pub fn velm_font_release(id: &str) {
     with_viewer((), |viewer| viewer.text.release_face(id));
 }
 
-/// For a test harness: `{"blocks": n, "missing": m}`, the blocks shaped now and how many of
-/// them still hold a NO GLYPH (a character no face here maps). `"none"` before boot,
+/// The language Han characters with no kana or Hangul beside them are drawn in, from a
+/// locale tag (`ja-JP`, `ko`, `zh-Hant-TW`; `ja_JP.UTF-8` is read too): Japanese for `ja…`,
+/// Korean for `ko…`, Chinese otherwise — the desktop's rule, which takes the machine's locale.
+/// `web/viewer.js` passes the host's locale when `velm:init` named one, else
+/// `navigator.language`, and again whenever either changes. An empty tag goes back to the
+/// browser's language.
+///
+/// Safe before [`start`]: the text layer is built with it, so the first frame is drawn in it.
+/// Later, the next frame applies it, and a change of language lays every block out again (see
+/// `TextLayer::follow_locale`). `false` for a tag longer than 64 characters or with a
+/// character no locale tag has, which changes nothing.
+#[wasm_bindgen]
+pub fn velm_set_locale(locale: &str) -> bool {
+    let locale = locale.trim();
+    if locale.len() > 64
+        || !locale.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+    {
+        log::warn!("velm text: `{locale}` is not a locale tag; the language stays as it was");
+        return false;
+    }
+    LOCALE.with(|cell| {
+        let mut held = cell.borrow_mut();
+        if held.1 != locale {
+            held.0 = held.0.wrapping_add(1);
+            locale.clone_into(&mut held.1);
+        }
+    });
+    true
+}
+
+/// For a test harness: `{"blocks": n, "missing": m, "lang": "chinese" | "japanese" |
+/// "korean"}`, the blocks shaped now, how many of them still hold a NO GLYPH (a character no
+/// face here maps), and the language Han with no cue is drawn in. `"none"` before boot,
 /// `"busy"` while a frame holds the viewer. Reads only.
 #[wasm_bindgen]
 pub fn velm_font_report() -> String {
@@ -886,7 +933,9 @@ pub fn velm_font_report() -> String {
         Some(viewer) => match viewer.try_borrow() {
             Ok(viewer) => {
                 let (blocks, missing) = viewer.text.glyph_report();
-                serde_json::json!({ "blocks": blocks, "missing": missing }).to_string()
+                let lang = viewer.text.cjk_lang_name();
+                serde_json::json!({ "blocks": blocks, "missing": missing, "lang": lang })
+                    .to_string()
             }
             Err(_) => "busy".to_owned(),
         },
@@ -1424,6 +1473,12 @@ impl Viewer {
     }
 
     fn frame(&mut self) {
+        // A locale the page changed since the last frame (`velm_set_locale`). When it changes
+        // the language Han is read in, the text layer dropped its blocks; tables, mind maps
+        // and kanban keep their own shaped words, so theirs go too.
+        if self.text.follow_locale() {
+            self.widgets.retain_visible(&[]);
+        }
         // ⚠ **The palette is read once per frame, from `theme_mode`, and never cached on the
         // viewer.** That is the whole of live theme switching: `set_theme` writes a cell, and
         // the next frame — this line — draws in it. The clear colour is re-derived for the same
@@ -1562,7 +1617,9 @@ impl Viewer {
                         item.id,
                         &self.projection,
                         theme,
-                        self.text.engine_mut(),
+                        // The engine and the font requests: every label a widget measures asks
+                        // for the face it needs (VWEB's `widgets::Shaper`, QA-4).
+                        self.text.shaper(),
                     );
                 }
                 _ => {

@@ -130,6 +130,8 @@ use vellum_scene::{Camera, ItemId as SceneId, ScreenPoint, WorldPoint};
 use vellum_text::Layout;
 use wasm_bindgen::prelude::*;
 
+use crate::widgets::Shaper;
+
 /// The device-pixel width of the caret, and of nothing else.
 ///
 /// The desktop's own number, and its reasoning transfers exactly: one logical pixel scaled
@@ -595,7 +597,7 @@ fn part_under(
     let projected = viewer.projection.get(scene)?;
     let widget = model::Widget::decode(&projected.item.kind).ok()?;
     let (origin, size) = projected.rect();
-    let laid = widget::Laid::of(&widget, size, viewer.text.engine_mut())?;
+    let laid = widget::Laid::of(&widget, size, &mut Shaper::from(viewer.text.shaper()))?;
     laid.under(widget::local_of(origin, at))
 }
 
@@ -648,7 +650,7 @@ fn move_to_part(viewer: &mut crate::Viewer, part: EditPart, replacing: bool) -> 
     let Ok(widget) = model::Widget::decode(&projected.item.kind) else { return false };
     let size = projected.rect().1;
     let Some(text) = model::field(&widget, part) else { return false };
-    let laid = widget::Laid::of(&widget, size, viewer.text.engine_mut());
+    let laid = widget::Laid::of(&widget, size, &mut Shaper::from(viewer.text.shaper()));
     let Some(spot) = laid.and_then(|laid| laid.spot(part)) else { return false };
     let mut next = if replacing {
         Editing::replacing(scene, doc, spot.slot, text)
@@ -677,7 +679,8 @@ fn respot(viewer: &mut crate::Viewer) {
     }
     let spot = viewer.projection.get(scene).and_then(|projected| {
         let widget = model::Widget::decode(&projected.item.kind).ok()?;
-        widget::Laid::of(&widget, projected.rect().1, viewer.text.engine_mut())?.spot(part)
+        widget::Laid::of(&widget, projected.rect().1, &mut Shaper::from(viewer.text.shaper()))?
+            .spot(part)
     });
     if let Some(spot) = spot {
         if let Some(session) = viewer.caret.session.as_mut() {

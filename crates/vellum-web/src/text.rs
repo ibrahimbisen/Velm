@@ -142,6 +142,9 @@ pub struct TextLayer {
     /// The machine's faces this tab's words need and the engine has not got (QA-4): noted as
     /// blocks are shaped, taken by `web/fonts.js`. See the module's *Fonts*.
     fonts: FallbackRequests,
+    /// The generation of the page's locale ([`crate::locale_wanted`]) the engine was last
+    /// given: a newer one is applied at the start of the next frame ([`Self::follow_locale`]).
+    locale_seen: u32,
 }
 
 /// Below this many device pixels, text is greeked rather than shaped.
@@ -220,6 +223,12 @@ impl TextLayer {
             Some(drawer) => engine.set_glyph_drawer(Box::new(drawer)),
             None => log::warn!("velm text: no 2D canvas, so colour emoji will not draw"),
         }
+        // ⚠ **Before the first block is shaped**: how Han with no kana or Hangul beside it is
+        // drawn (Chinese, Japanese or Korean) comes from the locale, which the desktop takes
+        // from the machine and the tab from its host or its browser. An engine left on its
+        // default draws a kanji-only note as Chinese on a Japanese machine.
+        let (locale_seen, locale) = crate::locale_wanted();
+        engine.set_locale(&locale);
         Ok(Self {
             engine,
             layouts: HashMap::new(),
@@ -229,14 +238,44 @@ impl TextLayer {
             last_scale: 0.0,
             pending: Vec::new(),
             fonts: FallbackRequests::default(),
+            locale_seen,
         })
     }
 
+    /// Gives the engine the page's locale when it changed since the last frame
+    /// (`velm_set_locale`: the host's, else the browser's). Answers whether that changed the
+    /// language Han is read in, in which case every shaped block and fitted size went with it,
+    /// as for a new face: the same characters now draw in another face, which the next frame
+    /// shapes (and notes, so a face the new language needs is asked for).
+    pub(crate) fn follow_locale(&mut self) -> bool {
+        let (generation, locale) = crate::locale_wanted();
+        if generation == self.locale_seen {
+            return false;
+        }
+        self.locale_seen = generation;
+        let before = self.engine.cjk_lang();
+        self.engine.set_locale(&locale);
+        if self.engine.cjk_lang() == before {
+            return false;
+        }
+        self.layouts.clear();
+        self.fitted.clear();
+        true
+    }
+
+    /// The language Han with no cue is drawn in here, for `velm_font_report`.
+    pub(crate) fn cjk_lang_name(&self) -> &'static str {
+        match self.engine.cjk_lang() {
+            vellum_text::CjkLang::Chinese => "chinese",
+            vellum_text::CjkLang::Japanese => "japanese",
+            vellum_text::CjkLang::Korean => "korean",
+        }
+    }
+
     /// The shaper and the font requests together, for a layer that shapes a board's words
-    /// itself (`widgets.rs`'s tables, mind maps and kanban): `fonts.note(engine, text)` for each
-    /// block it shapes, so a script the tab has no face for is asked for (QA-4).
-    // Offered to VWEB for `widgets.rs` (coordination.md, VA 18:34); unused until that lands.
-    #[allow(dead_code)]
+    /// itself (`widgets.rs`'s tables, mind maps, kanban and charts, through `widgets::Shaper`,
+    /// and the caret laying a widget out): each label it measures is noted, so a script the
+    /// tab has no face for is asked for (QA-4).
     pub fn shaper(&mut self) -> (&mut TextEngine, &mut FallbackRequests) {
         (&mut self.engine, &mut self.fonts)
     }

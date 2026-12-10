@@ -43,10 +43,9 @@ use vellum_project::edit::EditPart;
 use vellum_project::project::Projection;
 use vellum_scene::{Camera, ItemId as SceneId, WorldPoint};
 use vellum_table::{Orientation, Point as TablePoint, TableLayout};
-use vellum_text::TextEngine;
 
 use super::model::{Widget, WidgetEdit};
-use crate::widgets::{fit_scale, kanban_runs, lay_kanban, lay_mindmap, lay_table, slot_of};
+use crate::widgets::{Shaper, fit_scale, kanban_runs, lay_kanban, lay_mindmap, lay_table, slot_of};
 
 /// How close to a table's rule a press grabs it, in **device** pixels.
 ///
@@ -95,10 +94,10 @@ pub(crate) struct Laid {
 impl Laid {
     /// Lays a widget out in a box of `size` (world units). `None` for a chart, which has no
     /// field a click can address: `widget_part_under`'s note says why.
-    pub(crate) fn of(widget: &Widget, size: (f64, f64), engine: &mut TextEngine) -> Option<Self> {
+    pub(crate) fn of(widget: &Widget, size: (f64, f64), shaper: &mut Shaper<'_>) -> Option<Self> {
         match widget {
             Widget::Table(table) => {
-                let layout = lay_table(table, size, engine);
+                let layout = lay_table(table, size, shaper);
                 let fields = layout
                     .cells
                     .iter()
@@ -125,7 +124,7 @@ impl Laid {
             }
             Widget::Kanban(board) => {
                 // `widgets.rs`'s runs, in its slot order: a run's index is its slot.
-                let (_, laid) = lay_kanban(board, size, engine);
+                let (_, laid) = lay_kanban(board, size, shaper);
                 let fields = kanban_runs(&laid)
                     .into_iter()
                     .enumerate()
@@ -145,7 +144,7 @@ impl Laid {
                 Some(Self { fields, hit: Hit::Boxes })
             }
             Widget::MindMap(model) => {
-                let (layout, map, natural) = lay_mindmap(model, engine);
+                let (layout, map, natural) = lay_mindmap(model, shaper);
                 let scale = fit_scale(natural, size);
                 let fields = layout
                     .placements()
@@ -324,19 +323,19 @@ fn probe(viewer: &mut crate::Viewer, at: WorldPoint) -> Option<Gesture> {
     let size = placement.scaled_size();
     let widget = Widget::decode(&projected.item.kind).ok()?;
     let zoom = viewer.camera.zoom();
-    let engine = viewer.text.engine_mut();
+    let shaper = &mut Shaper::from(viewer.text.shaper());
     let local = board_local(&placement, at);
 
     let gesture = match &widget {
         Widget::Kanban(board) => {
-            let (_, laid) = lay_kanban(board, size, engine);
+            let (_, laid) = lay_kanban(board, size, shaper);
             match laid.hit_test(FlowPoint::new(local.0, local.1)) {
                 KanbanTarget::Card { card, .. } => Gesture::Card { scene, doc, card, drop: None },
                 _ => return None,
             }
         }
         Widget::Table(table) => {
-            let layout = lay_table(table, size, engine);
+            let layout = lay_table(table, size, shaper);
             let tolerance = if zoom.is_finite() && zoom > 0.0 { RULE_GRAB / zoom } else { 0.0 };
             let (orientation, index) =
                 layout.hit_test(TablePoint::new(local.0, local.1), tolerance).boundary()?;
@@ -457,7 +456,7 @@ pub(crate) fn drag(viewer: &mut crate::Viewer, at: WorldPoint) -> bool {
                 viewer.caret.gesture = None;
                 return true;
             };
-            let (_, laid) = lay_kanban(&board, size, viewer.text.engine_mut());
+            let (_, laid) = lay_kanban(&board, size, &mut Shaper::from(viewer.text.shaper()));
             // Asked with the card named as in flight, which is what makes the preview exact:
             // the gap drawn is the gap the card will occupy (native `drag_card_to`).
             *drop = laid.drop_target(FlowPoint::new(local.0, local.1), Some(*card));

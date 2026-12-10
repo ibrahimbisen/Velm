@@ -21,8 +21,8 @@
 //!
 //! Three routes were considered and two are wrong:
 //!
-//! - **A second [`TextEngine`] owned here.** Wrong for correctness before it is wrong for
-//!   memory: [`crate::text`] draws the words *into the boxes this module measured*, so two
+//! - **A second [`TextEngine`](vellum_text::TextEngine) owned here.** Wrong for correctness
+//!   before it is wrong for memory: [`crate::text`] draws the words *into the boxes this module measured*, so two
 //!   font stacks means text laid out against one set of metrics and drawn with another, and
 //!   a cell's words overflow the cell that was sized for them. It is also not constructible
 //!   — a browser has no system fonts, so a second engine needs `text.rs`'s bundled faces,
@@ -33,9 +33,15 @@
 //! - **Borrow the one engine.** What `vellum-app` does, for the reason its `ShapedMeasure`
 //!   records: there is exactly one font stack in the process and a second would answer
 //!   questions the first can already answer. `self.widgets` and `self.text` are disjoint
-//!   fields of `Viewer`, so `self.widgets.push(…, self.text.engine_mut())` borrows two
+//!   fields of `Viewer`, so `self.widgets.push(…, self.text.shaper())` borrows two
 //!   different places and the borrow checker is content — the same shape the image arm
 //!   already uses with `self.images` and `self.renderer`.
+//!
+//! The engine comes with the board's font requests beside it, as a [`Shaper`]: every label
+//! measured here asks for the faces its script needs (QA-4), as `crate::text` does for the
+//! words it draws. A chart's words are measured and never drawn, so without this a script
+//! used only in a chart would never be asked for. When a face lands, `velm_font_add` drops
+//! every layout cached here and the next frame measures again with it.
 //!
 //! # ⚠ World units, not screen pixels
 //!
@@ -109,7 +115,11 @@ use vellum_project::theme::Theme;
 use vellum_render::{DrawList, MeshTransform, QuadInstance, Rgba};
 use vellum_scene::{Camera, ItemId as SceneId, WorldPoint, WorldRect};
 use vellum_shapes::Mesh;
-use vellum_text::{LayoutParams, StyledText, TextEngine};
+use vellum_text::{LayoutParams, StyledText};
+
+mod shaper;
+use shaper::Glyphs;
+pub(crate) use shaper::Shaper;
 
 use vellum_chart::{ChartGeometry, ChartSpec, Colour as ChartColour, Rect as ChartRect};
 use vellum_flow::{Kanban, KanbanLayout, Rect as FlowRect};
@@ -218,6 +228,8 @@ struct CachedTable {
     size: (f64, f64),
     layout: TableLayout,
     table: Table,
+    /// What its measurement found: see [`velm_widget_font_report`].
+    glyphs: Glyphs,
 }
 
 /// A chart's geometry, and what it was built against.
@@ -230,6 +242,7 @@ struct CachedChart {
     generation: u64,
     size: (f64, f64),
     geometry: ChartGeometry,
+    glyphs: Glyphs,
 }
 
 /// A mind map's laid-out tree.
@@ -245,6 +258,7 @@ struct CachedMindMap {
     connectors: Vec<ConnectorPath>,
     /// The map's own extent, which is the divisor in [`fit_scale`]. Never zero either way.
     natural: (f64, f64),
+    glyphs: Glyphs,
 }
 
 /// A kanban board's laid-out columns, and the measured board they were laid out from.
@@ -256,6 +270,7 @@ struct CachedKanban {
     size: (f64, f64),
     layout: KanbanLayout,
     board: Kanban,
+    glyphs: Glyphs,
 }
 
 /// The per-frame drawing of the four structured widgets, plus what survives between frames.
@@ -295,24 +310,26 @@ impl WidgetLayer {
     /// before its nodes — and why a widget cannot be split into two passes over the same
     /// list.
     ///
-    /// See the module docs for `engine`, and for why `false` must not be answered with
-    /// `push_scene_item`.
-    pub fn push(
+    /// See the module docs for the engine, and for why `false` must not be answered with
+    /// `push_scene_item`. `shaper` is `TextLayer::shaper()`: the engine, and the font requests
+    /// every measured label adds to ([`Shaper`], QA-4).
+    pub fn push<'s>(
         &mut self,
         list: &mut DrawList,
         camera: &Camera,
         id: SceneId,
         projection: &Projection,
         theme: &Theme,
-        engine: &mut TextEngine,
+        shaper: impl Into<Shaper<'s>>,
     ) -> bool {
+        let shaper = &mut shaper.into();
         let Some(projected) = projection.get(id) else { return false };
         let box_size = projected.item.placement.scaled_size();
         let ground = dark_ground(projected, projection, theme);
 
         match &projected.item.kind {
             ItemKind::Table { model } => {
-                if !self.ensure_table(id, model, projected.generation, box_size, engine) {
+                if !self.ensure_table(id, model, projected.generation, box_size, shaper) {
                     return placeholder(list, camera, projected, theme);
                 }
                 let Some(cached) = self.tables.get(&id) else { return false };
@@ -320,7 +337,7 @@ impl WidgetLayer {
                 true
             }
             ItemKind::Chart { spec } => {
-                if !self.ensure_chart(id, spec, projected.generation, box_size, engine) {
+                if !self.ensure_chart(id, spec, projected.generation, box_size, shaper) {
                     return placeholder(list, camera, projected, theme);
                 }
                 let Some(cached) = self.charts.get(&id) else { return false };
@@ -328,7 +345,7 @@ impl WidgetLayer {
                 true
             }
             ItemKind::MindMap { model } => {
-                if !self.ensure_mindmap(id, model, projected.generation, engine) {
+                if !self.ensure_mindmap(id, model, projected.generation, shaper) {
                     return placeholder(list, camera, projected, theme);
                 }
                 let Some(cached) = self.mindmaps.get(&id) else { return false };
@@ -336,7 +353,7 @@ impl WidgetLayer {
                 true
             }
             ItemKind::Kanban { board } => {
-                if !self.ensure_kanban(id, board, projected.generation, box_size, engine) {
+                if !self.ensure_kanban(id, board, projected.generation, box_size, shaper) {
                     return placeholder(list, camera, projected, theme);
                 }
                 let Some(cached) = self.kanbans.get(&id) else { return false };
@@ -478,7 +495,7 @@ impl WidgetLayer {
         token: &str,
         generation: u64,
         size: (f64, f64),
-        engine: &mut TextEngine,
+        shaper: &mut Shaper<'_>,
     ) -> bool {
         if self
             .tables
@@ -490,8 +507,10 @@ impl WidgetLayer {
         let Some(table) = self.readable::<Table>(id, token, generation, "table") else {
             return false;
         };
-        let layout = lay_table(&table, size, engine);
-        self.tables.insert(id, CachedTable { generation, size, layout, table });
+        let before = shaper.tally();
+        let layout = lay_table(&table, size, shaper);
+        let glyphs = shaper.tally().since(before);
+        self.tables.insert(id, CachedTable { generation, size, layout, table, glyphs });
         true
     }
 
@@ -501,7 +520,7 @@ impl WidgetLayer {
         token: &str,
         generation: u64,
         size: (f64, f64),
-        engine: &mut TextEngine,
+        shaper: &mut Shaper<'_>,
     ) -> bool {
         if self
             .charts
@@ -514,9 +533,11 @@ impl WidgetLayer {
             return false;
         };
         let frame = ChartRect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-        let metrics = ShapedMetrics::new(engine);
+        let before = shaper.tally();
+        let metrics = ShapedMetrics::new(shaper);
         let geometry = vellum_chart::build(&spec, frame, &metrics);
-        self.charts.insert(id, CachedChart { generation, size, geometry });
+        let glyphs = metrics.tally().since(before);
+        self.charts.insert(id, CachedChart { generation, size, geometry, glyphs });
         true
     }
 
@@ -525,7 +546,7 @@ impl WidgetLayer {
         id: SceneId,
         token: &str,
         generation: u64,
-        engine: &mut TextEngine,
+        shaper: &mut Shaper<'_>,
     ) -> bool {
         if self.mindmaps.get(&id).is_some_and(|c| c.generation == generation) {
             return true;
@@ -533,13 +554,15 @@ impl WidgetLayer {
         let Some(model) = self.readable::<MindMapModel>(id, token, generation, "mind map") else {
             return false;
         };
-        let (layout, map, natural) = lay_mindmap(&model, engine);
+        let before = shaper.tally();
+        let (layout, map, natural) = lay_mindmap(&model, shaper);
+        let glyphs = shaper.tally().since(before);
         let connectors = layout.connectors(&ConnectorOptions {
             shape: model.connectors,
             ..ConnectorOptions::default()
         });
         self.mindmaps
-            .insert(id, CachedMindMap { generation, layout, map, connectors, natural });
+            .insert(id, CachedMindMap { generation, layout, map, connectors, natural, glyphs });
         true
     }
 
@@ -549,7 +572,7 @@ impl WidgetLayer {
         token: &str,
         generation: u64,
         size: (f64, f64),
-        engine: &mut TextEngine,
+        shaper: &mut Shaper<'_>,
     ) -> bool {
         if self
             .kanbans
@@ -561,7 +584,9 @@ impl WidgetLayer {
         let Some(board) = self.readable::<Kanban>(id, token, generation, "kanban board") else {
             return false;
         };
-        let (measured, layout) = lay_kanban(&board, size, engine);
+        let before = shaper.tally();
+        let (measured, layout) = lay_kanban(&board, size, shaper);
+        let glyphs = shaper.tally().since(before);
         if layout.overflows() {
             // `vellum-flow` lays overflow out past the edge on purpose and nothing here
             // scrolls, so this draws outside its own item. Logged rather than clamped:
@@ -570,9 +595,47 @@ impl WidgetLayer {
             log::debug!("a kanban board overflows its box; nothing here scrolls");
         }
         self.kanbans
-            .insert(id, CachedKanban { generation, size, layout, board: measured });
+            .insert(id, CachedKanban { generation, size, layout, board: measured, glyphs });
         true
     }
+}
+
+impl WidgetLayer {
+    /// Per kind, the widgets laid out now, the labels they measured, and how many of those
+    /// held a character no face here maps. For [`velm_widget_font_report`].
+    fn glyph_report(&self) -> serde_json::Value {
+        fn kind<'a>(entries: impl Iterator<Item = &'a Glyphs>) -> serde_json::Value {
+            let (mut widgets, mut labels, mut missing) = (0, 0, 0);
+            for glyphs in entries {
+                widgets += 1;
+                labels += glyphs.labels;
+                missing += glyphs.missing;
+            }
+            serde_json::json!({ "widgets": widgets, "labels": labels, "missing": missing })
+        }
+        serde_json::json!({
+            "table": kind(self.tables.values().map(|c| &c.glyphs)),
+            "chart": kind(self.charts.values().map(|c| &c.glyphs)),
+            "mindmap": kind(self.mindmaps.values().map(|c| &c.glyphs)),
+            "kanban": kind(self.kanbans.values().map(|c| &c.glyphs)),
+        })
+    }
+}
+
+/// For a test harness (QA-4): per kind — `table`, `chart`, `mindmap`, `kanban` — the widgets laid
+/// out now, the labels they measured, and how many of those held a character no face here maps:
+/// `{"table": {"widgets": 1, "labels": 9, "missing": 0}, …}`. A chart's words are never drawn, so
+/// this, not `velm_font_report`, is where they show. `"none"` before boot, `"busy"` while a
+/// frame holds the viewer. Reads only.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn velm_widget_font_report() -> String {
+    crate::VIEWER.with(|slot| match slot.borrow().as_ref() {
+        Some(viewer) => match viewer.try_borrow() {
+            Ok(viewer) => viewer.widgets.glyph_report().to_string(),
+            Err(_) => "busy".to_owned(),
+        },
+        None => "none".to_owned(),
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1129,8 +1192,8 @@ fn kanban_slots(cached: &CachedKanban, origin: WorldPoint, theme: &Theme) -> Vec
 /// `Fit::Width` rather than the table's natural size, and the origin is the item's own
 /// top-left: an item on a board has a box the user dragged, and every rectangle that comes
 /// back is an offset inside it.
-pub(crate) fn lay_table(table: &Table, size: (f64, f64), engine: &mut TextEngine) -> TableLayout {
-    let mut measure = ShapedMeasure::new(engine);
+pub(crate) fn lay_table(table: &Table, size: (f64, f64), shaper: &mut Shaper<'_>) -> TableLayout {
+    let mut measure = ShapedMeasure::new(shaper);
     let mut cache = MeasureCache::default();
     table.layout(&mut measure, &mut cache, Fit::Width(size.0), TablePoint::new(0.0, 0.0))
 }
@@ -1141,9 +1204,9 @@ pub(crate) fn lay_table(table: &Table, size: (f64, f64), engine: &mut TextEngine
 /// is the tree's, and the box only decides the scale it is drawn at.
 pub(crate) fn lay_mindmap(
     model: &MindMapModel,
-    engine: &mut TextEngine,
+    shaper: &mut Shaper<'_>,
 ) -> (MindMapLayout, MindMap, (f64, f64)) {
-    let map = measure_nodes(&model.map, engine);
+    let map = measure_nodes(&model.map, shaper);
     let options = LayoutOptions { kind: model.kind, ..LayoutOptions::default() };
     let mut layout = map.layout(&options);
     // Without this a tree layout starts at the root's centre and half the map has negative
@@ -1164,9 +1227,9 @@ pub(crate) fn lay_mindmap(
 pub(crate) fn lay_kanban(
     board: &Kanban,
     size: (f64, f64),
-    engine: &mut TextEngine,
+    shaper: &mut Shaper<'_>,
 ) -> (Kanban, KanbanLayout) {
-    let measured = measure_cards(board, engine, size);
+    let measured = measure_cards(board, shaper, size);
     let layout = measured.layout(FlowRect::new(0.0, 0.0, size.0, size.1));
     (measured, layout)
 }
@@ -1247,13 +1310,13 @@ pub(crate) fn slot_of(index: usize) -> u16 {
 // ---------------------------------------------------------------------------------------
 
 /// A [`Measure`] backed by real shaping. `vellum-app`'s `table::ShapedMeasure`.
-pub(crate) struct ShapedMeasure<'a> {
-    engine: &'a mut TextEngine,
+pub(crate) struct ShapedMeasure<'a, 'e> {
+    shaper: &'a mut Shaper<'e>,
 }
 
-impl<'a> ShapedMeasure<'a> {
-    pub(crate) fn new(engine: &'a mut TextEngine) -> Self {
-        Self { engine }
+impl<'a, 'e> ShapedMeasure<'a, 'e> {
+    pub(crate) fn new(shaper: &'a mut Shaper<'e>) -> Self {
+        Self { shaper }
     }
 
     /// A table cell's style as the text engine's parameters.
@@ -1274,12 +1337,12 @@ impl<'a> ShapedMeasure<'a> {
     }
 }
 
-impl Measure for ShapedMeasure<'_> {
+impl Measure for ShapedMeasure<'_, '_> {
     fn intrinsic(&mut self, content: &TableText, style: &TableTextStyle) -> Intrinsic {
         let text = table_measure_text(content, style);
         // Unwrapped: every paragraph on one line, which is the widest the cell would ever
         // want to be.
-        let max = self.engine.measure(&text, &Self::params(style, None));
+        let max = self.shaper.measure(&text, &Self::params(style, None));
         // Unbreakable: the widest single word, which is the narrowest the column can be
         // without a glyph hanging outside it. Measured by shaping the longest word alone
         // rather than by wrapping at 1px, because a wrap that cannot fit still reports the
@@ -1293,17 +1356,19 @@ impl Measure for ShapedMeasure<'_> {
         let min = if longest.is_empty() {
             0.0
         } else {
+            // A word of the cell's own, so its characters were asked for with the cell's.
             let word = StyledText::plain(&longest);
-            f64::from(self.engine.measure(&word, &Self::params(style, None)).width)
+            f64::from(self.shaper.measure_again(&word, &Self::params(style, None)).width)
         };
         Intrinsic { min_content: min, max_content: f64::from(max.width).max(min) }
     }
 
     fn height(&mut self, content: &TableText, style: &TableTextStyle, width: f64) -> f64 {
         let text = table_measure_text(content, style);
+        // The same words `intrinsic` asked for, at a width.
         let extent = self
-            .engine
-            .measure(&text, &Self::params(style, Some(width.max(1.0) as f32)));
+            .shaper
+            .measure_again(&text, &Self::params(style, Some(width.max(1.0) as f32)));
         // At least one line. `Measure`'s contract is explicit that an empty cell is still a
         // cell, and a row of them still has a height.
         let line = style.font_size * style.line_height;
@@ -1312,24 +1377,33 @@ impl Measure for ShapedMeasure<'_> {
 }
 
 /// Chart label metrics backed by the real font stack. `vellum-app`'s `chart::ShapedMetrics`.
-struct ShapedMetrics<'a> {
-    engine: RefCell<&'a mut TextEngine>,
+///
+/// Every label measured here is asked for (QA-4) although no front end draws a chart's words:
+/// the axis band is sized from their widths, so they are measured against the faces that map
+/// them, as on the desktop.
+struct ShapedMetrics<'a, 'e> {
+    shaper: RefCell<&'a mut Shaper<'e>>,
 }
 
-impl<'a> ShapedMetrics<'a> {
-    fn new(engine: &'a mut TextEngine) -> Self {
-        Self { engine: RefCell::new(engine) }
+impl<'a, 'e> ShapedMetrics<'a, 'e> {
+    fn new(shaper: &'a mut Shaper<'e>) -> Self {
+        Self { shaper: RefCell::new(shaper) }
+    }
+
+    /// The shaper's count, read through the borrow `vellum-chart` held.
+    fn tally(&self) -> Glyphs {
+        self.shaper.borrow().tally()
     }
 }
 
-impl vellum_chart::TextMetrics for ShapedMetrics<'_> {
+impl vellum_chart::TextMetrics for ShapedMetrics<'_, '_> {
     /// `TextMetrics::width` takes `&self` — measuring is conceptually a question, not a
     /// mutation — but shaping needs `&mut` on the engine, so the borrow is moved to runtime.
     /// Single-threaded and never re-entrant: `vellum-chart` calls this from its own layout
     /// and holds no borrow of its own across the call.
     fn width(&self, text: &str, size: f32) -> f32 {
         let params = LayoutParams { font_size: size, max_width: None, ..LayoutParams::default() };
-        self.engine.borrow_mut().measure(&StyledText::plain(text), &params).width
+        self.shaper.borrow_mut().measure(&StyledText::plain(text), &params).width
     }
 }
 
@@ -1337,7 +1411,7 @@ impl vellum_chart::TextMetrics for ShapedMetrics<'_> {
 ///
 /// Returns a copy: a measurement is a property of the font stack this process happens to
 /// have, not something to write back to the document. `vellum-app`'s `mindmap::measured`.
-pub(crate) fn measure_nodes(map: &MindMap, engine: &mut TextEngine) -> MindMap {
+pub(crate) fn measure_nodes(map: &MindMap, shaper: &mut Shaper<'_>) -> MindMap {
     let mut out = map.clone();
     for id in out.visible_nodes() {
         let Some(node) = out.get(id) else { continue };
@@ -1348,7 +1422,7 @@ pub(crate) fn measure_nodes(map: &MindMap, engine: &mut TextEngine) -> MindMap {
             max_width: None,
             ..LayoutParams::default()
         };
-        let extent = engine.measure(&text, &params);
+        let extent = shaper.measure(&text, &params);
         // At least one line tall, whatever the label. An empty node collapsing to its
         // padding would be a sliver that cannot be read as a node.
         let line = style.font_size * f64::from(LayoutParams::default().line_height);
@@ -1369,7 +1443,7 @@ pub(crate) fn measure_nodes(map: &MindMap, engine: &mut TextEngine) -> MindMap {
 /// disagreeing about a column's width: rather than duplicating `vellum-flow`'s arithmetic,
 /// the width is **read back from a first layout pass**. Cheap — that pass is pure arithmetic
 /// over the cards' current heights, and those heights are the ones about to be replaced.
-pub(crate) fn measure_cards(board: &Kanban, engine: &mut TextEngine, size: (f64, f64)) -> Kanban {
+pub(crate) fn measure_cards(board: &Kanban, shaper: &mut Shaper<'_>, size: (f64, f64)) -> Kanban {
     let probe = board.layout(FlowRect::new(0.0, 0.0, size.0, size.1));
     let width = probe
         .columns
@@ -1377,6 +1451,14 @@ pub(crate) fn measure_cards(board: &Kanban, engine: &mut TextEngine, size: (f64,
         .map_or(size.0, |column| column.body.width())
         .max(1.0);
     let wrap = (width - CARD_PADDING * 2.0).max(1.0);
+
+    // The title and the column headers are drawn, not measured, and `crate::text` asks for
+    // their faces as it draws them; asked here with the cards' too (QA-4), so a board's faces
+    // are asked for together, on the frame it is first laid out.
+    shaper.note(&StyledText::plain(board.title()));
+    for column in board.columns() {
+        shaper.note(&StyledText::plain(column.title()));
+    }
 
     let mut out = board.clone();
     let ids: Vec<vellum_flow::CardId> = out
@@ -1391,7 +1473,7 @@ pub(crate) fn measure_cards(board: &Kanban, engine: &mut TextEngine, size: (f64,
             max_width: Some(wrap as f32),
             ..LayoutParams::default()
         };
-        let extent = engine.measure(&StyledText::plain(card.label()), &params);
+        let extent = shaper.measure(&StyledText::plain(card.label()), &params);
         // At least the metrics' own default, so a one-word card is not shorter than the rest
         // and a board of them does not look ragged.
         let height = (f64::from(extent.height) + CARD_PADDING * 2.0).max(out.metrics().card_height);

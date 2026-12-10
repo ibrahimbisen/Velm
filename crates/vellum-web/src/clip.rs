@@ -415,7 +415,6 @@ fn clipboard_items() -> Vec<Item> {
 // ---------------------------------------------------------------------------------------
 
 /// What this tab's clipboard holds, cloned out.
-#[allow(dead_code, reason = "arrange.rs (VP-ARRANGE) calls it; drop this line when it lands")]
 pub(crate) fn held() -> Vec<Item> {
     clipboard_items()
 }
@@ -423,7 +422,6 @@ pub(crate) fn held() -> Vec<Item> {
 /// Make `items` this tab's clipboard, as another tab copied them. Does not count as a copy
 /// here (`generation` stays). Refused whole past `MAX_CLIPBOARD_ITEMS`, as a copy is; answers
 /// whether they were taken.
-#[allow(dead_code, reason = "arrange.rs (VP-ARRANGE) calls it; drop this line when it lands")]
 pub(crate) fn hold(items: Vec<Item>) -> bool {
     if items.len() > MAX_CLIPBOARD_ITEMS {
         log::warn!(
@@ -441,7 +439,6 @@ pub(crate) fn hold(items: Vec<Item>) -> bool {
 }
 
 /// How many copies this tab has made (wrapping): a change means a new copy to share.
-#[allow(dead_code, reason = "arrange.rs (VP-ARRANGE) calls it; drop this line when it lands")]
 pub(crate) fn generation() -> u32 {
     GENERATION.with(Cell::get)
 }
