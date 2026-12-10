@@ -117,7 +117,7 @@ VWEB asked for the three `#[allow(dead_code)]` lines on `held`, `hold` and `gene
   - inside a dialog;
   - while a menu is open;
   - in a text field.
-- The caret's own field is the exception: with a word half typed, ⌘G settles the word and groups, as `settle()` does on the desktop.
+- The caret's own field is the exception. With a word half typed, ⌘] settles the word (keeping it) and brings the item forward, as `settle()` does on the desktop before every command that changes the board. The caret claims only Select all, Cut, Copy, Paste and motion keys.
 
 **The palette (⌘K, VP-VIEW's `commands.js`)**
 - `arrange.js` registers all 16 commands with `available()` from `velm_arrange_context` and with the chords it binds.
@@ -175,7 +175,7 @@ The heavy commands were run through `velm-lock.sh`.
 - `cargo clippy -p vellum-project --all-targets --no-deps -- -D warnings`: clean.
 - `scripts/build-web.sh`: `arrange.js` is in `web/dist`.
 - `node --test web/tests/arrange.test.mjs`: 14 passed.
-- `node web/tests/arrange.e2e.mjs`: RESULT.
+- `node web/tests/arrange.e2e.mjs`: all 30 steps passed. Headless Chrome 158, two temporary velmd servers, three tabs, no page exceptions.
 
 ### What the e2e test covers
 
@@ -190,7 +190,7 @@ Every row is driven by real input: right-clicks, hovers, clicks, drags and keys 
 | Distribute ×2 | From the submenu: equal gaps, the outer two items stay, the other axis does not move, one undo and one redo. |
 | Zoom to selection | ⇧⌘2, the selection menu's row and the zoom menu all frame the item. With nothing selected it is greyed ("Select something first") and ⇧⌘2 does nothing. |
 | Palette | All 16 are registered. ⌘K, "align right", Enter. |
-| Keys | ⌘G inside the Save as dialog does nothing. |
+| Keys | ⌘G inside the Save as dialog does nothing. With a word half typed into a sticky, ⌘] still reaches the board: the word is kept, the caret closes and its field gives up the keyboard, and the item moves forward. |
 | Cut / Copy / Paste between tabs | Menu Copy in tab A, then the menu's Paste in tab B (over the channel): words, sizes, layout, selected, one undo. ⌘C in A and ⌘V in B (system clipboard) lands under the pointer. A group pastes as a group with its members. Cut in A pastes in B, and the latest copy in any tab wins. Across two servers (two origins, no channel), the system clipboard works alone. A forged payload is refused whole and its words are pasted instead. |
 | Save as… | The Board menu row, chord and separator. The dialog's title, field, placeholder and buttons. An empty name is refused and nothing is made. ⇧⌘S, a name, Enter: the copy holds an edit made just before, it opens, the copy is named, and the original keeps its name (checked through `GET /api/v1/boards`). |
 

@@ -95,11 +95,25 @@ false` on a workspace-inherited dependency, so the *workspace root* declares bot
 
 The server holds copies. The Mac stays authoritative until desktop sync lands.
 
-**`velmd` never removes a file.** No subcommand, no request, no code path unlinks a `.vellum`.
+**`velmd` removes a board for one reason: a person deleted it permanently.** As on the desktop,
+Delete only moves a board to *Recently deleted*. *Delete permanently* on a board there
+(`POST /api/v1/boards/{id}/purge`) or *Empty Recently deleted*
+(`POST /api/v1/library/empty-trash`), after the tab asks the person to confirm, removes the
+`.vellum` and then its `-wal` and `-shm`, exactly as the desktop's `Library::purge` does;
+pictures stay in the blob store, as they do on the desktop. The routes take the token or an
+admin, refuse a board that is not in Recently deleted (409), and change nothing when a file will
+not go (500). Besides that, no subcommand, no request and no code path removes or moves a
+`.vellum`, and nothing in the trash expires.
+
 `crates/velmd/tests/rule_zero.rs` greps the crate's own source for
-`remove_file`/`remove_dir_all`/`rename` and fails the build on a hit — **with no exemption for
-test code**, which is why the manifest test's scratch helper builds a fresh directory rather
-than clearing one. An exemption is a hole, and a hole in this rule is how a board goes missing.
+`remove_file`/`remove_dir`/`remove_dir_all`/`rename` and fails the build on a hit — **with no
+exemption for test code**, which is why the manifest test's scratch helper builds a fresh
+directory rather than clearing one. The one removal is an address, not an exemption:
+`library_api::remove_board`, two `remove_file` calls under a `RULE ZERO (purge):` note; a
+removal anywhere else, a third one there, or the address going unused fails the test. Every
+write in `src/` that could truncate a file carries a `RULE ZERO:` note saying why it cannot
+destroy a board, and the same test fails on one without it. An exemption is a hole, and a hole
+in this rule is how a board goes missing.
 
 Migration is three commands because each answers a different question and stopping between
 them is the point:
@@ -504,10 +518,19 @@ removed by it.
 | The token, or an admin | one filing for the whole server |
 | Ids are intersected against live boards | a stale id is dropped, as it always was |
 
-The Mac sends it when `Library::revision` moves — every star, folder move, pin, rename, delete
-and restore ends in one `persist` — and again when a push finishes, with the ids that run just
-recorded. Never while a push is in flight: velmd refuses past 16 connections rather than
-queueing.
+The filing goes both ways. A round on the Mac reads `GET /api/v1/library`, merges it with the
+Mac's own filing field by field (`vellum_store::filing::merge`: each board's folder, star and
+trash time, and each folder and its pin, against what the two sides last agreed, which the Mac
+keeps per server in `remote-filing.json`), applies the result on the Mac, and writes it with
+`If-Match`. A 409 means a tab wrote in between, and the Mac reads and merges again at once.
+Rounds run when `Library::revision` moves — every star, folder move, pin, rename, delete and
+restore ends in one `persist` — when a push finishes (with the ids that run just recorded), and
+every 30 s, so what a tab files reaches the Mac; a server that refuses the session or has no
+filing route (401, 403, 404) is asked again only after the next change on the Mac or the next
+push. Never while a push is in flight: velmd refuses past 16 connections rather than queueing.
+A push from an older desktop, which sends no `If-Match`, is merged by velmd against that
+desktop's previous push (`last_push` in `library.json`), so it no longer undoes what a tab
+filed.
 
 ### One bug worth remembering, because of how it hid
 

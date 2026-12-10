@@ -245,42 +245,43 @@ same-origin tab draws at the display's rate.
 ## Feature parity: desktop against the web client (in OBC's tab)
 
 Evidence: **WK** = this QA's WKWebView runs; VF1/VF2/VG = their Chrome e2e runs and notes.
-yes = there and working; partial = there with a stated gap; no = not in the web client.
+yes = there and working; partial = there with a stated gap; no = not in the web client;
+n/a = cannot apply to a web page.
 
-**The desktop's 60 commands** (`vellum_ui::Command`): **27 yes, 10 partial, 23 no.**
+**The desktop's 60 commands** (`vellum_ui::Command`): **54 yes, 5 partial, 0 no, 1 n/a.** (VP-ARRANGE closed 17: Save as…, Cut/Copy/Paste between tabs, Bring forward/Send backward, Group/Ungroup, Align ×6, Distribute ×2, Zoom to selection — `vp-arrange.md`. VP-VIEW closed 10 and marked Translucent chrome n/a: Commands…, Minimap, Go to / Set start view, Presentation mode, Settings…, Fetch link previews, Keyboard shortcuts, Documentation, About — `vp-view.md`.)
 
 | Command | Web | Evidence |
 |---|---|---|
 | New board, Open… | yes | library, `velm:new-board`, `velm:open-board` (WK) |
 | Import from Miro… | yes | ⌘V into a board (WK, 13 and 596 objects); the panel with `.rtb` (VG) |
 | Save | yes | live sync, `velm:flush`, pagehide keepalive (WK) |
-| Save as… | partial | no Save as; Duplicate + Rename in the library (WK) |
+| Save as… | yes | VP-ARRANGE: Board ▸ Save as… and ⇧⌘S, the desktop's dialog; flush, duplicate, name the copy, open it, the board keeps its name (`arrange.e2e.mjs`, checked through `GET /api/v1/boards`) |
 | Star this board, Duplicate board, Delete board…, Close board | yes | WK |
 | Export PNG, PDF, SVG, CSV, .velm (5) | partial | all five work through `files: "host"` (WK) and in Chrome (VG); in OBC's Tauri app nothing is saved until QA-2 is fixed |
 | History… | yes | WK |
 | Undo, Redo | yes | buttons and native ⌘Z / ⇧⌘Z (WK) |
-| Commands… | no | no command palette |
+| Commands… | yes | VP-VIEW: ⌘K, the Board menu, and the library page; all 60 commands from the generated table (held to `Command::availability` in every context), the desktop's word match (plus a fuzzy fallback), runnable rows first, keys, ✓ for toggles, greyed rows with the desktop's reason (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
 | Find… | yes | find.js (VG) |
-| Cut, Copy, Paste (3) | partial | within a board (VF1; paste WK); not between two board tabs (VF2) |
+| Cut, Copy, Paste (3) | yes | within a board (VF1; paste WK); between two board tabs over a `BroadcastChannel` and the system clipboard (`application/x-velm-items`), between two servers by the clipboard alone; groups with their members (VP-ARRANGE `arrange.e2e.mjs`) |
 | Duplicate, Delete, Select all | yes | VF1; WK |
-| Bring to front, Send to back | yes | context menu (VF1) |
-| Bring forward, Send backward | no | |
-| Group, Ungroup | no | |
+| Bring to front, Send to back | yes | context menu (VF1); in Arrange ▸ since VP-ARRANGE |
+| Bring forward, Send backward | yes | VP-ARRANGE: Arrange ▸ and ⌘] / ⌘[, the desktop's one-step rule, locked items skipped, one undo step (`arrange.e2e.mjs`) |
+| Group, Ungroup | yes | VP-ARRANGE: ⌘G / ⇧⌘U and Arrange ▸; union box, selection, a real drag moves the members, a grip resizes the box only (as the desktop), one undo step each (`arrange.e2e.mjs`) |
 | Lock, Unlock | yes | VF1 |
-| Align left / centre / right / top / middle / bottom (6) | no | the inspector's align is text alignment |
-| Distribute horizontally / vertically (2) | no | |
+| Align left / centre / right / top / middle / bottom (6) | yes | VP-ARRANGE: Arrange ▸ and the palette; the selection's box, locked items anchor and stay, one undo step each (`arrange.e2e.mjs`) |
+| Distribute horizontally / vertically (2) | yes | VP-ARRANGE: Arrange ▸; equal gaps, outer items stay, one undo step each (`arrange.e2e.mjs`) |
 | Zoom in, Zoom out, Zoom to fit, Zoom to 100% | yes | chrome.js menu and keys |
-| Zoom to selection | no | |
-| Minimap | no | |
+| Zoom to selection | yes | VP-ARRANGE: ⇧⌘2, the selection menu and the zoom menu; greyed with nothing selected, as the desktop (`arrange.e2e.mjs`) |
+| Minimap | yes | VP-VIEW: ⌥⌘M, the palette and a view-island button; 200 × 132 bottom right, hidden under 500 × 360 and while presenting, kept in velmd; a press or drag moves the view (the desktop's is display-only) (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
 | Properties panel | yes | inspect.js (VF2) |
-| Go to start view, Set start view here | no | |
-| Presentation mode | no | |
-| Settings… | partial | a Server page in the standalone library; general settings deliberately absent; OBC owns settings in a tab |
-| Translucent chrome | no | not applicable to a web view |
-| Fetch link previews (switch) | no | deliberately absent (boards.js); a sidecar tab always fills cards |
+| Go to start view, Set start view here | yes | VP-VIEW: kept where the desktop keeps it (`library.json` `start_views`, through velmd; not the CRDT); "Start view set", Go back to it or fit, a board opens at it unless its address names a place (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
+| Presentation mode | yes | VP-VIEW: ⇧⌘P; frames in the desktop's order, fitted; → ← Space Page Up/Down Home End, no wrap; Esc or ⇧⌘P leaves; the desktop's empty-deck sentence; full screen on a page with no host; in a host `velm:presentation` / `velm:end-presentation` and the tab strip hidden (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
+| Settings… | yes | VP-VIEW: ⌘, opens the desktop's Board band (Align objects, Snap to grid, Fetch link previews) kept in velmd beside the desktop's keys; a host that says `settings: "host"` gets `velm:open-settings` and shows them itself (`velm:settings` / `velm:set-setting`, protocol §9); every tab and the host follow a change (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
+| Translucent chrome | n/a | a web page cannot draw the system's material: the browser or host composites it. The palette greys the row with that reason (VP-VIEW) |
+| Fetch link previews (switch) | yes | VP-VIEW: in Settings and the palette, the desktop's toasts; off, velmd makes no network request (VB2) and every board stops asking; on again, the loop comes back; *Fill in link cards* fetches off-screen cards too (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
 | Align objects, Snap to grid | yes | VF1 |
 | Fill in link cards | yes | WK `links` (18:04 bundle): title and blurb from the page, through velmd |
-| Keyboard shortcuts, Documentation, About | no | the host's to give |
+| Keyboard shortcuts, Documentation, About | yes | VP-VIEW: a sheet generated from the command table (only keys the page binds); the desktop's document list, links through `window.open` (the host's `velm:open-link` in a host); About with the version, build and server (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`) |
 
 The desktop's submenus (Export, Move to, Arrange, Background colour, Grid, Transparency, Accent
 colour, Grid colour, Grid opacity) are covered by the rows above or are preferences the web client
@@ -307,4 +308,4 @@ deliberately leaves to the host (boards.js, `SettingsTab::General`).
 | Pictures in exports, large PNG tiling | yes | WK (`io`), VG |
 | Light and dark from the host | yes | UI, canvas and ink follow live (WK pixels) |
 
-Together: **42 yes, 10 partial, 24 no** of 76.
+Together: **69 yes, 5 partial, 1 no, 1 n/a** of 76.

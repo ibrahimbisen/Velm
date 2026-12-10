@@ -2,12 +2,14 @@
 
 The browser version (the one Open Bot Code's Velm tab shows) lacked nine of the desktop's
 commands: *Commands…*, *Minimap*, *Go to start view*, *Set start view here*, *Presentation
-mode*, *Settings…* (with *Fetch link previews*), *Keyboard shortcuts*, *Documentation* and
-*About Velm*. This stream adds each one, taking the desktop's code as the spec, and exposes
-Velm's settings and presentation to a host through protocol §9. *Translucent chrome* is N/A
-(see the last row of the table below).
+mode*, *Fetch link previews*, *Keyboard shortcuts*, *Documentation* and *About Velm*. It had only
+part of a tenth, *Settings…* (a Server page). This stream completes all ten, taking the
+desktop's code as the spec, and exposes Velm's settings and presentation to a host through
+protocol §9. *Translucent chrome* is N/A (see the last row of the table below).
+`qa-velm.md` now counts the desktop's 60 commands as 54 yes, 5 partial (the exports, QA-2), 0 no
+and 1 n/a.
 
-Tree: `velm-embed` as of 2026-12-09, about 19:30. Browser checks were run in headless Chrome
+Tree: `velm-embed` as of 2026-12-09, about 20:35. Browser checks were run in headless Chrome
 on macOS with real WebGPU, against throwaway velmd data folders.
 
 ## The rows, and what closed each
@@ -19,8 +21,8 @@ on macOS with real WebGPU, against throwaway velmd data folders.
 | Go to start view, Set start view here | Stored as the desktop stores them. The desktop keeps a start view in `library.json` `start_views` (`{board, camera: [x, y, zoom]}`, zoom in device pixels per world unit), not in the CRDT: `vellum-doc` board.rs and `vellum-app` library.rs say so on purpose. So velmd keeps it in its own `library.json` under the same key (VB2's `prefs.rs`, `GET/POST /api/v1/boards/{id}/start-view`). *Set start view here* says "Start view set", and on a board with no server copy says the desktop's "Save the board first…". *Go to start view* puts the camera back (centre, then zoom about the middle, as `go_to_start_view` does), or fits the board when there is none. A board opens at its start view unless its address names a place (`item=` or `zoom=`). Both rows are also in the Board menu | `navigate.rs` (`velm_camera_set`, `velm_camera_now`), `web/startview.js`, `web/board-extras.js` |
 | Presentation mode | ⇧⌘P, the palette, or the Board menu. Frames are the slides, in the desktop's order (`order`, then depth, then id), and each is fitted with the board's fit margin. →, ↓, Page Down and Space go forward; ←, ↑, Page Up, ⇧Space and Backspace go back; Home and End jump; nothing wraps. Esc or ⇧⌘P leaves. A frame deleted while presenting is skipped. With no frames the desktop's sentence is shown ("…draw one with the frame tool (F)"). Every island is hidden; a small HUD (← n / N → title Exit) shows on pointer movement. Leaving does not move the camera back (the desktop does not either). A page with no host asks the browser for full screen. Inside a host the tab tells the host (`velm:presentation`) and the shell hides its tab strip; the host decides on full screen and can end it (`velm:end-presentation`) | `navigate.rs` (`velm_present_deck`, `velm_present_show`), `navigate/deck.rs`, `web/present.js` |
 | Settings… | ⌘, (comma), the palette, or the Board menu. A host whose `velm:init` says `settings: "host"` gets `velm:open-settings` and shows Velm's section in its own settings page: schema and values in `velm:settings`, changes back in `velm:set-setting`. Any other page opens Velm's own dialog: the desktop's *Board* band (Align objects, Snap to grid, Fetch link previews) with the desktop's words, each switch saved the moment it is flipped. Kept in velmd (`GET/POST /api/v1/preferences`, `If-Match`, one retry on 409), the same `library.json` keys as the desktop. Put on the board at mount and on every change, from this tab, another tab, the canvas menu's own snapping switches, or the host. The *Appearance* band is not offered: the host owns the accent, and see Translucent chrome | `web/settings.js`, `web/board-extras.js`, `web/shell-extras.js`; velmd `prefs.rs` (VB2) |
-| Fetch link previews (switch) | In Settings, and as the Preferences toggle in the palette, with the desktop's two toasts. Off is honoured at both ends. velmd's link-preview route makes no network request (VB2), and each open board stops its fill loop. Turned on again, a fresh loop fills the cards on screen. *Fill in link cards* (the palette) fetches the cards in the selection, or on the whole board when nothing is selected, including the ones off screen. It says the desktop's sentences: "Link previews are off…", "No link cards here…", "Fetching N links" | `web/settings.js`, `web/board-extras.js`, `navigate.rs` `velm_link_targets`; `viewer.js` hook (VA) |
-| Keyboard shortcuts | A sheet generated from the command table: *Mouse and touch*, *Tools* (V, H, N, T, S, P, E, C or L, F), then one section per menu. A row appears only for a key this page actually binds, so the browser's own ⌘N, ⌘W and ⌘0 are left out rather than promised. Keys are spelled for the platform (⇧⌘P / Ctrl+Shift+P) | `commands.js` `shortcutSections`, `palette.js` `openShortcuts` |
+| Fetch link previews (switch) | In Settings, and as the Preferences toggle in the palette, with the desktop's two toasts. Off is honoured at both ends. velmd's link-preview route makes no network request (VB2), and each open board stops its fill loop. Turned on again, a fresh loop fills the cards on screen. *Fill in link cards* (the palette) does what the desktop's `fetch_link_previews` does: it asks for every card in the selection, or on the whole board when nothing is selected, filled or not and on screen or not, each once a session. It says the desktop's sentences: "Link previews are off…", "No link cards here to fill in", "Every card here has already been asked for", "Fetching N links" | `web/settings.js`, `web/board-extras.js`, `navigate.rs` `velm_link_targets`; `viewer.js` hook (VA) |
+| Keyboard shortcuts | A sheet generated from the command table: *Mouse and touch*, *Tools* (V, H, N, T, S, P, E, C or L, F), then one section per menu. A row appears only for a key this page actually binds, so the browser's own ⌘N, ⌘W and ⌘0 are left out rather than promised. Keys are spelled for the platform (⇧⌘P / Ctrl+Shift+P). The sections flow in columns, each kept whole. The mouse section's descriptions wrap within their column, and chords stay on one line | `commands.js` `shortcutSections`, `palette.js` `openShortcuts` |
 | Documentation | The desktop's list of the project's documents (architecture, Miro formats, UI reference, design language, mouse controls, feature parity), each a link to the repository. A link goes through `window.open`, which inside a host is `velm:open-link`, so the host opens it in the system browser | `commands.js` `DOCUMENTS`, `palette.js` `openDocumentation` |
 | About | "Velm 1.1.0 · build ‹version.txt›", the desktop's lines, and the server that keeps the boards. The version is the workspace's (`velm_version`; the library page uses the generated table's `VERSION`) | `palette.js` `openAbout`, `commands.js` `aboutText` |
 | Translucent chrome | **N/A.** The desktop draws its own panels with the system's material (vibrancy), which a web page cannot do: the browser or the host composites the page. The palette greys the row with that reason, and the Settings dialog says so | `board-extras.js`, `settings.js` |
@@ -91,9 +93,9 @@ Hooks by their owners:
   the canvas menu.
 - VB2: the preference and start-view routes, and the link-preview gate.
 
-Still asked: `window.velmImport`, so the palette's *Import from Miro…* runs (VG or VA, posted
-19:20). Until then the palette greys that row as "Not in the browser yet"; the Board menu row
-works.
+`window.velmImport` (asked 19:20) is in: VA's `viewer.js` keeps what `import.js` `mountImport`
+returns there. The palette's *Import from Miro…* now opens VG's import panel, and the e2e checks
+it. On a board this tab cannot edit, the row is greyed with the edit reason.
 
 ## Checks
 
@@ -104,15 +106,18 @@ works.
 | `cargo clippy --locked --target wasm32-unknown-unknown -p vellum-web --no-deps -- -D warnings` | clean, with `mod navigate;` in |
 | `node --test web/tests/vp_view.test.mjs` | 22 pass |
 | `node --test web/tests/*.test.mjs` | 203 pass, 0 fail, 2 todo (QA's) |
-| `node web/tests/vp_view.e2e.mjs --velmd …` | E2E_RESULT |
+| `node web/tests/vp_view.e2e.mjs --velmd …` | 30 pass (19 standalone, 11 hosted), exit 0, the throwaway folder removed |
 
 The e2e uses real keys and clicks. On a board page with no host it checks:
 
 - **Palette:** ⌘K, 60 rows with the runnable ones first, keys and reasons, word matching, ↓
-  wrapping, a typo, the empty state, ⌘K and Esc closing it, and Enter running a row.
+  wrapping, a typo, the empty state, ⌘K and Esc closing it, Enter running a row, and *Import
+  from Miro…* opening the import panel.
 - **Presentation:** the empty-deck sentence; two frames drawn with the frame tool; ⇧⌘P with
   slide 1 fitted and the islands hidden; → ← End Home Space with no wrap; Esc leaving without
-  leaving the board; full screen in and out; ⇧⌘P on and then off.
+  leaving the board; ⇧⌘P on and then off. Full screen: the page asks once, from the key press,
+  with the activation still live. Headless Chrome answers "not granted", so the test checks
+  that the request is made, and that the page is in full screen exactly when it is granted.
 - **Minimap:** ⌥⌘M with the size, the place, the pressed island button, and velmd keeping it;
   a press centring on frame 1 at the same zoom; a drag to frame 2; hidden below 500 px and back;
   the island button turning it off.
@@ -120,7 +125,8 @@ The e2e uses real keys and clicks. On a board page with no host it checks:
   `zoom=` winning; both rows in the Board menu.
 - **Settings:** ⌘, with the desktop's three switches; Snap to grid stored and applied, and
   still on after a reload with the page's own copy cleared; the palette toggle.
-- **The rest:** the shortcut sheet's sections and keys (with "+", and ⌫ once); About's
+- **The rest:** the shortcut sheet's sections and keys (with "+", and ⌫ once) and its layout:
+  no section overlapping another, no cell spilling out of its section, and no stretched rows. About's
   version and server; Documentation's links and `window.open`; Translucent chrome's reason;
   Star and Unstar, Duplicate opening the copy with its frames, Delete going to Recently
   deleted and back to the library; New board's dialog opening "Fresh".
@@ -131,8 +137,10 @@ In a test host against a sidecar velmd with a token it checks:
   turning previews off in velmd, and a refused key answered with `error`.
 - **Previews off:** the tab's loop stopped; a pasted link fetched by nobody, even when velmd is
   asked directly; *Fill in link cards* saying "off".
-- **Previews on:** the loop back and the card filled; an off-screen card fetched by the
-  command; then "Every card here is already filled in".
+- **Previews on:** the loop back and the card on screen filled (title, blurb, picture, icon),
+  the far card untouched by it; *Fill in link cards* saying "Fetching 2 links" and filling the
+  far card (on screen afterwards it lacks nothing and nobody asks again); a second run saying
+  "Every card here has already been asked for".
 - **Settings…:** going to the host as `velm:open-settings`, and opening Velm's own dialog once
   the host stops saying `settings: "host"`.
 - **Keys and presentation:** real ⌘K reaching the board frame; `velm:run-command`
@@ -150,4 +158,7 @@ In a test host against a sidecar velmd with a token it checks:
 - **Browser-reserved chords.** ⌘N, ⌘W, ⌘O, ⌘0 and ⌘+/⌘− stay the browser's (or the host's).
   The commands run from the palette, the menus and the bare keys `chrome.js` binds (+, −, 0),
   and the palette and sheet do not print a key that would not work.
-- **WKWebView and WebView2.** Fullscreen and the keys were checked only in Chrome.
+- **Full screen itself.** Headless Chrome never grants it, so entering and leaving real full
+  screen (and Esc leaving the presentation when full screen ends) has not been seen in a browser
+  with a window.
+- **WKWebView and WebView2.** The keys were checked only in Chrome.

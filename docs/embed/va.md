@@ -174,7 +174,11 @@ committed: the manager commits. New files are staged by explicit path.
    `detail.saving` rejects with it, so the board says "Could not save X: …". Every
    optional module's mount (find, export, history, import, links, arrange, board-extras,
    fonts) now goes through `mountPart`: one that throws is logged and skipped, and the ones
-   after it still mount.
+   after it still mount. Later (19:10 to 19:20): lib.rs's widget arm passes
+   `self.text.shaper()`, so every label a table, mind map, kanban card or chart measures asks
+   for its face (VWEB's `widgets::Shaper`); and `viewer.js` keeps `mountImport`'s
+   `{open, unmount}` as `window.velmImport`, the door the palette's *Import from Miro…*
+   opens (VP-VIEW), unless import.js set one itself.
 13. **Tests.**
    - `web/tests/fonts.test.mjs` (11): the addresses, what is read from the module and from
      velmd, one list per want and one fetch per face, at most two out, 404/401/403 stopping
@@ -194,10 +198,14 @@ committed: the manager commits. New files are staged by explicit path.
    - `crates/vellum-web/tests/words.rs`: 6 native tests with the shipped Inter. One sweeps 13
      widths x 3 heights per text and checks the rule wherever the search cuts a word.
    - `web/tests/e2e.mjs`: a real Chrome with a real WebGPU adapter, driven over CDP. It runs
-     against a sidecar velmd on another origin with a token (30 steps, listed in
-     `protocol.md` §8). Three are new: QA-3's ink (above); QA-6, where the test server answers
+     against a sidecar velmd on another origin with a token (31 steps, listed in
+     `protocol.md` §8). Four are new: QA-3's ink (above); QA-6, where the test server answers
      `tools.js` 3 s late and a paste made in that gap is claimed, held, and becomes a sticky
-     after ready, found by velmd's search; and QA-4's scripts (above). The save step also
+     after ready, found by velmd's search; QA-4's scripts (above); and the locale: a
+     kanji-only sticky drawn as the browser's `en-US` reads it (Chinese, Hiragino Sans GB),
+     redrawn in Hiragino Sans when the host's `velm:set-theme` names `ja-JP` (3,053 pixels
+     changed), and drawn exactly as at first (0 pixels differ, no face fetched) when a look
+     names no locale. The save step also
      checks a cancel (`false`), a failure (rejected with the host's words), a 400-character
      reason (cut to 300), a blank reason (a cancel) and a reason beside `saved: true`
      (ignored). The fit step clicks the real Zoom to fit button at 1x and at an
@@ -234,7 +242,9 @@ glue in `crates/vellum-web/src/text.rs` (claimed at 18:34), web-sys's
 
 - REV-VOBC (with VC and VD): send `clock` in every `velm:init` and `velm:set-theme`, from the
   system's 12/24-hour switch (`protocol.md` §4 lists sources; unverified). Sending nothing
-  keeps the language's clock.
+  keeps the language's clock. The same for `locale`, but only if OBC has a language setting
+  of its own (Electron `app.getLocale()`); without it the tab follows the web view's
+  language, which is the system's. Also `error` on a failed save (QA-2).
 - Native (routed through the manager): the desktop has the same two defects, a device-pixel
   zoom % and mid-word cuts. `words.rs` `whole_word_size` is pure and can be called after
   `fit_font_size` in `vellum-app/src/text.rs` `fitted()`.
@@ -244,10 +254,9 @@ glue in `crates/vellum-web/src/text.rs` (claimed at 18:34), web-sys's
   from a tab. Today the item is only revealed and selected; a new tab gets the words.
 - Copying items between two board tabs is VP-ARRANGE's (`arrange.rs` is compiled in;
   `web/arrange.js` was not in the tree at the last build, and the build skips it until it is).
-- QA-4 for widgets: tables, kanban boards, mind maps and charts shape their words in VWEB's
-  code, which does not note what it lacks, so a script that appears only in a widget is never
-  asked for. `TextLayer::shaper()` is offered to VWEB for that; a face loaded for another
-  block already reaches the widgets (their caches are dropped).
+- QA-4 for an exported widget: `download/paint.rs` (VG's) still measures widgets with the
+  bare engine, so a script that appears only in an exported chart is not asked for there.
+  One token (`text.shaper()`), requested of VG by VWEB at 19:40. On screen widgets ask.
 - Keep undo history across a tab's eviction or a reload. Today the tabs come back, but undo
   history does not.
 
@@ -264,11 +273,9 @@ glue in `crates/vellum-web/src/text.rs` (claimed at 18:34), web-sys's
   page leaves alone (seen in a probe and in a run); the page goes to the background and its
   frames stop. The e2e sends `keyDown` only, gives every CDP command 90 s, and fails a step
   that finds a browser page in front. Why it happens is not known.
-- **`velm:save-file` has no real host yet.** It is only needed if the host's web view drops
-  `<a download>`, which is itself unverified.
-- **The desktop app's filing push sends no If-Match**, so a desktop write can replace a web
-  filing change made in between. This is VB's item 4 and belongs to the owner of vellum-app's
-  push.
+- **`velm:save-file` has not run through a real host here.** OBC's Velm tab answers it
+  (REV-VOBC 18:32: Electron tested there; Tauri waits on its save panel). A host that does not
+  send `error` yet makes a failed save read as a cancel.
 - The standalone library logs a 401 from `/api/v1/whoami` for a signed-out visitor. This is by
   design, and browsers log every 4xx. It also logs a 404 for `/favicon.ico` (offered to VH).
 - **The shared tree:** other workers rebuild `web/dist` while tests run. One live run failed this

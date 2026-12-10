@@ -40,9 +40,10 @@ Final run, on the last bundle (`scripts/build-web.sh`):
 |---|---|
 | `cargo clippy --locked --target wasm32-unknown-unknown -p vellum-web -- -D warnings` | clean |
 | `cargo clippy --locked -p vellum-web --all-targets -- -D warnings` | clean |
-| `cargo test --locked --workspace --no-fail-fast` | 3,035 pass, 1 fail: `vellum-render` `glass_budget::the_flat_fallback_is_cheaper_than_the_material` (GPU timing reads 0.0 µs on this Mac; fails at HEAD too, VB 16:57) |
-| `node --test web/tests/*.test.mjs` | 165 pass, 0 fail, 2 todo (QA-VELM's reproductions of the open QA-5 and QA-6) |
-| `node web/tests/tools.e2e.mjs --velmd … --chrome …` | 35/35 |
+| `cargo test --locked -p vellum-web` | 160 pass (`widget_fonts` 2 new) |
+| `cargo test --locked --workspace --no-fail-fast` | 3,133 pass, 1 fail: `vellum-render` `glass_budget::the_flat_fallback_is_cheaper_than_the_material` (GPU timing reads 0.0 µs on this Mac; fails at HEAD too, VB 16:57) |
+| `node --test web/tests/*.test.mjs` | 203 pass, 0 fail, 2 todo (QA-VELM's reproductions of the open QA-5 and QA-6) |
+| `node web/tests/tools.e2e.mjs --velmd … --chrome …` | 36/36 |
 | `node web/tests/structured.e2e.mjs …` | 17/17 |
 | `node web/tests/io.e2e.mjs …` | 14/14 |
 | `node web/tests/e2e.mjs …` | all pass |

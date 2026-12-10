@@ -2,10 +2,11 @@
 
 Stream VB owns `crates/velmd/**`, `crates/vellum-store/**`, `crates/vellum-link/**`,
 `crates/vellum-words/**`, `crates/vellum-app/src/push.rs` (and the filing lines in
-`library.rs`/`actions.rs` it needs), and the root `Cargo.toml` and `Cargo.lock`. The contract for
-hosts is in `docs/embed/sidecar.md`. Nothing is committed: the manager commits. New files are
-staged by explicit path. Items 8-15 are VB2's (the manager's decisions 1-5 and the requests that
-came through coordination.md).
+`library.rs`/`actions.rs` it needs), and the root `Cargo.toml` and `Cargo.lock`; and, routed by
+the manager, RULES.md's Rule Zero bullet on Delete and `docs/08-web.md` §4 and "The filing". The
+contract for hosts is in `docs/embed/sidecar.md`. Nothing is committed: the manager commits. New
+files are staged by explicit path. Items 8-17 are VB2's (the manager's decisions 1-5 and the
+requests that came through coordination.md).
 
 ## Done
 
@@ -49,8 +50,10 @@ came through coordination.md).
      write the stamped snapshot back in the same transaction.
    - `label_restore_point`.
    - `/sync` logs when a delta leaves operations pending.
-6. **Windows:** `cargo clippy --target x86_64-pc-windows-msvc -p velmd -p vellum-store
-   --all-targets` passes with no warnings. It used a stub C toolchain (see How to test).
+6. **Windows and Linux compile checks** (re-run after items 8-15, with `-D warnings`):
+   `cargo clippy --target x86_64-pc-windows-msvc -p velmd -p vellum-store -p vellum-link
+   -p vellum-words --all-targets` passes, and so does the same for `x86_64-unknown-linux-gnu`
+   (velmd's tests there since item 17). Both checks use a stub C toolchain (see How to test).
 7. **Tests:**
    - `crates/velmd/tests/sidecar.rs`: 38 tests now, each spawning the real binary.
    - They cover: the ready line, the token, Host, CORS and PNA, stdin, parent and SIGTERM stops,
@@ -105,12 +108,27 @@ came through coordination.md).
     offline card (a loopback site counts the connections in the test).
 15. **`Cargo.lock`** back in step after `vellum-text` gained `unicode-script` (one line);
     `scripts/build-web.sh` and `cargo test --workspace --locked` pass.
+16. **The tab's feature set and the docs:** `cargo test -p vellum-link --no-default-features`
+    (the tab's build) failed on the crate's own doctest, which called `fetch`; the example now
+    runs its offline line in both builds and keeps the fetch behind `net`.
+    `RUSTDOCFLAGS="-D warnings" cargo doc` is clean for velmd, vellum-store, vellum-link and
+    vellum-words, with and without `net` (twelve stale, private or ambiguous doc links fixed).
+17. **Docs and Linux** (routed by the manager after the pause):
+    - RULES.md's Rule Zero bullet and `docs/08-web.md` §4 now say what velmd does: a board is
+      removed only by a person's confirmed *Delete permanently* or *Empty Recently deleted*,
+      through `library_api::remove_board`, exactly as `Library::purge` does, and
+      `tests/rule_zero.rs` holds that to one address. "The filing" describes the merge rounds.
+    - velmd's tests build for Linux. `vellum-app` is a dev-dependency only where the desktop app
+      builds (macOS, and Windows, which it compiles for); Velm's desktop does not support Linux,
+      and there the workspace's `rfd` has no backend. The four tests that compare with the desktop
+      (the filing test with both writers, and `against_the_desktop`'s three export tests) carry
+      the same `cfg`; every other velmd test runs on Linux. Checked: `cargo check --tests` and
+      clippy `--all-targets -D warnings` for Linux and Windows, and natively clippy and
+      `cargo test -p velmd` (198 unit, 4 Rule Zero and 37 sidecar tests, as before).
 
 ## Next
 
 - Run the velmd tests on a real Windows machine or in CI. Only the compile was checked here.
-- The doc owners asked in coordination.md (VB2 18:44): RULES.md's Rule Zero sentence and
-  `docs/08-web.md` §4 still say the web's purge hides a board.
 - Optional hardening: refuse `?token=` in sidecar mode. The embed never uses it
   (`protocol.md`), but the standalone pages do on a normal server. Ask VA first.
 
@@ -126,6 +144,8 @@ came through coordination.md).
   different folders between two rounds keeps the desktop's move (on the desktop's round) or the
   push's (on the server). One side deleting a folder while the other moves a board into it
   leaves that board in no folder.
+- **On Linux the desktop comparisons do not run** (item 17): the export's byte-for-byte checks
+  and the two-writer filing test need the desktop app, which does not build there.
 - **Ports:** the native app keys remote boards by server URL, so OBC reuses its last port. VC
   does this in `velm-host`.
 - **Electron CSP:** `connect-src` must allow `http://127.0.0.1:*`. This is the Electron owner's
@@ -148,6 +168,12 @@ cd ~/Developer/velm
 ~/Developer/velm-lock.sh cargo test -p velmd -p vellum-store
 ~/Developer/velm-lock.sh cargo clippy -p velmd -p vellum-store --all-targets
 ~/Developer/velm-lock.sh cargo test --workspace --no-fail-fast    # the whole workspace
+# the tab's feature set, and the docs
+~/Developer/velm-lock.sh cargo test -p vellum-link --no-default-features
+~/Developer/velm-lock.sh cargo clippy -p vellum-project --no-default-features --all-targets
+~/Developer/velm-lock.sh cargo clippy -p vellum-link --no-default-features --all-targets
+~/Developer/velm-lock.sh env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p velmd \
+  -p vellum-store -p vellum-link -p vellum-words
 ```
 
 Run one by hand. Any temp folder works, but never the native app's folder (velmd refuses it):
@@ -168,7 +194,11 @@ rustup target add x86_64-pc-windows-msvc
 ~/Developer/velm-lock.sh env CARGO_TARGET_DIR=$HOME/Developer/.cargo-target-velm-wincheck \
   CC_x86_64_pc_windows_msvc=<dir>/stubcc CXX_x86_64_pc_windows_msvc=<dir>/stubcc \
   AR_x86_64_pc_windows_msvc=<dir>/stubar \
-  cargo clippy --target x86_64-pc-windows-msvc -p velmd -p vellum-store --all-targets
+  cargo clippy --target x86_64-pc-windows-msvc -p velmd -p vellum-store -p vellum-link \
+  -p vellum-words --all-targets -- -D warnings
 ```
 
-`~/Developer/.cargo-target-velm-wincheck` (about 550 MB) holds only that check and can be deleted.
+Linux is the same with `x86_64-unknown-linux-gnu` in the variable names and the target.
+
+`~/Developer/.cargo-target-velm-wincheck` (about 2.2 GB with both targets) holds only these
+checks and can be deleted.
