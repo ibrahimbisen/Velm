@@ -23,6 +23,12 @@
 //
 // Mounted for every board, read-only ones too: drawing words is not an edit. On a server with
 // no fonts route (404) or no right to it (401/403), the loop stops at the first answer.
+//
+// An export waits for it (QA-12). The screen heals a block drawn before its face arrived on the
+// next frame; a file is written once. So `export.js` asks the board for every face the file's
+// words need (`velm_export_glyphs`), then `settle()` here: the loop's own work, done now and
+// watched until nothing is queued, out or waiting to be tried again — or the time limit, or a
+// stop. It says how it ended, failures by name, so a file that still has boxes says why.
 
 /** Requests out at once, at most. */
 export const MAX_OUT = 2;
@@ -32,6 +38,10 @@ export const TICK_MS = 250;
 export const MAX_TRIES = 3;
 /** The wait before trying again, doubled each time. */
 export const RETRY_MS = 2000;
+/** How long an export waits for its faces, at most. A face is a few MB from this machine. */
+export const SETTLE_MS = 30000;
+/** How often a waiting export looks at the loop. */
+export const SETTLE_POLL_MS = 50;
 
 const FACE_ID = /^[0-9a-f]{16}$/;
 
@@ -80,8 +90,8 @@ export function readFaces(body) {
 }
 
 /**
- * Starts the loop. Returns `{ stop, tick, state }`, or `null` when this build of the board has
- * no font exports or the window cannot fetch.
+ * Starts the loop. Returns `{ stop, tick, settle, state }`, or `null` when this build of the board
+ * has no font exports or the window cannot fetch.
  *
  * Options: `apiBase` (the API root, `''` for this origin), `token` (a standalone page's sign-in,
  * sent as `Authorization: Bearer`; `null` in a host, where `embed.js` authorises every request
@@ -103,6 +113,20 @@ export function mountFonts(mod, { apiBase = '', token = null, win = globalThis }
     asked: 0,
     loaded: [],
     timer: 0,
+    /** Why the loop is off: `'missing'` (no route) or `'refused'` (no right to it). */
+    offWhy: '',
+    /** Requests failed for a passing reason, waiting to be tried again. */
+    waiting: 0,
+    /**
+     * Requests given up on, in order: `{chars, bold, why}`, `why` one of `'unreachable'` (no
+     * answer, or an error, every try), `'changed'` (the face's file changed since it was listed:
+     * asking again lists it anew) or `'unreadable'` (not a face the engine could read).
+     */
+    failures: [],
+    /** Characters the machine has no face for, as the list route answered. */
+    unmatched: [],
+    /** Exports waiting (`settle`): while one is, a hidden tab still fetches. */
+    urgent: 0,
   };
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
 
@@ -121,13 +145,21 @@ export function mountFonts(mod, { apiBase = '', token = null, win = globalThis }
     }
   };
 
+  /** Records a request given up on, for an export waiting on it (`settle`). */
+  const failed = (want, why) => {
+    state.failures.push({ chars: want.chars, bold: want.bold, why });
+  };
+
   /** A request that failed for a passing reason: tried again later, a few times, then let go. */
   const later = (job, giveUp) => {
     if (job.tries >= MAX_TRIES) {
       giveUp();
+      failed(job.want, 'unreachable');
       return;
     }
+    state.waiting += 1;
     win.setTimeout(() => {
+      state.waiting -= 1;
       if (!state.live) return;
       state.queue.push(job);
       pump();
@@ -136,6 +168,10 @@ export function mountFonts(mod, { apiBase = '', token = null, win = globalThis }
 
   /** 401 and 403 are a server that will not serve this tab; 404 one with no fonts route. */
   const refused = (status) => status === 401 || status === 403;
+  const turnOff = (status) => {
+    state.off = true;
+    state.offWhy = refused(status) ? 'refused' : 'missing';
+  };
 
   const list = async (job) => {
     const { want } = job;
@@ -148,7 +184,7 @@ export function mountFonts(mod, { apiBase = '', token = null, win = globalThis }
       return;
     }
     if (response.status === 404 || refused(response.status)) {
-      state.off = true;
+      turnOff(response.status);
       return;
     }
     if (!response.ok) {
@@ -164,6 +200,7 @@ export function mountFonts(mod, { apiBase = '', token = null, win = globalThis }
     }
     // An empty list is an answer: the machine has no face for these characters (an emoji newer
     // than the system). They stay asked, so they are not asked about every frame.
+    if (faces.length === 0) state.unmatched.push({ chars: want.chars, bold: want.bold });
     for (const face of faces) {
       if (call('velm_font_claim', face.id) === true) state.queue.push({ kind: 'face', face, want, tries: 0 });
     }
@@ -185,15 +222,17 @@ export function mountFonts(mod, { apiBase = '', token = null, win = globalThis }
       return;
     }
     if (refused(response.status)) {
-      state.off = true;
+      turnOff(response.status);
       giveUp();
       return;
     }
     if (!response.ok) {
       // 404: the file changed under velmd since it was listed. Asking for the characters again
       // lists the face under its new id.
-      if (response.status === 404) giveUp();
-      else later(job, giveUp);
+      if (response.status === 404) {
+        giveUp();
+        failed(want, 'changed');
+      } else later(job, giveUp);
       return;
     }
     let bytes;
@@ -208,10 +247,12 @@ export function mountFonts(mod, { apiBase = '', token = null, win = globalThis }
     } else {
       // Not a face the engine could read. Not tried again: the same bytes would fail the same way.
       call('velm_font_release', face.id);
+      failed(want, 'unreadable');
     }
   };
 
-  const hidden = () => Boolean(win.document && win.document.hidden);
+  // An export waiting on the loop is the person's own request: it is not paused behind another tab.
+  const hidden = () => state.urgent === 0 && Boolean(win.document && win.document.hidden);
 
   const pump = () => {
     // Paused, not dropped, behind another tab: the queue waits for the next tick it is seen.
@@ -242,6 +283,97 @@ export function mountFonts(mod, { apiBase = '', token = null, win = globalThis }
     state.timer = win.setTimeout(tick, TICK_MS);
   };
 
+  /** The loop's own work, at once: what the board wants now, queued and sent. */
+  const pull = () => {
+    const raw = call('velm_font_wants');
+    if (!state.live) return;
+    for (const want of readWants(raw)) state.queue.push({ kind: 'list', want, tries: 0 });
+    pump();
+  };
+
+  const busy = () => state.queue.length + state.out + state.waiting;
+
+  /**
+   * Waits for every face the board has been asked for to have come, or failed (QA-12). Called by
+   * an export after `velm_export_glyphs` asked: what that asked is pulled at once, and the loop
+   * watched every `SETTLE_POLL_MS` until nothing is queued, out or waiting to be tried again.
+   *
+   * Resolves, never rejects but for a cancel (`signal`, an `AbortError`), with how it ended:
+   *
+   *   {ok: true,  reason: null,      loaded, failures: [], unmatched}   everything asked came
+   *   {ok: false, reason: 'failed',  loaded, failures, unmatched}       some given up on
+   *   {ok: false, reason: 'timeout', loaded, failures, unmatched, pending}
+   *   {ok: false, reason: 'off',     off: 'missing' | 'refused', ...}  no route, or no right to it
+   *   {ok: false, reason: 'stopped', ...}                              the board stopped answering
+   *
+   * `loaded` counts faces added while it waited; `failures` and `unmatched` are those of this
+   * wait only (`state.failures`, `state.unmatched`). `onProgress({loaded, pending})` is told at
+   * each look.
+   */
+  const settle = ({ timeout = SETTLE_MS, signal = null, onProgress = null } = {}) =>
+    new Promise((resolve, reject) => {
+      const from = { failures: state.failures.length, unmatched: state.unmatched.length, loaded: state.loaded.length };
+      let done = false;
+      let poll = 0;
+      let limit = 0;
+      const outcome = (extra) => ({
+        loaded: state.loaded.length - from.loaded,
+        failures: state.failures.slice(from.failures),
+        unmatched: state.unmatched.slice(from.unmatched),
+        ...extra,
+      });
+      const onAbort = () => finish(null);
+      function finish(answer) {
+        if (done) return;
+        done = true;
+        state.urgent -= 1;
+        win.clearTimeout(poll);
+        win.clearTimeout(limit);
+        if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+        if (answer) resolve(answer);
+        else {
+          const error = new Error('Cancelled.');
+          error.name = 'AbortError';
+          reject(error);
+        }
+      }
+      state.urgent += 1;
+      if (signal && signal.aborted) {
+        finish(null);
+        return;
+      }
+      if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
+      limit = win.setTimeout(() => finish(outcome({ ok: false, reason: 'timeout', pending: busy() })), timeout);
+      const look = () => {
+        if (done) return;
+        if (state.live && !state.off) pull();
+        if (!state.live) {
+          finish(outcome({ ok: false, reason: 'stopped' }));
+          return;
+        }
+        if (state.off) {
+          finish(outcome({ ok: false, reason: 'off', off: state.offWhy || 'missing' }));
+          return;
+        }
+        const pending = busy();
+        if (pending === 0) {
+          const answer = outcome({});
+          const ok = answer.failures.length === 0;
+          finish({ ...answer, ok, reason: ok ? null : 'failed' });
+          return;
+        }
+        if (typeof onProgress === 'function') {
+          try {
+            onProgress({ loaded: state.loaded.length - from.loaded, pending });
+          } catch {
+            /* a progress bar's trouble is not the wait's */
+          }
+        }
+        poll = win.setTimeout(look, SETTLE_POLL_MS);
+      };
+      look();
+    });
+
   state.timer = win.setTimeout(tick, 0);
-  return { stop, tick, state };
+  return { stop, tick, settle, state };
 }

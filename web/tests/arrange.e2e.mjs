@@ -1221,6 +1221,62 @@ async function run(pages, servers, boards) {
     evidence.saveAs = { original: mine.title, copy: copy.title };
   });
 
+  // ── ids through undo, with another tab editing the same board ──────────────
+  //
+  // Two tabs on one board, as a person with it open twice, or a person and an agent. Loro's
+  // undo of the first edit a tab makes after taking another tab's in re-creates every item
+  // (`vellum_doc` `identity_tests::loro_rebuilds_the_whole_tree_when_undoing_the_first_edit_after_an_import`);
+  // the board keeps every id, so the undo is exact and the selection holds.
+
+  await step('⌘Z after another tab\'s edit: every id, the selection and the other tab\'s board stay the same', async () => {
+    await boot(pageA, `${servers.one.base}index.html?board=${boards.other}&debug=1&theme=light`);
+    await boot(pageB, `${servers.one.base}index.html?board=${boards.other}&debug=1&theme=light`);
+    await front(pageA);
+    await a.clear();
+    const [X, Y] = await a.seed([
+      { x: -200, y: 0, w: 160, h: 160, text: 'X' },
+      { x: 200, y: 0, w: 160, h: 160, text: 'Y' },
+    ]);
+    const has = (tab, ids) => async () => {
+      const now = (await tab.items()).map((item) => item.id);
+      return ids.every((id) => now.includes(id));
+    };
+    await until('the other tab has X and Y', has(bTab, [X, Y]), { timeout: 15000 });
+    await front(pageB);
+    const [Z] = await bTab.seed([{ x: 0, y: 300, w: 160, h: 160, text: 'Z' }]);
+    await front(pageA);
+    await until('this tab has Z', has(a, [Z]), { timeout: 15000 });
+    const before = await a.shape();
+
+    // A move, this tab's first edit since Z came in, and its undo.
+    await a.select([X]);
+    const said = await a.ask(`return m.transform_selection(JSON.stringify({ position: { x: -260, y: 40 } }));`);
+    check(!said, `the move: ${said}`);
+    await until('the move to land', async () => J(await a.shape()) !== J(before), { timeout: 4000 });
+    await a.ask(`q('#canvas').focus(); return true;`);
+    await key(pageA, 'z', COMMAND);
+    await until('the move undone, every item under its id', async () => J(await a.shape()) === J(before), { timeout: 4000 });
+    check(J(await a.selected()) === J([X]), `the selection after ⌘Z: ${J(await a.selected())}`);
+    await until('the other tab to agree', async () => J(await bTab.shape()) === J(before), { timeout: 15000 });
+
+    // A delete and its undo: Y comes back as Y, on both tabs.
+    await front(pageB);
+    await bTab.seed([{ x: 0, y: -300, w: 160, h: 160, text: 'W' }]);
+    await front(pageA);
+    const withW = await until('this tab has W', async () => {
+      const shape = await a.shape();
+      return shape.length === before.length + 1 ? shape : false;
+    }, { timeout: 15000 });
+    await a.select([Y]);
+    await a.ask(`m.velm_delete_selection(); return true;`);
+    await until('Y deleted', async () => !(await a.items()).some((item) => item.id === Y), { timeout: 4000 });
+    await a.ask(`q('#canvas').focus(); return true;`);
+    await key(pageA, 'z', COMMAND);
+    await until('Y back under its id', async () => J(await a.shape()) === J(withW), { timeout: 4000 });
+    await until('the other tab to agree', async () => J(await bTab.shape()) === J(withW), { timeout: 15000 });
+    evidence.undoAcrossTabs = { items: withW.length, ids: 'kept' };
+  });
+
   console.log(`# evidence ${J(evidence)}`);
 }
 

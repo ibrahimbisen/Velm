@@ -634,6 +634,9 @@ async function openBoard(held, board) {
         win: loopWindow,
       }),
     );
+    // What an export waits on for its words' faces (QA-12, `export.js` `prepareGlyphs`): handed
+    // to `export.js` below, and here for a test harness that drives an export itself.
+    if (fontLoop && typeof fontLoop.settle === 'function') window.velmFonts = { settle: fontLoop.settle };
   }
 
   const booted = await settle();
@@ -723,7 +726,9 @@ async function openBoard(held, board) {
   const apiRoot = hosted ? apiBase.replace(/\/+$/, '') : '';
   const mountArgs = { canvas, boardId: id, token: hosted ? null : token, apiBase: apiRoot, blobBase, blobSuffix };
   const exporter = await optional('./export.js');
-  if (exporter && typeof exporter.mountExport === 'function') mountPart('export.js', () => exporter.mountExport(velm, mountArgs));
+  if (exporter && typeof exporter.mountExport === 'function') {
+    mountPart('export.js', () => exporter.mountExport(velm, { ...mountArgs, fonts: fontLoop }));
+  }
   if (editable === 'yes') {
     const history = await optional('./history.js');
     if (history && typeof history.mountHistory === 'function') mountPart('history.js', () => history.mountHistory(velm, mountArgs));

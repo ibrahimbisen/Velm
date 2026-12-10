@@ -21,9 +21,12 @@
 //   and checks the token never reaches a URL or storage.
 // - **standalone** — velmd serves the bundle itself on loopback with no token, and the library
 //   opens a board in a tab with no host above it.
-// - **export** — a sidecar velmd serves the bundle and the machine's faces; a board whose only
-//   Arabic is in a table and only Japanese in a chart is exported by a page that never had them
-//   on screen: the export asks for both faces, and the next export draws them whole.
+// - **export** — a sidecar velmd serves the bundle and the machine's faces (QA-12). A board with
+//   Arabic, Japanese, Thai and emoji in a table, a chart's categories, a mind map, a kanban board
+//   and two stickies on a frame is exported by tabs that never had them on screen: the FIRST
+//   PNG draws every word with its face (no NO GLYPH in any tile, and the same pixels as a second
+//   export), the first SVG and PDF are byte for byte the ones a tab that showed the words
+//   writes, and with the font route failing the export says which characters are boxes and why.
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -1754,6 +1757,29 @@ async function standaloneRun(cdp) {
  * module can be asked directly. The export is `web/export.js`'s own `exportPng`, the pipeline
  * the dialog runs; only the reports are read beside it.
  */
+/** A Miro board id as its clipboard writes it: eight big-endian bytes, base64. */
+function miroBoardId(id) {
+  const bytes = Buffer.alloc(8);
+  bytes.writeBigInt64BE(BigInt(id));
+  return bytes.toString('base64');
+}
+
+const miroWidget = (type, id, json) => ({ id, type: 14, widgetData: { type, json } });
+
+/** What Miro puts on the clipboard as `text/html` for `objects` copied from board `id`. */
+function miroClipboard(id, objects) {
+  const payload = JSON.stringify({ boardId: miroBoardId(id), version: 2, data: { objects } });
+  const shifted = Buffer.from(payload, 'utf8').map((byte) => (byte - 197) & 0xff);
+  return `<span data-meta="&lt;--(miro-data-v1)${Buffer.from(shifted).toString('base64')}(/miro-data-v1)--&gt;"></span>`;
+}
+
+/** A Miro sticky, on frame `parent` (the frame's index among the objects) when given. */
+const miroSticky = (id, x, y, text, parent = null) => miroWidget('sticker', id, {
+  _position: { offsetPx: { x, y }, schema: parent === null ? 'canvasOffsetPx' : 'parentOffsetPx' },
+  ...(parent === null ? {} : { _parent: { index: parent } }),
+  size: { width: 199, height: 228 }, text: `<p>${text}</p>`, style: '{"sbc":16775070}',
+});
+
 async function exportRun(cdp) {
   const dataDir = path.join(temp, 'export');
   fs.mkdirSync(dataDir);
@@ -1787,10 +1813,34 @@ async function exportRun(cdp) {
   const edits = () => run(page, `return velmReports.edit();`);
   const fonts = () => run(page, `return velmReports.fonts();`);
 
+  /** `velm_widget_describe`: the lone selected widget's reading, or `null`. */
+  const describe = () => ask(`const r = m.velm_widget_describe();
+    return r && r !== 'null' && r !== 'busy' ? JSON.parse(r) : null;`);
+  /** Arms `tool`, clicks at (x, y) on bare board, and answers the new widget's reading. */
+  const place = async (tool, x, y) => {
+    await onCanvas(x, y);
+    check(await ask(`return m.set_tool(${JSON.stringify(tool)});`), `the ${tool} tool would not arm`);
+    const before = (await edits()).items;
+    await click(x, y);
+    await until(`the ${tool}, placed and selected`, async () => {
+      const now = await edits();
+      return now.items === before + 1 && now.selected === 1;
+    });
+    return until(`the ${tool} to describe`, async () => {
+      const d = await describe();
+      return d && d.kind === tool ? d : false;
+    });
+  };
+  /** One edit to the selected widget, as its panel sends it. */
+  const edit = async (d, op) => {
+    const said = await ask(`return m.velm_widget_edit(${JSON.stringify(JSON.stringify({ ...op, scene: d.scene }))});`);
+    check(said === '', `${op.op}: ${said}`);
+  };
+
   /**
    * `exportPng` as the dialog runs it, a PNG of the whole board at 1× on white, with what each
    * tile drew read in the draw's own task — the next screen frame drops whatever is off screen.
-   * Answers the reports summed over the tiles, and the picture.
+   * Answers the reports summed over the tiles, what the export said of its words, and the picture.
    */
   const exportPng = async (name) => {
     const answer = await ask(`
@@ -1804,85 +1854,57 @@ async function exportRun(cdp) {
           return said;
         },
       };
-      const { blob } = await io.exportPng(mod, { scope: 'board', scale: 1, background: 'white' }, { win: window });
+      const { blob, glyphs } = await io.exportPng(mod, { scope: 'board', scale: 1, background: 'white' }, { win: window });
       const bytes = new Uint8Array(await blob.arrayBuffer());
       let binary = '';
       for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-      return { tiles, png: btoa(binary) };`);
+      return { tiles, glyphs: glyphs || null, png: btoa(binary) };`);
     const png = Buffer.from(answer.png, 'base64');
     const file = path.join(temp, `${name}.png`);
     fs.writeFileSync(file, png);
     shots.push(file);
-    const sum = { tiles: answer.tiles.length, table: { labels: 0, missing: 0 }, chart: { labels: 0, missing: 0 }, blocks: 0, missing: 0 };
+    const kinds = ['table', 'chart', 'mindmap', 'kanban'];
+    const sum = { tiles: answer.tiles.length, blocks: 0, missing: 0 };
+    for (const kind of kinds) sum[kind] = { labels: 0, missing: 0 };
     check(sum.tiles > 0, 'the export drew no tile');
     for (const tile of answer.tiles) {
       check(/^[{]/.test(tile.widgets) && /^[{]/.test(tile.drawn), `a tile's reports could not be read: ${JSON.stringify(tile)}`);
       const widgets = JSON.parse(tile.widgets);
       const drawn = JSON.parse(tile.drawn);
-      for (const kind of ['table', 'chart']) {
+      for (const kind of kinds) {
         sum[kind].labels += widgets[kind].labels;
         sum[kind].missing += widgets[kind].missing;
       }
       sum.blocks += drawn.blocks;
       sum.missing += drawn.missing;
     }
-    return { sum, picture: decodePng(png) };
+    return { sum, glyphs: answer.glyphs, picture: decodePng(png) };
   };
 
-  await step('export: Arabic only in a table and Japanese only in a chart\'s categories, never on screen, ask for their faces from the export, and the next export draws both with no missing glyph', async () => {
-    const route = await fetch(`${velmd.base}api/v1/fonts?chars=${encodeURIComponent('م')}`, { headers: { authorization: `Bearer ${velmd.token}` } });
-    check(route.status === 200, `velmd's font list answered ${route.status}: build velmd again (crates/velmd/src/fonts.rs)`);
-    const arabic = 'مرحبا بالعالم';
-    // Kana: Japanese whatever the locale (Han alone may be read as Chinese).
-    const japanese = ['とうきょう', 'おおさか', 'きょうと', 'なごや'];
-    const board = await api('POST', '/api/v1/boards', 'Export scripts', 'text/plain');
+  /** `exportVector` as the dialog runs it: the file, what it said of its words, and the PDF report. */
+  const exportVector = async (format) => {
+    const answer = await ask(`
+      const io = await import('/export.js');
+      const background = ${JSON.stringify(format === 'pdf' ? 'white' : 'none')};
+      const { blob, glyphs } = await io.exportVector(m, { format: ${JSON.stringify(format)}, scope: 'board', background, fonts: true }, { win: window });
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = '';
+      for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+      const report = typeof m.velm_export_report === 'function' ? JSON.parse(m.velm_export_report()) : null;
+      return { glyphs: glyphs || null, report, file: btoa(binary) };`);
+    const bytes = Buffer.from(answer.file, 'base64');
+    const file = path.join(temp, `export-${format}-${shots.length}.${format}`);
+    fs.writeFileSync(file, bytes);
+    shots.push(file);
+    return { glyphs: answer.glyphs, report: answer.report, bytes };
+  };
 
-    // One page load writes them. It draws them too, and asks for their faces; the next load
-    // is a new module with Inter alone, as a tab that never showed them is.
-    const writer = await open(board.id);
-    if (writer.state !== 'ready') {
-      check(writer.code === 'no-webgpu', `the board did not open: ${JSON.stringify(writer)}`);
-      console.log('     (skipped: no WebGPU in this browser)');
-      return;
-    }
-    await until('the palette', async () => {
-      const tools = String(await ask(`return m.tools_available();`)).split(' ');
-      return tools.includes('table') && tools.includes('chart');
-    });
-    // At 50%, so the two land apart on bare board.
-    await ask(`m.zoom_by(0.5); return true;`);
-    const place = async (tool, x, y) => {
-      await onCanvas(x, y);
-      check(await ask(`return m.set_tool(${JSON.stringify(tool)});`), `the ${tool} tool would not arm`);
-      const before = (await edits()).items;
-      await click(x, y);
-      await until(`the ${tool}, placed and selected`, async () => {
-        const now = await edits();
-        return now.items === before + 1 && now.selected === 1;
-      });
-    };
-    const edit = async (op) => {
-      const said = await ask(`return m.velm_widget_edit(${JSON.stringify(JSON.stringify(op))});`);
-      check(said === '', `${op.op}: ${said}`);
-    };
-    await place('table', 380, 320);
-    await edit({ op: 'cell_text', row: 1, col: 0, text: arabic });
-    await place('chart', 900, 320);
-    for (const [index, name] of japanese.entries()) await edit({ op: 'category_name', index, name });
-    // Off both, until nothing is selected; then every edit on the server.
-    await onCanvas(640, 690);
-    await until('nothing selected', async () => {
-      if ((await edits()).selected === 0) return true;
-      await click(640, 690);
-      return false;
-    }, { every: 300 });
-    await until('every edit on the server', async () => (await run(page, `return velmReports.push();`)) === 'clean', { timeout: 20000 });
-
-    // Opened again far from both (`zoom`/`cx`/`cy` set the first frame's camera, and skip the
-    // start view): this load never has either on screen, so only an export can lay them out.
-    const reader = await open(board.id, '&zoom=1&cx=-60000&cy=-60000');
-    check(reader.state === 'ready', `the board did not open again: ${JSON.stringify(reader)}`);
-    await until('both on the board', async () => (await edits()).items === 2, { timeout: 20000 });
+  /** A tab of the board far from everything on it, which asks for no face until an export does. */
+  const FAR = '&zoom=1&cx=-60000&cy=-60000';
+  const openFar = async (id) => {
+    const reader = await open(id, FAR);
+    check(reader.state === 'ready', `the board did not open: ${JSON.stringify(reader)}`);
+    await until('everything on the board', async () => (await edits()).items === 7, { timeout: 20000 });
     const [, cx, cy] = String(await run(page, `return velmReports.camera();`)).split(' ').map(Number);
     check(Math.abs(cx + 60000) < 1 && Math.abs(cy + 60000) < 1, `the camera is not where the address put it: ${cx}, ${cy}`);
     await until('the font loop', async () => {
@@ -1890,44 +1912,99 @@ async function exportRun(cdp) {
       return r.mounted === true && r.live === true && r.off === false;
     }, { timeout: 15000 });
     // Several of the loop's ticks, for anything on screen to have asked.
-    await sleep(1500);
+    await sleep(1200);
     const quiet = await fonts();
     check(quiet.asked === 0 && quiet.queued === 0 && quiet.out === 0 && quiet.loaded.length === 0,
       `the page asked for faces with nothing on screen: ${JSON.stringify(quiet)}`);
+  };
 
-    // The first export lays both out with Inter alone: their words measure with NO GLYPHs,
-    // which is what it must ask for, and what makes this board a test of anything.
+  const arabic = 'مرحبا بالعالم';
+  const thai = 'สวัสดีครับ';
+  // Kana: Japanese whatever the locale (Han alone may be read as Chinese).
+  const japanese = ['とうきょう', 'おおさか', 'きょうと', 'なごや'];
+  const stickies = [`${arabic} 🍎🎉`, `東京へようこそ ${thai} 🚀`];
+  let board = null;
+
+  await step('export: a fresh board — Arabic, Japanese, Thai and emoji in a table, a chart, a mind map, a kanban board and two stickies on a frame — written by one tab', async () => {
+    const route = await fetch(`${velmd.base}api/v1/fonts?chars=${encodeURIComponent('م')}`, { headers: { authorization: `Bearer ${velmd.token}` } });
+    check(route.status === 200, `velmd's font list answered ${route.status}: build velmd again (crates/velmd/src/fonts.rs)`);
+    // The frame and its stickies through velmd's Miro import: a sticky filed on a frame, which
+    // a PDF needs, with no drag. Auto-fitted, so an SVG's sizes depend on the faces.
+    const html = miroClipboard('-1234567890123456789', [
+      miroWidget('frame', 0, { _position: { offsetPx: { x: 0, y: 0 }, schema: 'canvasOffsetPx' }, width: 900, height: 600, text: 'Plan' }),
+      miroSticky(1, 60, 60, stickies[0], 0),
+      miroSticky(2, 400, 60, stickies[1], 0),
+    ]);
+    const made = await api('POST', `/api/v1/import?title=${encodeURIComponent('Export scripts')}`, html, 'text/html; charset=utf-8');
+    check(made && made.id && made.items === 3, `the import made ${JSON.stringify(made)}`);
+
+    // One page load writes the widgets, far from the frame. It draws them too, and asks for
+    // their faces; every later load is a new module with Inter alone, as a tab that never
+    // showed them is.
+    const writer = await open(made.id, '&zoom=0.5&cx=3000&cy=400');
+    if (writer.state !== 'ready') {
+      check(writer.code === 'no-webgpu', `the board did not open: ${JSON.stringify(writer)}`);
+      console.log('     (skipped: no WebGPU in this browser)');
+      return;
+    }
+    await until('the palette', async () => {
+      const tools = String(await ask(`return m.tools_available();`)).split(' ');
+      return ['table', 'chart', 'mindmap', 'kanban'].every((tool) => tools.includes(tool));
+    });
+    const table = await place('table', 300, 220);
+    await edit(table, { op: 'cell_text', row: 1, col: 0, text: arabic });
+    await edit(table, { op: 'cell_text', row: 1, col: 1, text: thai });
+    await edit(table, { op: 'cell_text', row: 2, col: 0, text: `${japanese[0]} 🍣` });
+    const chart = await place('chart', 980, 220);
+    for (const [index, name] of japanese.entries()) await edit(chart, { op: 'category_name', index, name });
+    const map = await place('mindmap', 300, 600);
+    const root = map.nodes.find((node) => node.depth === 0);
+    const branch = map.nodes.find((node) => node.depth === 1);
+    check(root && branch, `the mind map has no root or branch: ${JSON.stringify(map.nodes)}`);
+    await edit(map, { op: 'rename_node', node: root.id, text: `แผนงาน 🚀` });
+    await edit(map, { op: 'rename_node', node: branch.id, text: `${japanese[1]}の計画` });
+    const kanban = await place('kanban', 980, 600);
+    const [lane] = kanban.columns;
+    check(lane && lane.cards.length > 0, `the kanban board has no card: ${JSON.stringify(kanban.columns)}`);
+    await edit(kanban, { op: 'rename_column', column: lane.id, title: 'قيد التنفيذ' });
+    await edit(kanban, { op: 'rename_card', card: lane.cards[0].id, label: `🍎 ${japanese[2]} ส้ม` });
+    // Off them all, until nothing is selected; then every edit on the server.
+    await onCanvas(640, 760);
+    await until('nothing selected', async () => {
+      if ((await edits()).selected === 0) return true;
+      await click(640, 760);
+      return false;
+    }, { every: 300 });
+    await until('every edit on the server', async () => (await run(page, `return velmReports.push();`)) === 'clean', { timeout: 20000 });
+    board = made;
+  });
+
+  await step('export: the FIRST PNG of a tab that never showed the words fetches every face first: no NO GLYPH in any tile, and the pixels of a second export', async () => {
+    if (!board) return;
+    await openFar(board.id);
     const first = await exportPng('export-fonts-first');
-    console.log(`     first export: ${JSON.stringify(first.sum)}`);
-    check(first.sum.table.labels > 0 && first.sum.chart.labels > 0, `the export laid out no table or chart words: ${JSON.stringify(first.sum)}`);
-    check(first.sum.table.missing > 0 && first.sum.chart.missing > 0, `the faces were here before the export: ${JSON.stringify(first.sum)}`);
+    console.log(`     first export: ${JSON.stringify(first.sum)}; words: ${JSON.stringify(first.glyphs)}`);
+    check(first.glyphs && first.glyphs.checked === true, `this build's export does not look at its words first: ${JSON.stringify(first.glyphs)}`);
+    check(first.glyphs.waited === true, `the export did not wait for any face: ${JSON.stringify(first.glyphs)}`);
+    for (const kind of ['table', 'chart', 'mindmap', 'kanban']) {
+      check(first.sum[kind].labels > 0, `the export laid out no ${kind} words: ${JSON.stringify(first.sum)}`);
+      check(first.sum[kind].missing === 0, `the first export's ${kind} measured a NO GLYPH: ${JSON.stringify(first.sum)}`);
+    }
+    check(first.sum.blocks > 0 && first.sum.missing === 0, `a block the first export drew holds a NO GLYPH: ${JSON.stringify(first.sum)}`);
+    check(first.glyphs.boxes === '', `the export says these would be boxes: ${JSON.stringify(first.glyphs)}`);
 
-    // Its requests, taken by the font loop: a face for the Arabic, which the table draws, and
-    // one for the Japanese, which nothing draws and only the chart's measurement asks for.
+    // Every script's face, fetched by the export alone: nothing was ever on screen here.
     const facesFor = async (chars) =>
       new Set((await api('GET', `/api/v1/fonts?chars=${encodeURIComponent(chars)}`)).faces.map((face) => face.id));
-    const forArabic = await facesFor('مرحبا');
-    const forJapanese = await facesFor(japanese.join(''));
-    check(forArabic.size > 0 && forJapanese.size > 0, `velmd lists no face for Arabic (${forArabic.size}) or Japanese (${forJapanese.size}) here`);
-    let last = null;
-    const fetched = await until('the faces the export asked for, loaded', async () => {
-      const r = await fonts();
-      last = r;
-      const ids = r.loaded.map((face) => face.id);
-      return r.out === 0 && r.queued === 0 && ids.some((id) => forArabic.has(id)) && ids.some((id) => forJapanese.has(id)) ? r : false;
-    }, { timeout: 60000 }).catch((error) => {
-      const families = last ? last.loaded.map((face) => face.family) : [];
-      throw new Error(`${error.message}; loaded ${JSON.stringify(families)} after ${last ? last.asked : '?'} list requests`);
-    });
-    console.log(`     fetched: ${fetched.loaded.map((face) => face.family).join(', ')}; ${fetched.asked} list request${fetched.asked === 1 ? '' : 's'}`);
-    check(new Set(fetched.loaded.map((face) => face.id)).size === fetched.loaded.length, 'a face was fetched twice');
+    const loaded = new Set((await fonts()).loaded.map((face) => face.id));
+    for (const [script, chars] of [['Arabic', arabic], ['Japanese', japanese.join('')], ['Thai', thai], ['emoji', '🍎']]) {
+      const ids = await facesFor(chars);
+      check(ids.size > 0, `velmd lists no face for ${script} here`);
+      check([...ids].some((id) => loaded.has(id)), `no ${script} face was fetched by the export: ${JSON.stringify((await fonts()).loaded)}`);
+    }
 
-    // The next export measures and draws every word with its face.
     const second = await exportPng('export-fonts-second');
     console.log(`     second export: ${JSON.stringify(second.sum)}`);
-    check(second.sum.table.labels > 0 && second.sum.chart.labels > 0, `the export laid out no table or chart words: ${JSON.stringify(second.sum)}`);
-    check(second.sum.table.missing === 0 && second.sum.chart.missing === 0, `a widget's words still miss a glyph in the export: ${JSON.stringify(second.sum)}`);
-    check(second.sum.blocks > 0 && second.sum.missing === 0, `a block the export drew misses a glyph: ${JSON.stringify(second.sum)}`);
     const [one, two] = [first.picture, second.picture];
     check(one.width === two.width && one.height === two.height, `the two pictures differ in size: ${one.width}×${one.height}, ${two.width}×${two.height}`);
     let changed = 0;
@@ -1938,7 +2015,96 @@ async function exportRun(cdp) {
       }
     }
     console.log(`     ${two.width}×${two.height}; ${changed} pixels changed from the first export`);
-    check(changed >= 30, `the second export draws what the first did (${changed} pixels changed)`);
+    check(changed === 0, `the first export is not the picture a tab with every face draws (${changed} pixels changed)`);
+  });
+
+  await step('export: the first SVG and the first PDF of a fresh tab are byte for byte those of a tab that showed every word, and the PDF draws no box', async () => {
+    if (!board) return;
+    await openFar(board.id);
+    const svgFirst = await exportVector('svg');
+    check(svgFirst.glyphs && svgFirst.glyphs.checked === true && svgFirst.glyphs.boxes === '', `the SVG's words: ${JSON.stringify(svgFirst.glyphs)}`);
+    await openFar(board.id);
+    const pdfFirst = await exportVector('pdf');
+    check(pdfFirst.glyphs && pdfFirst.glyphs.checked === true && pdfFirst.glyphs.boxes === '', `the PDF's words: ${JSON.stringify(pdfFirst.glyphs)}`);
+    check(pdfFirst.report && pdfFirst.report.lines > 0, `the PDF drew no line itself: ${JSON.stringify(pdfFirst.report)}`);
+    check(pdfFirst.report.boxes === 0, `the PDF's own lines hold NO GLYPHs: ${JSON.stringify(pdfFirst.report)}`);
+    const text = pdfFirst.bytes.toString('latin1');
+    check((text.match(/\/Subtype \/Image/g) || []).length >= pdfFirst.report.lines, 'a pictured line is not in the file');
+    const shown = [...text.matchAll(/\(([^()]{0,400})\) Tj/g)].map((match) => match[1]);
+    check(!shown.some((words) => words.includes('?')), `the PDF writes a ? for a character: ${JSON.stringify(shown)}`);
+
+    // The truth: the frame on screen, every face its words need fetched by the canvas itself.
+    const truth = await open(board.id, '&zoom=0.5&cx=450&cy=300');
+    check(truth.state === 'ready', `the board did not open: ${JSON.stringify(truth)}`);
+    await until('the stickies drawn with every face', async () => {
+      const r = await fonts();
+      const drawn = typeof r.board === 'string' && r.board.startsWith('{') ? JSON.parse(r.board) : null;
+      return r.out === 0 && r.queued === 0 && r.loaded.length > 0 && drawn && drawn.blocks >= 2 && drawn.missing === 0;
+    }, { timeout: 60000 });
+    const svgTruth = await exportVector('svg');
+    const pdfTruth = await exportVector('pdf');
+    check(svgTruth.glyphs.boxes === '' && pdfTruth.glyphs.boxes === '', 'the tab that showed the words has boxes');
+    const firstDiff = (a, b) => {
+      for (let at = 0; at < Math.max(a.length, b.length); at += 1) if (a[at] !== b[at]) return at;
+      return -1;
+    };
+    const svgAt = firstDiff(svgFirst.bytes, svgTruth.bytes);
+    check(svgAt === -1, `the first SVG is not the one a tab with the faces writes; first difference at byte ${svgAt}: `
+      + `${JSON.stringify(svgFirst.bytes.toString('utf8', Math.max(0, svgAt - 60), svgAt + 60))} vs ${JSON.stringify(svgTruth.bytes.toString('utf8', Math.max(0, svgAt - 60), svgAt + 60))}`);
+    const pdfAt = firstDiff(pdfFirst.bytes, pdfTruth.bytes);
+    check(pdfAt === -1, `the first PDF is not the one a tab with the faces writes; first difference at byte ${pdfAt} of ${pdfFirst.bytes.length}/${pdfTruth.bytes.length}`);
+    console.log(`     SVG ${svgFirst.bytes.length} bytes, PDF ${pdfFirst.bytes.length} bytes with ${pdfFirst.report.lines} line(s) drawn as pictures`);
+  });
+
+  await step('export: with every font request failing, as offline, the PNG is written and the toast names the boxed characters and why, in the error tone', async () => {
+    if (!board) return;
+    // Every request for a face fails as one made offline does.
+    const failed = [];
+    const listener = (message) => {
+      if (message.sessionId !== page.sessionId || message.method !== 'Fetch.requestPaused') return;
+      failed.push(message.params.request.url);
+      page.cdp.send('Fetch.failRequest', { requestId: message.params.requestId, errorReason: 'InternetDisconnected' }, page.sessionId)
+        .catch(() => {});
+    };
+    page.cdp.listeners.add(listener);
+    await page.cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/v1/fonts*', requestStage: 'Request' }] }, page.sessionId);
+    try {
+      await openFar(board.id);
+      await run(page, `
+        window.__save = { names: [] };
+        window.addEventListener('velm:save-file', (event) => {
+          window.__save.names.push(event.detail.name);
+          event.preventDefault();
+          event.detail.saving = Promise.resolve(true);
+        });
+        const node = document.querySelector('.velm-state-toast');
+        if (node) node.hidden = true;
+        window.velmExport.open({ scope: 'board' });
+        return true;`);
+      await until('the export dialog', () => run(page, `return Boolean(document.querySelector('dialog.velm-io-dialog[open] input[type=radio][value=png]'));`));
+      await run(page, `const dialog = document.querySelector('dialog.velm-io-dialog[open]');
+        dialog.querySelector('input[type=radio][value=png]').click();
+        dialog.querySelector('.velm-io-btn[data-kind=primary]').click();
+        return true;`);
+      const waiting = await until('the dialog to say it is fetching fonts', () => run(page, `
+        const words = document.querySelector('dialog.velm-io-dialog[open] .velm-io-progress .velm-io-meta');
+        return words && /Fetching fonts/.test(words.textContent) ? words.textContent : false;`), { every: 50 });
+      console.log(`     the dialog: ${JSON.stringify(waiting)}`);
+      await until('the dialog to close', () => run(page, `return !document.querySelector('dialog.velm-io-dialog[open]');`), { timeout: 60000 });
+      const toast = await until('the toast', () => run(page, `const node = document.querySelector('.velm-state-toast');
+        return node && !node.hidden && node.dataset.tone ? { text: node.textContent, tone: node.dataset.tone } : false;`), { timeout: 20000 });
+      console.log(`     the toast (${toast.tone}): ${toast.text}`);
+      const names = await run(page, `return window.__save.names;`);
+      check(names.length === 1 && /\.png$/.test(names[0]), `the PNG was not handed to be saved: ${JSON.stringify(names)}`);
+      check(toast.tone === 'error', `not said as a failure: ${JSON.stringify(toast)}`);
+      check(toast.text.startsWith(`Exported ${names[0]}.`), `the file's own sentence is missing: ${toast.text}`);
+      check(/show as empty boxes, because their fonts could not be fetched from the Velm server: /.test(toast.text), `the reason is not said: ${toast.text}`);
+      check(/[؀-ۿ]/.test(toast.text), `the Arabic is not named: ${toast.text}`);
+      check(failed.some((url) => url.includes('/api/v1/fonts?')), `no font request was made: ${JSON.stringify(failed)}`);
+    } finally {
+      page.cdp.listeners.delete(listener);
+      await page.cdp.send('Fetch.disable', {}, page.sessionId);
+    }
   });
 
   await stopVelmd(velmd.child);

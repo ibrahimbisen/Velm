@@ -21,6 +21,16 @@
 //   CSV    `vellum_io::sheet`, the desktop's rows byte for byte.
 //   .velm  `Board::to_bytes`, the desktop's backup.
 //
+// Words before any of it (QA-12, `prepareGlyphs`): a tab's engine holds Inter only, and the
+// machine's faces for every other script and for emoji come from velmd as the board's words
+// ask for them (`fonts.js`). The screen heals on the next frame; a file is written once, so the
+// first PNG of words not yet on screen drew NO GLYPH boxes. A PNG, PDF or SVG now first asks for
+// every face its words need — off-screen widgets, chart categories, mind maps, kanban cards and
+// table cells included (`velm_export_glyphs`) — and waits for them (`fonts.js` `settle`, at most
+// `FONT_WAIT_MS`). Characters that would still be boxes are named in the toast, with why, in the
+// error tone. A PDF line its writer cannot set (Arabic, CJK, Thai, emoji: no font it embeds has
+// them, and it neither shapes nor reorders) is drawn as a picture by the tab's own engine.
+//
 // Also here, because the three VG modules ship as one set: the small kit of dialog parts,
 // buttons and messages that `history.js` and `import.js` build with (`velm-io-*` classes). It is
 // one stylesheet, so VH restyles all three surfaces in one place.
@@ -732,6 +742,40 @@ export function failedSentence(name, error) {
 /** The sentence a PDF of a scope without frames is refused with — the desktop's, as a sentence. */
 export const PDF_NEEDS_FRAMES = 'A PDF is one page per frame, and there are no frames here. Add a frame, or export a PNG or an SVG.';
 
+/** How many of the characters a font note names before it says "and N more". */
+const NAMED_CHARACTERS = 12;
+
+/** Why characters had no face, as the end of a sentence ("… because …"); `one` for a single one. */
+const FONT_REASONS = Object.freeze({
+  none: (one) => `no font on this computer has ${one ? 'it' : 'them'}`,
+  failed: (one) => `${one ? 'its font' : 'their fonts'} could not be fetched from the Velm server`,
+  timeout: (one) => `${one ? 'its font' : 'their fonts'} took too long to arrive`,
+  missing: () => 'this Velm server does not hand out fonts',
+  refused: () => 'this Velm server refused to hand out fonts',
+  stopped: () => 'the board stopped loading fonts',
+  'no-loop': () => 'this page cannot load fonts',
+});
+
+/**
+ * The sentence for characters a file was written without a face for (QA-12), or `''` for none:
+ * which, how many and why. A PNG and a PDF drew them as empty boxes; an SVG keeps the characters
+ * (whoever opens it draws them) but its lines were broken and fitted around boxes.
+ */
+export function fontNote(glyphs, format, name = '') {
+  const chars = Array.from(String((glyphs && glyphs.boxes) || ''));
+  if (chars.length === 0) return '';
+  const why = (FONT_REASONS[glyphs.reason] || FONT_REASONS.none)(chars.length === 1);
+  const shown = chars.slice(0, NAMED_CHARACTERS).join(' ');
+  const more = chars.length > NAMED_CHARACTERS ? ` and ${chars.length - NAMED_CHARACTERS} more` : '';
+  const count = chars.length === 1 ? '1 character' : `${chars.length} characters`;
+  const where = name ? ` in ${name}` : '';
+  if (format === 'svg') {
+    return `${count}${where} had no font while the lines were laid out, because ${why}, so lines with them may break or fit differently: ${shown}${more}.`;
+  }
+  const show = chars.length === 1 ? 'shows as an empty box' : 'show as empty boxes';
+  return `${count}${where} ${show}, because ${why}: ${shown}${more}.`;
+}
+
 // ─────────────────────────────────────────────────────────────────────── pictures
 
 /** Decode a picture file at `target(natural)` and read its straight RGBA back. */
@@ -843,12 +887,81 @@ const call = (mod, name, ...args) => {
   }
 };
 
+/** How long an export waits for the machine's fonts before it writes without them (QA-12). */
+export const FONT_WAIT_MS = 30000;
+
 /**
- * A PNG: planned, drawn a tile at a time, stitched a band of rows at a time and encoded.
- * Answers `{ blob, plan, missing }`. `deps`: `{ win, loadPicture, onProgress, signal }`.
+ * Before anything is drawn (QA-12): asks for every face the export's words need, waits for the
+ * font loop to have them, and answers what would still be a NO GLYPH box.
+ *
+ * `velm_export_glyphs` walks the export's whole scope as the writer will — for a PNG every
+ * widget measured afresh (table cells, mind-map nodes, kanban cards, chart categories), every
+ * card block and every item's words, off screen or not — and asks; `fonts.settle` (`fonts.js`)
+ * waits, at most `timeout`; a second look, which asks nothing, names the characters no face
+ * here maps. A face whose file changed since velmd listed it is asked for once more.
+ *
+ * Answers `{ boxes, reason, waited }`: `boxes` the characters, `''` for none; `reason` why
+ * (`fontNote`'s keys), `null` with no boxes; `waited` whether it waited for faces. A build with
+ * no `velm_export_glyphs` (an older bundle, a test's stand-in) answers `{ boxes: '', reason: null,
+ * waited: false, checked: false }`. `deps`: `{ win, fonts, signal, onProgress, timeout }`, where
+ * `fonts` is the font loop (`mountFonts`'s answer), `win.velmFonts` when not given.
+ */
+export async function prepareGlyphs(mod, { scope = 'board', format = 'png' } = {}, deps = {}) {
+  const { win = globalThis, signal = null, onProgress = () => {}, timeout = FONT_WAIT_MS } = deps;
+  const fonts = deps.fonts || win.velmFonts || null;
+  if (!mod || typeof mod.velm_export_glyphs !== 'function') {
+    return { boxes: '', reason: null, waited: false, checked: false };
+  }
+  const look = async (ask) => {
+    if (signal && signal.aborted) throw abortError();
+    const answer = await untilFree(win, () => call(mod, 'velm_export_glyphs', JSON.stringify({ scope, format, ask })));
+    if (!answer.ok) throw new Error(answer.error || 'The export could not look at its words.');
+    return answer;
+  };
+  const asked = await look(true);
+  let settled = null;
+  if (asked.wanted) {
+    if (fonts && typeof fonts.settle === 'function') {
+      const started = Date.now();
+      const wait = async (limit) => {
+        onProgress({ phase: 'fonts', done: 0, total: 0 });
+        return fonts.settle({
+          timeout: limit,
+          signal,
+          onProgress: ({ loaded, pending }) => onProgress({ phase: 'fonts', done: loaded, total: loaded + pending }),
+        });
+      };
+      settled = await wait(timeout);
+      if (settled.reason === 'failed' && settled.failures.some((failure) => failure.why === 'changed')) {
+        const again = await look(true);
+        const left = Math.max(0, timeout - (Date.now() - started));
+        if (again.asked && left > 0) settled = await wait(left);
+      }
+    } else {
+      settled = { ok: false, reason: 'no-loop' };
+    }
+  }
+  const checked = await look(false);
+  const boxes = String(checked.boxes || '');
+  let reason = null;
+  if (boxes) {
+    if (!settled || settled.ok) reason = 'none';
+    else if (settled.reason === 'off') reason = settled.off === 'refused' ? 'refused' : 'missing';
+    else reason = settled.reason;
+  }
+  return { boxes, reason, waited: settled !== null, checked: true };
+}
+
+/**
+ * A PNG: its words' faces waited for (`prepareGlyphs`), then planned, drawn a tile at a time,
+ * stitched a band of rows at a time and encoded. Answers `{ blob, plan, missing, glyphs }`.
+ * `deps`: `{ win, loadPicture, onProgress, signal, fonts, fontTimeout }`.
  */
 export async function exportPng(mod, { scope = 'board', scale = 1, background = 'board' } = {}, deps = {}) {
   const { win = globalThis, loadPicture = async () => null, onProgress = () => {}, signal = null } = deps;
+  const glyphs = await prepareGlyphs(mod, { scope, format: 'png' }, {
+    win, fonts: deps.fonts, signal, onProgress, timeout: deps.fontTimeout,
+  });
   const plan = await untilFree(win, () => call(mod, 'velm_raster_plan', JSON.stringify({ scope, scale, background })));
   if (!plan.ok) throw new Error(plan.error || 'The picture could not be planned.');
   const { width, height, columns, rows } = plan;
@@ -900,7 +1013,7 @@ export async function exportPng(mod, { scope = 'board', scale = 1, background = 
     }
     onProgress({ phase: 'encoding', done: total, total });
     const blob = await png.finish();
-    return { blob, plan, missing: missing.size };
+    return { blob, plan, missing: missing.size, glyphs };
   } catch (error) {
     png.abort();
     throw error;
@@ -914,14 +1027,19 @@ export async function exportPng(mod, { scope = 'board', scale = 1, background = 
 }
 
 /**
- * An SVG or a PDF: the pictures in scope fetched and handed in, then the file written.
- * Answers `{ blob, info, missing }`. `deps`: `{ win, getBlob, decodePixels, onProgress, signal }`.
+ * An SVG or a PDF: the pictures in scope fetched and handed in, its words' faces waited for
+ * (`prepareGlyphs`), then the file written. Answers `{ blob, info, missing, glyphs }`.
+ * `deps`: `{ win, getBlob, decodePixels, onProgress, signal, fonts: loop, fontTimeout }` — the
+ * `fonts` option is the PDF's embedded Inter; `deps.fonts` the font loop.
  */
 export async function exportVector(mod, { format, scope = 'board', background = 'none', fonts = false } = {}, deps = {}) {
   const { win = globalThis, getBlob = async () => null, decodePixels = async () => null, onProgress = () => {}, signal = null } = deps;
   const info = await untilFree(win, () => call(mod, 'velm_export_info', scope));
   if (!info.ok) throw new Error(info.error || 'The export could not start.');
   if (format === 'pdf' && !(info.frames > 0)) throw new Error(PDF_NEEDS_FRAMES);
+  const glyphs = await prepareGlyphs(mod, { scope, format }, {
+    win, fonts: deps.fonts, signal, onProgress, timeout: deps.fontTimeout,
+  });
   const hashes = Array.isArray(info.pictures) ? info.pictures.filter((hash) => typeof hash === 'string') : [];
   let missing = 0;
   let done = 0;
@@ -954,7 +1072,7 @@ export async function exportVector(mod, { format, scope = 'board', background = 
     onProgress({ phase: 'writing', done: hashes.length, total: hashes.length });
     const options = JSON.stringify({ format, scope, background, fonts: Boolean(fonts) });
     const bytes = await writeFile(mod, win, options);
-    return { blob: new Blob([bytes], { type: formatOf(format).media }), info, missing };
+    return { blob: new Blob([bytes], { type: formatOf(format).media }), info, missing, glyphs };
   } finally {
     try {
       mod.velm_export_clear();
@@ -1237,6 +1355,8 @@ async function openExportDialog(mod, ctx, request = {}) {
         progress.set(total ? (done / total) * 0.8 : 0.8, `Fetching pictures: ${done} of ${total}`);
       } else if (phase === 'writing') {
         progress.set(0.9, format === 'pdf' ? 'Writing the PDF…' : 'Writing the SVG…');
+      } else if (phase === 'fonts') {
+        progress.set(total ? done / total : 0, total ? `Fetching fonts: ${done} of ${total}` : 'Fetching fonts…');
       }
     };
     try {
@@ -1246,13 +1366,14 @@ async function openExportDialog(mod, ctx, request = {}) {
           win, doc, blobBase: ctx.blobBase, blobSuffix: ctx.blobSuffix, signal: controller.signal,
         });
         result = await exportPng(mod, { scope: state.scope, scale: state.scale, background: state.pngGround },
-          { win, loadPicture, onProgress, signal: controller.signal });
+          { win, loadPicture, onProgress, signal: controller.signal, fonts: ctx.fonts });
       } else if (format === 'svg' || format === 'pdf') {
         const fonts = state.fonts === null ? info.wide_text === true : state.fonts;
         result = await exportVector(mod, { format, scope: state.scope, background: state.vectorGround, fonts }, {
           win,
           onProgress,
           signal: controller.signal,
+          fonts: ctx.fonts,
           getBlob: (hash) => (ctx.blobBase
             ? fetchBlob(win, blobUrl(ctx.blobBase, hash, ctx.blobSuffix), controller.signal) : Promise.resolve(null)),
           decodePixels: (blob) => decodeAt(win, doc, blob,
@@ -1268,10 +1389,15 @@ async function openExportDialog(mod, ctx, request = {}) {
       // After the dialog has gone: a host's save panel is the next thing on screen, and the
       // sentence waits for its answer.
       const missing = result.missing || 0;
+      // Characters written without a face (QA-12): said whenever the file reached the person,
+      // in the error tone — a file with boxes in it is not a file that came out right.
+      const glyphNote = fontNote(result.glyphs, format, name);
       void saveFile({ win, doc, blob: result.blob, name }).then(
         (outcome) => {
           const words = outcomeSentence(outcome, format, name, missing);
-          if (words) say(doc, words);
+          if (glyphNote && (outcome === 'saved' || outcome === 'handed')) {
+            say(doc, words ? `${words} ${glyphNote}` : glyphNote, 'error');
+          } else if (words) say(doc, words);
         },
         (error) => say(doc, failedSentence(name, error), 'error'),
       );
@@ -1296,10 +1422,11 @@ async function openExportDialog(mod, ctx, request = {}) {
  * Mount export on a board page: the Board menu's *Export…* row, and `window.velmExport.open()`
  * for any other surface (the canvas's right-click menu asks with `{ scope: 'selection' }`).
  *
- * `mountArgs` is the viewer's: `{ canvas, boardId, token, blobBase, blobSuffix }`. Answers
- * `{ open, unmount }`, or `null` when this build of the board cannot export.
+ * `mountArgs` is the viewer's: `{ canvas, boardId, token, blobBase, blobSuffix, fonts }`, `fonts`
+ * the font loop (`mountFonts`'s answer). Answers `{ open, unmount }`, or `null` when this build of
+ * the board cannot export.
  */
-export function mountExport(mod, { canvas, blobBase = null, blobSuffix = '', document: docOption } = {}) {
+export function mountExport(mod, { canvas, blobBase = null, blobSuffix = '', document: docOption, fonts = null } = {}) {
   const doc = docOption || (canvas && canvas.ownerDocument) || globalThis.document;
   if (!mod || !doc) return null;
   const win = doc.defaultView || globalThis;
@@ -1308,7 +1435,10 @@ export function mountExport(mod, { canvas, blobBase = null, blobSuffix = '', doc
     return null;
   }
   ensureIoStyle(doc);
-  const ctx = { doc, win, blobBase, blobSuffix, dialog: null };
+  // `fonts`: the font loop (`fonts.js`), which an export waits on for its words' faces (QA-12).
+  // Without it, `prepareGlyphs` looks for `window.velmFonts` at the export, and without either
+  // an export that needed a face says so.
+  const ctx = { doc, win, blobBase, blobSuffix, dialog: null, fonts };
   const open = (request = {}) => {
     if (ctx.dialog) return;
     openExportDialog(mod, ctx, request || {}).catch((error) => say(doc, errorText(error), 'error'));
