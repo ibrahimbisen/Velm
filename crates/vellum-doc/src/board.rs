@@ -27,14 +27,15 @@
 
 use crate::error::{DocError, Result};
 use crate::geometry::{Align, Color, Crop, Placement, Point};
+use crate::identity::{self, Identity};
 use crate::item::{
     ArrowKind, CardMode, ConnectorCaption, ConnectorEnd, Dash, Item, ItemId, ItemKind, NewItem,
     Routing, Style, ZIndex,
 };
 use crate::text::{self, StyledText};
 use loro::{
-    CommitOptions, Container, ExportMode, LoroDoc, LoroError, LoroMap, LoroResult, LoroText,
-    LoroTree, LoroTreeError, LoroValue, TreeParentId, UndoManager, ValueOrContainer,
+    CommitOptions, Container, ExportMode, InnerUndoManager, LoroDoc, LoroError, LoroMap,
+    LoroResult, LoroText, LoroTree, LoroTreeError, LoroValue, TreeID, ValueOrContainer,
     VersionVector,
 };
 
@@ -310,6 +311,16 @@ const FRACTIONAL_INDEX_JITTER: u8 = 0;
 /// split out at all.
 const SCAFFOLD_ORIGIN: &str = "vellum-scaffold";
 
+/// Origin of the commit that stamps a re-created node with the id it replaced — not an edit
+/// of the user's either, so it shares the scaffold prefix and stays out of the undo stack.
+/// See [`crate::identity`].
+const IDENTITY_ORIGIN: &str = "vellum-scaffold:identity";
+
+/// How many undo steps a board keeps. `loro::UndoManager::new` sets the same number; it is
+/// written out because the board builds Loro's inner manager, which has no limit of its own,
+/// to reach the hooks [`crate::identity`] needs.
+const MAX_UNDO_STEPS: usize = 100;
+
 /// A point in the document's history, used to export only what changed since a
 /// previous save.
 ///
@@ -337,7 +348,9 @@ pub struct Board {
     doc: LoroDoc,
     items: LoroTree,
     meta: LoroMap,
-    undo: UndoManager,
+    undo: InnerUndoManager,
+    /// Which tree node holds which item id. See [`crate::identity`].
+    identity: Identity,
 }
 
 impl Board {
@@ -349,7 +362,13 @@ impl Board {
         meta.insert(key::TITLE, "").expect("fresh document accepts writes");
         doc.commit();
         // Built after the initial write so the empty board is not itself undoable.
-        Self { undo: new_undo_manager(&doc), doc, items, meta }
+        Self::assemble(doc, items, meta)
+    }
+
+    fn assemble(doc: LoroDoc, items: LoroTree, meta: LoroMap) -> Self {
+        let identity = Identity::attach(&doc, &items);
+        let undo = new_undo_manager(&doc, &identity);
+        Self { doc, items, meta, undo, identity }
     }
 
     /// Loads a board from the bytes produced by [`Board::to_bytes`].
@@ -381,7 +400,7 @@ impl Board {
             doc.commit();
         }
 
-        Ok(Self { undo: new_undo_manager(&doc), doc, items, meta })
+        Ok(Self::assemble(doc, items, meta))
     }
 
     /// Serialises the whole board, history included, as a Loro snapshot.
@@ -498,21 +517,40 @@ impl Board {
     /// Loro keeps deleted tree nodes addressable so that concurrent edits to a
     /// removed item can still be resolved, so this is *not* the same question as
     /// "has this id ever existed".
+    ///
+    /// An item keeps its id through an undo, a redo or a restore that brings it back, even
+    /// though Loro re-creates the node underneath: see [`crate::identity`].
     pub fn contains(&self, id: ItemId) -> bool {
-        matches!(self.items.is_node_deleted(&id.tree_id()), Ok(false))
+        self.alive(self.node(id))
     }
 
     pub fn item(&self, id: ItemId) -> Result<Item> {
-        if !self.contains(id) {
+        let (node, parent, plain) = {
+            let view = self.ids();
+            let node = view.node(id.tree_id());
+            (node, view.parent(node), view.is_plain())
+        };
+        if !self.alive(node) {
             return Err(DocError::NoSuchItem(id));
         }
-        let meta = self.items.get_meta(id.tree_id())?;
+        let meta = self.items.get_meta(node)?;
+        let mut kind = read_kind(&meta)?;
+        if !plain && let ItemKind::Connector { start, end, .. } = &mut kind {
+            // A binding written with a re-created node's own id — by an older build, which
+            // knew no better — still names this item.
+            let view = self.ids();
+            for end in [start, end] {
+                if let Some(target) = end.target.as_mut() {
+                    *target = ItemId::from_tree_id(view.canonical(target.tree_id()));
+                }
+            }
+        }
         Ok(Item {
             id,
-            parent: self.parent_of(id),
+            parent: parent.map(ItemId::from_tree_id),
             placement: read_placement(&meta),
             style: read_style(&meta),
-            kind: read_kind(&meta)?,
+            kind,
         })
     }
 
@@ -525,21 +563,26 @@ impl Board {
 
     /// Item ids in the same order as [`Board::items`], without decoding anything.
     pub fn item_ids(&self) -> Vec<ItemId> {
-        // Sized from the root's own children, which the next line fetches anyway, so the
-        // hint is free. It used to be `with_capacity(self.item_count())` — and `item_count`
-        // was a *second* full walk of the tree that allocated a struct per node, so every
-        // projection rebuild walked the whole document twice to size one `Vec`. Dropping
-        // the hint entirely was measured and was worse than either: on a board whose items
-        // are mostly top-level this is the exact answer, and it costs nothing.
-        let mut stack: Vec<ItemId> = self.children(None).into_iter().rev().collect();
-        let mut out = Vec::with_capacity(stack.len());
-        // Iterative rather than recursive: nesting depth comes from the file, and a
-        // deeply nested import must not be able to overflow the stack.
-        while let Some(id) = stack.pop() {
-            out.push(id);
-            stack.extend(self.children(Some(id)).into_iter().rev());
+        self.walk(None)
+    }
+
+    /// Every item under `root` (the whole board for `None`), paint order, `root` excluded.
+    ///
+    /// The tree is walked by node and each node named once on the way out, under one look
+    /// at the identity table rather than one per child.
+    fn walk(&self, root: Option<TreeID>) -> Vec<ItemId> {
+        let view = self.ids();
+        if view.is_plain() {
+            // Nothing on this board was ever re-created, so every node is its own item id.
+            drop(view);
+            return self.raw_walk(root).into_iter().map(ItemId::from_tree_id).collect();
         }
-        out
+        self.raw_walk(root).into_iter().map(|node| ItemId::from_tree_id(view.public(node))).collect()
+    }
+
+    /// A node's children as tree nodes, back to front.
+    fn raw_children(&self, parent: Option<TreeID>) -> Vec<TreeID> {
+        self.items.children(parent).unwrap_or_default()
     }
 
     /// Everything under `id`, at any depth, in the same order as [`Board::item_ids`].
@@ -556,35 +599,84 @@ impl Board {
     /// nesting depth comes from the file, so an import must not be able to overflow
     /// the stack.
     pub fn descendants(&self, id: ItemId) -> Vec<ItemId> {
-        let mut out = Vec::new();
-        let mut stack: Vec<ItemId> = self.children(Some(id)).into_iter().rev().collect();
-        while let Some(id) = stack.pop() {
-            out.push(id);
-            stack.extend(self.children(Some(id)).into_iter().rev());
-        }
-        out
+        let node = self.node(id);
+        self.walk(Some(node))
     }
 
     /// Direct children of `parent` (or top-level items when `None`), back to front.
     pub fn children(&self, parent: Option<ItemId>) -> Vec<ItemId> {
-        self.items
-            .children(parent.map(ItemId::tree_id))
-            .unwrap_or_default()
+        let view = self.ids();
+        let parent = parent.map(|id| view.node(id.tree_id()));
+        self.raw_children(parent)
             .into_iter()
-            .map(ItemId::from_tree_id)
+            .map(|node| ItemId::from_tree_id(view.public(node)))
             .collect()
     }
 
     pub fn parent_of(&self, id: ItemId) -> Option<ItemId> {
-        match self.items.parent(id.tree_id()) {
-            Some(TreeParentId::Node(parent)) => Some(ItemId::from_tree_id(parent)),
-            _ => None,
-        }
+        let view = self.ids();
+        view.parent(view.node(id.tree_id())).map(ItemId::from_tree_id)
     }
 
     /// The item's stacking key among its siblings. See [`ZIndex`].
     pub fn z_index(&self, id: ItemId) -> Option<ZIndex> {
-        self.items.fractional_index(id.tree_id()).map(ZIndex::new)
+        self.items.fractional_index(self.node(id)).map(ZIndex::new)
+    }
+
+    // ----- identity -------------------------------------------------------
+
+    /// The identity table, current. Never held across a call that takes it again: the lock
+    /// is not re-entrant.
+    fn ids(&self) -> identity::View<'_> {
+        self.identity.view(&self.items)
+    }
+
+    /// The tree node that holds item `id` now. See [`crate::identity`].
+    fn node(&self, id: ItemId) -> TreeID {
+        self.ids().node(id.tree_id())
+    }
+
+    fn alive(&self, node: TreeID) -> bool {
+        matches!(self.items.is_node_deleted(&node), Ok(false))
+    }
+
+    /// `node` and everything under it that does not carry its own id yet — items written
+    /// before [`identity::KEY`] existed. Read before a delete, for [`Board::remove`]'s probes.
+    fn unstamped_subtree(&self, node: TreeID) -> Vec<TreeID> {
+        let mut out = Vec::new();
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            if identity::stored(&self.items, node).is_none() {
+                out.push(node);
+            }
+            stack.extend(self.raw_children(Some(node)));
+        }
+        out
+    }
+
+    /// Stamps each node Loro re-created during the last undo or redo with the id it replaced,
+    /// so the item keeps its id from here on — across a save, on every other peer, and
+    /// through any number of further undos. Only items written before [`identity::KEY`]
+    /// existed ever reach this; see [`crate::identity`].
+    ///
+    /// Its own commit, excluded from the undo stack like [`Board::scaffold`]'s: stamping is
+    /// not an edit of the user's. An undo or redo is never inside a group, so the exclusion
+    /// cannot split one.
+    fn adopt_reborn(&mut self) -> Result<()> {
+        let reborn = self.identity.take_reborn();
+        let mut stamped = false;
+        for (was, now) in reborn {
+            if !self.alive(now) || identity::stored(&self.items, now).is_some() {
+                continue;
+            }
+            self.items.get_meta(now)?.insert(identity::KEY, was.to_string())?;
+            self.identity.note(now, was);
+            stamped = true;
+        }
+        if stamped {
+            self.doc.commit_with(CommitOptions::new().origin(IDENTITY_ORIGIN));
+        }
+        Ok(())
     }
 
     // ----- adding and removing --------------------------------------------
@@ -604,19 +696,26 @@ impl Board {
     }
 
     fn insert(&mut self, item: NewItem, index: Option<usize>) -> Result<ItemId> {
-        if let Some(parent) = item.parent
-            && !self.contains(parent)
-        {
-            return Err(DocError::NoSuchItem(parent));
-        }
+        let parent = match item.parent {
+            Some(parent) => {
+                let node = self.node(parent);
+                if !self.alive(node) {
+                    return Err(DocError::NoSuchItem(parent));
+                }
+                Some(node)
+            }
+            None => None,
+        };
 
-        let parent = item.parent.map(ItemId::tree_id);
         let node = match index {
             Some(index) => self.items.create_at(parent, index)?,
             None => self.items.create(parent)?,
         };
 
         let meta = self.items.get_meta(node)?;
+        // The id travels with the item, so a node Loro re-creates — redoing this creation,
+        // undoing a later delete, a restore — is still this item. See [`crate::identity`].
+        meta.insert(identity::KEY, node.to_string())?;
         write_placement(&meta, &item.placement)?;
         write_style(&meta, &item.style)?;
         write_kind(&meta, &item.kind)?;
@@ -632,12 +731,26 @@ impl Board {
     /// that wants the other behaviour asks for it —
     /// [`Board::connectors_bound_to`] finds them, [`Board::rebind_connectors`]
     /// changes them.
+    ///
+    /// **Undoing it brings the item back under the same id**, and everything inside it under
+    /// theirs, so the dangling bindings above bind again. An item written before items
+    /// carried their id ([`identity::KEY`]) is followed through the undo by a probe in this
+    /// step; see [`crate::identity`].
     pub fn remove(&mut self, id: ItemId) -> Result<()> {
-        if !self.contains(id) {
+        let node = self.node(id);
+        if !self.alive(node) {
             return Err(DocError::NoSuchItem(id));
         }
-        self.items.delete(id.tree_id())?;
+        let unstamped = self.unstamped_subtree(node);
+        self.items.delete(node)?;
         self.doc.commit();
+        if !unstamped.is_empty() {
+            // The step that holds this delete is the top of the undo stack now — its own,
+            // or the open group's.
+            let mut meta = self.undo.top_undo_meta().unwrap_or_default();
+            identity::add_probes(&mut meta, &unstamped);
+            self.undo.set_top_undo_meta(meta);
+        }
         Ok(())
     }
 
@@ -655,7 +768,14 @@ impl Board {
     /// interaction that happens on mouse-down; it is the wrong cost per frame, so a
     /// live drag resolves the set once and keeps it.
     pub fn connectors_bound_to(&self, id: ItemId) -> Vec<ItemId> {
-        self.item_ids().into_iter().filter(|item| self.binds_to(*item, id)).collect()
+        let nodes = self.raw_walk(None);
+        let view = self.ids();
+        let names = Names::of(&view, id);
+        nodes
+            .into_iter()
+            .filter(|node| self.binds_to(*node, &names, &view))
+            .map(|node| ItemId::from_tree_id(view.public(node)))
+            .collect()
     }
 
     /// Retargets every connector endpoint bound to `from`.
@@ -675,18 +795,30 @@ impl Board {
             return Err(DocError::NoSuchItem(to));
         }
 
-        let (wanted, target) = (from.to_string(), to.map(|id| id.to_string()));
-        let mut changed = 0usize;
-        for connector in self.connectors_bound_to(from) {
-            let meta = self.items.get_meta(connector.tree_id())?;
-            for side in [key::START, key::END] {
-                let Some(end) = map_at(&meta, side) else { continue };
-                if string_at(&end, key::TARGET).as_deref() != Some(wanted.as_str()) {
+        let target = to.map(|id| id.to_string());
+        let nodes = self.raw_walk(None);
+        let mut ends = Vec::new();
+        {
+            let view = self.ids();
+            let names = Names::of(&view, from);
+            for node in nodes {
+                if !self.binds_to(node, &names, &view) {
                     continue;
                 }
-                put_str(&end, key::TARGET, target.as_deref())?;
-                changed += 1;
+                let meta = self.items.get_meta(node)?;
+                for side in [key::START, key::END] {
+                    let Some(end) = map_at(&meta, side) else { continue };
+                    if string_at(&end, key::TARGET).is_some_and(|found| names.matches(&found, &view))
+                    {
+                        ends.push(end);
+                    }
+                }
             }
+        }
+        let mut changed = 0usize;
+        for end in ends {
+            put_str(&end, key::TARGET, target.as_deref())?;
+            changed += 1;
         }
         if changed > 0 {
             self.doc.commit();
@@ -694,19 +826,37 @@ impl Board {
         Ok(changed)
     }
 
-    /// Whether `item` is a connector with either end bound to `target`, decided
-    /// without decoding the item.
-    fn binds_to(&self, item: ItemId, target: ItemId) -> bool {
-        let Ok(meta) = self.items.get_meta(item.tree_id()) else { return false };
+    /// Whether `node` is a connector with either end bound to the item `names` describes,
+    /// decided without decoding the item.
+    fn binds_to(&self, node: TreeID, names: &Names, view: &identity::View<'_>) -> bool {
+        let Ok(meta) = self.items.get_meta(node) else { return false };
         if string_at(&meta, key::KIND).as_deref() != Some(CONNECTOR_TAG) {
             return false;
         }
-        let wanted = target.to_string();
         [key::START, key::END].iter().any(|side| {
             map_at(&meta, side)
                 .and_then(|end| string_at(&end, key::TARGET))
-                .is_some_and(|found| found == wanted)
+                .is_some_and(|found| names.matches(&found, view))
         })
+    }
+
+    /// Every node under `root` (the whole board for `None`), paint order, `root` excluded.
+    fn raw_walk(&self, root: Option<TreeID>) -> Vec<TreeID> {
+        // Sized from the root's own children, which the next line fetches anyway, so the
+        // hint is free. It used to be `with_capacity(self.item_count())` — and `item_count`
+        // was a *second* full walk of the tree that allocated a struct per node, so every
+        // projection rebuild walked the whole document twice to size one `Vec`. Dropping
+        // the hint entirely was measured and was worse than either: on a board whose items
+        // are mostly top-level this is the exact answer, and it costs nothing.
+        let mut stack: Vec<TreeID> = self.raw_children(root).into_iter().rev().collect();
+        let mut out = Vec::with_capacity(stack.len());
+        // Iterative rather than recursive: nesting depth comes from the file, and a
+        // deeply nested import must not be able to overflow the stack.
+        while let Some(node) = stack.pop() {
+            out.push(node);
+            stack.extend(self.raw_children(Some(node)).into_iter().rev());
+        }
+        out
     }
 
     // ----- editing --------------------------------------------------------
@@ -842,16 +992,22 @@ impl Board {
     /// Placement is untouched: `x`/`y` are absolute world coordinates, so
     /// reparenting never makes an item jump.
     pub fn reparent(&mut self, id: ItemId, parent: Option<ItemId>) -> Result<()> {
-        if !self.contains(id) {
+        let node = self.node(id);
+        if !self.alive(node) {
             return Err(DocError::NoSuchItem(id));
         }
-        if let Some(parent) = parent
-            && !self.contains(parent)
-        {
-            return Err(DocError::NoSuchItem(parent));
-        }
+        let parent_node = match parent {
+            Some(parent) => {
+                let found = self.node(parent);
+                if !self.alive(found) {
+                    return Err(DocError::NoSuchItem(parent));
+                }
+                Some(found)
+            }
+            None => None,
+        };
 
-        match self.items.mov(id.tree_id(), parent.map(ItemId::tree_id)) {
+        match self.items.mov(node, parent_node) {
             Err(LoroError::TreeError(LoroTreeError::CyclicMoveError)) => {
                 Err(DocError::CyclicReparent {
                     child: id,
@@ -882,15 +1038,16 @@ impl Board {
     }
 
     fn restack(&mut self, id: ItemId, other: ItemId, above: bool) -> Result<()> {
-        for candidate in [id, other] {
-            if !self.contains(candidate) {
+        let (node, beside) = (self.node(id), self.node(other));
+        for (candidate, found) in [(id, node), (other, beside)] {
+            if !self.alive(found) {
                 return Err(DocError::NoSuchItem(candidate));
             }
         }
         let result = if above {
-            self.items.mov_after(id.tree_id(), other.tree_id())
+            self.items.mov_after(node, beside)
         } else {
-            self.items.mov_before(id.tree_id(), other.tree_id())
+            self.items.mov_before(node, beside)
         };
         match result {
             Err(LoroError::TreeError(LoroTreeError::CyclicMoveError)) => {
@@ -931,20 +1088,25 @@ impl Board {
 
     /// Reverses the last local edit. Returns whether anything was undone.
     ///
-    /// Loro applies an inverse diff rather than rewinding, which has one visible
-    /// consequence: **undoing an item's creation and redoing it yields a new
-    /// [`ItemId`]**. Callers holding ids across an undo — a selection, a drag in
-    /// progress — must re-resolve them afterwards.
+    /// **Items keep their ids.** Loro applies an inverse diff rather than rewinding, so an
+    /// item an undo brings back — a deleted item, an ungrouped group — is a new tree node
+    /// underneath, but the board still calls it by the id it had, and so does every
+    /// binding, selection and reference that held it. See [`crate::identity`].
     pub fn undo(&mut self) -> Result<bool> {
         let undone = self.undo.undo()?;
         self.doc.commit();
+        self.adopt_reborn()?;
         Ok(undone)
     }
 
     /// Reapplies the last undone edit. Returns whether anything was redone.
+    ///
+    /// A creation redone is the same item again, under the same id, as [`Board::undo`]
+    /// promises for a delete.
     pub fn redo(&mut self) -> Result<bool> {
         let redone = self.undo.redo()?;
         self.doc.commit();
+        self.adopt_reborn()?;
         Ok(redone)
     }
 
@@ -979,10 +1141,33 @@ impl Board {
     }
 
     fn meta_of(&self, id: ItemId) -> Result<LoroMap> {
-        if !self.contains(id) {
+        let node = self.node(id);
+        if !self.alive(node) {
             return Err(DocError::NoSuchItem(id));
         }
-        Ok(self.items.get_meta(id.tree_id())?)
+        Ok(self.items.get_meta(node)?)
+    }
+}
+
+/// The ways a connector end can name one item, for matching bindings.
+///
+/// Its id as written, and — on a board where a node was ever re-created — anything that
+/// resolves to the same item, so a binding written with a re-created node's own id by an
+/// older build still counts.
+struct Names {
+    written: String,
+    canonical: TreeID,
+}
+
+impl Names {
+    fn of(view: &identity::View<'_>, id: ItemId) -> Self {
+        Self { written: id.to_string(), canonical: view.canonical(id.tree_id()) }
+    }
+
+    fn matches(&self, found: &str, view: &identity::View<'_>) -> bool {
+        found == self.written
+            || (!view.is_plain()
+                && TreeID::try_from(found).is_ok_and(|node| view.canonical(node) == self.canonical))
     }
 }
 
@@ -1010,12 +1195,17 @@ fn configure(doc: &LoroDoc) -> (LoroTree, LoroMap) {
     (items, doc.get_map(key::BOARD))
 }
 
-fn new_undo_manager(doc: &LoroDoc) -> UndoManager {
-    let mut undo = UndoManager::new(doc);
+fn new_undo_manager(doc: &LoroDoc, identity: &Identity) -> InnerUndoManager {
+    // Loro's inner manager rather than the `loro::UndoManager` wrapper: the wrapper does not
+    // expose `set_top_undo_meta`, which is how a delete leaves the probe that keeps an older
+    // item's id through its undo (see `crate::identity`). Same manager, same behaviour.
+    let undo = InnerUndoManager::new(doc.inner());
+    undo.set_max_undo_steps(MAX_UNDO_STEPS);
     undo.set_merge_interval(0);
     // Bringing a container into existence is not an edit the user made; see
     // [`Board::scaffold`].
     undo.add_exclude_origin_prefix(SCAFFOLD_ORIGIN);
+    undo.set_on_pop(Some(identity.on_pop()));
     undo
 }
 
@@ -1661,6 +1851,9 @@ fn remove(map: &LoroMap, key: &str) -> LoroResult<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod identity_tests;
 
 #[cfg(test)]
 mod tests {

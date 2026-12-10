@@ -40,6 +40,7 @@
 pub mod board;
 pub mod error;
 pub mod geometry;
+mod identity;
 pub mod item;
 pub mod text;
 pub mod version;

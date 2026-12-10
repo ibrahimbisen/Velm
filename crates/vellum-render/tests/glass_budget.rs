@@ -379,10 +379,6 @@ impl Bench {
                 }
             }
             self.sentinel(&mut encoder, false);
-            if let Some(queries) = &self.queries {
-                encoder.resolve_query_set(queries, 0..2, &self.resolved, 0);
-                encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, QUERY_BYTES);
-            }
             let encode = encode_start.elapsed();
 
             let wall_start = Instant::now();
@@ -391,6 +387,20 @@ impl Bench {
                 .poll(wgpu::PollType::wait_indefinitely())
                 .expect("the queue must drain");
             let wall = wall_start.elapsed();
+
+            // The timestamps are resolved in a command buffer of their own, submitted only
+            // once the measured one has finished. Resolved in the same command buffer, on
+            // Metal (Apple M6, macOS 27) the resolve ran before the closing sentinel's
+            // end-of-pass sample was written: it copied the *previous* run's end time, so
+            // every end tick was older than its start tick, the saturating difference was
+            // zero, and the budget tests passed on the CPU half alone while the flat
+            // fallback test failed comparing 0.0us with 0.1us (QA-VELM2).
+            if let Some(queries) = &self.queries {
+                let mut resolve = device.create_command_encoder(&Default::default());
+                resolve.resolve_query_set(queries, 0..2, &self.resolved, 0);
+                resolve.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, QUERY_BYTES);
+                queue.submit(Some(resolve.finish()));
+            }
 
             let execute = match self.read_ticks(device, gpu.period) {
                 Some(elapsed) => elapsed,
@@ -425,8 +435,15 @@ impl Bench {
             let start = index * 8;
             u64::from_le_bytes(bytes[start..start + 8].try_into().expect("eight bytes"))
         };
-        let elapsed = tick(1).saturating_sub(tick(0));
-        Some(Duration::from_nanos((elapsed as f64 * f64::from(period)) as u64))
+        let (start, end) = (tick(0), tick(1));
+        // A bracket that closes before it opens is a broken measurement, not a free frame:
+        // fail loudly rather than charge the GPU nothing.
+        assert!(
+            start > 0 && end > start,
+            "the GPU timestamps are out of order (start {start}, end {end}): the end-of-pass \
+             sample was not written before it was resolved, so this run measured nothing",
+        );
+        Some(Duration::from_nanos(((end - start) as f64 * f64::from(period)) as u64))
     }
 }
 
@@ -449,6 +466,12 @@ fn the_material_costs_under_half_a_millisecond_at_1440x900() {
 
     assert_eq!(stats.refreshed, panels.len(), "the worst case must actually be the worst case");
     assert_eq!(stats.passes, 3, "one capture and two Kawase passes, however many panels");
+    // Re-blurring six panels a hundred times is never free on a GPU. A zero here means the
+    // timestamps measured nothing and the budget below was checked on the CPU half alone.
+    assert!(
+        !gpu.timestamps || cost.execute > Duration::ZERO,
+        "the GPU half of the material measured zero: the timing is broken",
+    );
     assert!(
         cost.total() < BUDGET,
         "the translucent material costs {:.1}us per frame, over the {:.0}us budget of \
