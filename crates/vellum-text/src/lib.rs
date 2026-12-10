@@ -14,6 +14,9 @@
 //!    *every* sticky on the board uses.
 //! 4. [`TextEngine::rasterise`] — glyph coverage bitmaps and their metrics, as data.
 //!    No GPU code lives here.
+//! 5. [`fallback`] and [`drawn`] — the machine's own faces for the scripts and emoji a
+//!    browser tab has no glyphs for, served by velmd one face at a time, with colour emoji
+//!    drawn by the browser from 0.62 MB of metrics instead of a 192 MB face.
 //!
 //! The mitigation §6 sets out is followed exactly: rich runs are *rendered* now
 //! (cheap) while editing stays plain-text (expensive), and spans exist from the
@@ -61,14 +64,21 @@ mod css;
 mod entity;
 
 pub mod autofit;
+pub mod drawn;
 pub mod error;
+pub mod fallback;
 pub mod html;
 pub mod layout;
 pub mod raster;
 pub mod span;
+mod sfnt;
 
 pub use autofit::{AutoFit, FitBox, cuts_a_word};
+pub use drawn::{DrawnGlyph, GlyphDrawer};
 pub use error::{Result, TextError};
+pub use fallback::{
+    FaceFile, FallbackFace, FallbackRequests, FontWant, MAX_WANTED_CHARS, Wanted, needs_no_glyph,
+};
 pub use html::from_miro_html;
 pub use layout::{BUNDLED_FAMILY, BUNDLED_FONTS, 
     Caret, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, Decoration, DecorationRun, FontId, GlyphKey,

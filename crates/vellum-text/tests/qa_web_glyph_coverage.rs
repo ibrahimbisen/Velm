@@ -22,22 +22,35 @@ fn missing(engine: &mut TextEngine, sample: &str) -> usize {
 
 #[test]
 fn latin_words_have_glyphs_in_the_browser_engine() {
-    let mut engine = TextEngine::with_fonts(BUNDLED_FONTS.iter().map(|face| face.to_vec())).expect("the bundled faces parse");
+    let mut engine = TextEngine::with_fonts(BUNDLED_FONTS.iter().map(|face| face.to_vec()))
+        .expect("the bundled faces parse");
     assert_eq!(missing(&mut engine, "Größe, “quotes” & café"), 0);
 }
 
 #[test]
 #[ignore = "QA-4 open bug: the web client's fonts cover Latin, Greek and Cyrillic only"]
 fn common_scripts_and_emoji_have_glyphs_in_the_browser_engine() {
-    let mut engine = TextEngine::with_fonts(BUNDLED_FONTS.iter().map(|face| face.to_vec())).expect("the bundled faces parse");
-    let samples = [("Arabic", "طلبات الدمج"), ("Hebrew", "שלום עולם"), ("Japanese", "日本語のテキスト"), ("Chinese", "中文文本"), ("Korean", "한국어 텍스트"), ("emoji", "😬👍")];
+    let mut engine = TextEngine::with_fonts(BUNDLED_FONTS.iter().map(|face| face.to_vec()))
+        .expect("the bundled faces parse");
+    let samples = [
+        ("Arabic", "طلبات الدمج"),
+        ("Hebrew", "שלום עולם"),
+        ("Japanese", "日本語のテキスト"),
+        ("Chinese", "中文文本"),
+        ("Korean", "한국어 텍스트"),
+        ("emoji", "😬👍"),
+    ];
     let report: Vec<String> = samples
         .iter()
         .map(|(script, sample)| (script, missing(&mut engine, sample)))
         .filter(|(_, count)| *count > 0)
         .map(|(script, count)| format!("{script}: {count} glyphs missing"))
         .collect();
-    assert!(report.is_empty(), "the browser engine draws NO GLYPH boxes for {}", report.join(", "));
+    assert!(
+        report.is_empty(),
+        "the browser engine draws NO GLYPH boxes for {}",
+        report.join(", ")
+    );
 }
 
 /// The reference: the desktop's engine (system fonts too) on this machine. Ignored because it
@@ -46,8 +59,16 @@ fn common_scripts_and_emoji_have_glyphs_in_the_browser_engine() {
 #[ignore = "reference: depends on the machine's fonts"]
 fn the_desktop_engine_covers_the_same_scripts_here() {
     let mut engine = TextEngine::new().expect("system fonts");
-    for (script, sample) in [("Arabic", "طلبات الدمج"), ("Hebrew", "שלום עולם"), ("Japanese", "日本語のテキスト"), ("Korean", "한국어 텍스트")] {
+    for (script, sample) in [
+        ("Arabic", "طلبات الدمج"),
+        ("Hebrew", "שלום עולם"),
+        ("Japanese", "日本語のテキスト"),
+        ("Korean", "한국어 텍스트"),
+    ] {
         assert_eq!(missing(&mut engine, sample), 0, "{script}");
     }
-    println!("emoji glyphs missing on the desktop engine too: {}", missing(&mut engine, "😬👍"));
+    println!(
+        "emoji glyphs missing on the desktop engine too: {}",
+        missing(&mut engine, "😬👍")
+    );
 }

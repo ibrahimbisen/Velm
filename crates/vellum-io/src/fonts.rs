@@ -1,21 +1,25 @@
 //! A generic fallback for the text in an exported SVG.
 //!
-//! `vellum-export`'s SVG writer names one family per run — `font-family="Inter"` — and nothing
-//! after it. Where that face is missing, a browser draws the text in its default **serif**
-//! (Times), which is how every history preview looked: a preview is an SVG shown through
-//! `<img>`, and an image can use the fonts installed on the machine but never the page's own
-//! web fonts. An exported file opened on a machine without Inter does the same.
+//! `vellum-export`'s SVG writer used to name one family per run — `font-family="Inter"` — and
+//! nothing after it. Where that face is missing, a browser draws the text in its default
+//! **serif** (Times), which is how every history preview looked: a preview is an SVG shown
+//! through `<img>`, and an image can use the fonts installed on the machine but never the
+//! page's own web fonts. An exported file opened on a machine without Inter did the same.
 //!
 //! [`with_font_fallback`] appends the interface's own stack (`web/tokens.css`
 //! `--velm-font-sans`) after each family, ending in the generic `sans-serif`, so the text is
 //! drawn in Inter where Inter is installed and in the system's interface face everywhere else.
 //! A family that already names a fallback (it holds a comma) is left as it is, so this is a
 //! no-op on an SVG whose writer already does it.
+//!
+//! The writer now does (VNATIVE, for the desktop's and velmd's exports too), with this same
+//! stack, so on `vellum-export` output this returns its input unchanged. It stays as the guard
+//! for an SVG written any other way.
 
 /// The stack after the face itself: `tokens.css`'s `--velm-font-sans`, in single quotes so
-/// it sits inside a double-quoted attribute as it is.
-pub const FONT_FALLBACK: &str =
-    ", 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif";
+/// it sits inside a double-quoted attribute as it is. One constant, the writer's, so the two
+/// cannot drift.
+pub use vellum_export::svg::FONT_FALLBACK;
 
 const KEY: &str = "font-family=\"";
 
@@ -164,20 +168,25 @@ mod tests {
             },
         )
         .expect("an svg");
-        // Two matches in the raw text — the attribute, and the words — and one attribute.
+        // Two matches in the raw text — the attribute, and the words — and one attribute,
+        // which the writer has already given the stack.
         assert_eq!(svg.matches("font-family=\"").count(), 2, "{svg}");
-        let out = with_font_fallback(&svg);
         assert!(
-            out.contains(&format!("font-family=\"Inter{FONT_FALLBACK}\"")),
-            "{out}"
+            svg.contains(&format!("font-family=\"Inter{FONT_FALLBACK}\"")),
+            "{svg}"
         );
-        // Same tags, same words: only the one attribute grew.
-        assert_eq!(out.matches('<').count(), svg.matches('<').count());
-        assert_eq!(out.matches(FONT_FALLBACK).count(), 1, "{out}");
-        assert_eq!(out.len(), svg.len() + FONT_FALLBACK.len(), "{out}");
+        assert_eq!(svg.matches(FONT_FALLBACK).count(), 1, "{svg}");
+        // So the guard finds nothing to add: same bytes, no second stack, the words as written.
+        let out = with_font_fallback(&svg);
+        assert_eq!(out, svg);
         assert!(
             out.contains("font-family=\"x\""),
             "the words keep their quotes untouched: {out}"
         );
+        // And on the bare attribute the writer used to emit, it still adds exactly one stack.
+        let bare = svg.replacen(FONT_FALLBACK, "", 1);
+        let restored = with_font_fallback(&bare);
+        assert_eq!(restored, svg);
+        assert_eq!(restored.len(), bare.len() + FONT_FALLBACK.len());
     }
 }

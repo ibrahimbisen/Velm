@@ -115,6 +115,9 @@ impl TextEngine {
     /// Results are cached inside the engine, keyed by exactly the key passed in;
     /// re-rasterising the same glyph across frames is a hash lookup.
     pub fn rasterise(&mut self, key: GlyphKey) -> Option<GlyphImage> {
+        if self.drawn.is_drawn(key.font()) {
+            return self.drawn.image(key);
+        }
         let image = self.glyphs.get_image(&mut self.fonts, key.0).as_ref()?;
         Some(GlyphImage {
             content: GlyphContent::from_swash(image.content),

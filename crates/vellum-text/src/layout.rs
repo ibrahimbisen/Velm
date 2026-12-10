@@ -610,6 +610,10 @@ fn collect_decoration(
 pub struct TextEngine {
     pub(crate) fonts: FontSystem,
     pub(crate) glyphs: SwashCache,
+    /// Faces whose glyphs the client draws (colour emoji in a tab). See [`crate::drawn`].
+    pub(crate) drawn: crate::drawn::Drawn,
+    /// Faces the fonts route has listed, by id. See [`crate::fallback`].
+    pub(crate) served: std::collections::HashMap<String, FontId>,
 }
 
 impl std::fmt::Debug for TextEngine {
@@ -742,7 +746,12 @@ impl TextEngine {
         {
             return Err(TextError::NoUprightFont);
         }
-        Ok(Self { fonts, glyphs: SwashCache::new() })
+        Ok(Self {
+            fonts,
+            glyphs: SwashCache::new(),
+            drawn: crate::drawn::Drawn::default(),
+            served: std::collections::HashMap::new(),
+        })
     }
 
     /// Adds a font from memory to an existing engine.
@@ -790,12 +799,13 @@ impl TextEngine {
     /// while the zoom is still, the cache is doing its job.
     pub fn forget_glyph_bitmaps(&mut self) {
         self.glyphs.image_cache.clear();
+        self.drawn.forget_images();
         self.glyphs.outline_command_cache.clear();
     }
 
     /// How many glyph bitmaps are resident. For tests and the memory HUD.
     pub fn glyph_bitmaps(&self) -> usize {
-        self.glyphs.image_cache.len()
+        self.glyphs.image_cache.len() + self.drawn.images()
     }
 
     /// Whether any glyph bitmap is cached for a device size other than `scale` would
@@ -819,6 +829,11 @@ impl TextEngine {
             extent.width = extent.width.max(run.line_w);
             extent.height = run.line_top + run.line_height;
             extent.lines += 1;
+            // A face the client draws is drawn from words, not glyph ids: tie each of its
+            // glyphs to the words it was shaped from while the words are at hand.
+            if !self.drawn.is_empty() {
+                self.drawn.note_line(&mut self.fonts, run.text, run.glyphs);
+            }
             lines.push(LaidOutLine {
                 paragraph: run.line_i,
                 top: run.line_top,

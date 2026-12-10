@@ -23,6 +23,10 @@ pub enum TextError {
     /// would do that is refused when it is built instead.
     #[error("none of the fonts is an upright face of normal width, so plain text cannot be shaped")]
     NoUprightFont,
+    /// A font file sent to [`TextEngine::add_fallback_face`](crate::TextEngine::add_fallback_face)
+    /// holds no face this engine can read.
+    #[error("the font file holds no readable face")]
+    UnreadableFont,
 }
 
 /// Convenience alias for fallible setup in this crate.
