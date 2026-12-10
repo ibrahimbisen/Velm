@@ -16,23 +16,28 @@
 //! ```
 //!
 //! **Which faces.** The ones the desktop draws those characters with: velmd shapes them with
-//! the desktop's engine and lists the faces the glyphs came from. Then the list is cut down
-//! for memory: a face is dropped when the faces already listed map every character it drew,
-//! so Japanese on this Mac arrives as Hiragino alone, not Hiragino plus the 23 MB Arial Unicode
-//! the desktop's fallback order also touches.
+//! the desktop's engine and lists the faces the glyphs came from, and the tab tries the same
+//! families in the same order (`crate::families`), so it draws each character in the face the
+//! desktop does. One exception, for memory: a face the desktop reached only as a last resort
+//! (Arial Unicode MS, 23 MB) is listed only for characters no face already listed maps.
+//! [`TextEngine::uncovered`] asks for a character the tab maps only in another script's face
+//! (Chinese in the Korean face), so that one comes back in the desktop's face too.
 //!
 //! **How much of each.** One face, never the collection it came in, and for a colour face its
 //! metrics only, because the browser draws those glyphs itself (see [`crate::sfnt`] and
-//! [`crate::drawn`]). Measured on this Mac: Arabic 0.30 MB (Geeza Pro), Hebrew 0.77 MB
-//! (Arial), Japanese 7.2 MB (Hiragino Sans W4), Korean 3.2 MB (one face of the 55 MB Apple SD
-//! Gothic Neo), Thai 0.30 MB, Devanagari 0.52 MB, emoji 0.62 MB (from 192 MB).
+//! [`crate::drawn`]). Measured on this Mac: Arabic 0.30 MB (Geeza Pro), Hebrew 0.76 MB
+//! (Arial), Chinese 11.62 MB (Hiragino Sans GB W3; bold W6 12.15 MB), Japanese 18.85 MB
+//! (Hiragino Sans W4 for kana, 7.23 MB, and Hiragino Sans GB for kanji, as the desktop draws
+//! them), Korean 3.2 MB (one face of the 55 MB Apple SD Gothic Neo), Thai 0.30 MB, Devanagari
+//! 0.52 MB, emoji 0.62 MB (from 192 MB).
 //!
 //! **When.** Only when a board's words need it: [`FallbackRequests`] asks once per character
 //! and weight, and a face is fetched once. A board in Latin script costs nothing.
 //!
 //! **Windows.** Nothing here is platform-specific: `fontdb` reads `C:\Windows\Fonts`, a
-//! `.ttc` there (Yu Gothic, Microsoft YaHei) is cut to one face the same way, and Segoe UI
-//! Emoji is a `COLR` face, so it travels as metrics and the browser (WebView2) draws it.
+//! `.ttc` there (Yu Gothic, Microsoft YaHei for Chinese) is cut to one face the same way, and
+//! Segoe UI Emoji is a `COLR` face, so it travels as metrics and the browser (WebView2) draws
+//! it.
 //!
 //! **Bundled fonts: none added.** Every script the stock systems lack would need one, and
 //! there is none: stock macOS covers all the scripts above plus 102 Noto faces for minority
@@ -46,6 +51,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use cosmic_text::fontdb::{self, Source};
+
+use unicode_script::UnicodeScript;
 
 use crate::drawn::GlyphDrawer;
 use crate::error::{Result, TextError};
@@ -221,9 +228,15 @@ fn face_id(path: &Path, index: u32) -> Option<String> {
 }
 
 impl TextEngine {
-    /// What `text` needs that no face here maps: each character once per weight, in order.
+    /// What `text` needs that this engine has not got the desktop's face for: each character
+    /// once per weight, in order.
     ///
-    /// The tab's half of QA-4. ASCII counts as covered (every engine Velm builds holds Inter),
+    /// The tab's half of QA-4. A character is covered when a face here maps it and that face is
+    /// the one the desktop would draw it with: the bundle (the default family, tried first
+    /// everywhere), or a face of a family named for the character's script (see
+    /// `crate::families`), or any face at all for a script that names none. So Chinese is
+    /// still asked for in a tab whose Korean face happens to map it, and comes back in the
+    /// desktop's Chinese face. ASCII counts as covered (every engine Velm builds holds Inter),
     /// so a Latin board costs one pass over its characters. A character counts as covered for
     /// a weight only by a face of that weight (bold is 600 and over), because the browser has
     /// no synthetic bold, except in a face the browser draws, whose pictures have no weight.
@@ -241,21 +254,29 @@ impl TextEngine {
         if wanted.is_empty() {
             return Vec::new();
         }
-        let ids: Vec<(FontId, bool)> =
-            self.fonts.db().faces().map(|face| (face.id, face.weight.0 >= 600)).collect();
-        let faces: Vec<_> = ids
+        let infos: Vec<fontdb::FaceInfo> = self.fonts.db().faces().cloned().collect();
+        let faces: Vec<_> = infos
             .into_iter()
-            .filter_map(|(id, bold)| {
-                let font = self.fonts.get_font(id)?;
-                Some((font, bold, self.drawn.is_drawn(id)))
+            .filter_map(|info| {
+                let font = self.fonts.get_font(info.id)?;
+                let drawn = self.drawn.is_drawn(info.id);
+                Some((font, info, drawn))
             })
             .collect();
+        let families = self.families;
         wanted
             .into_iter()
             .filter(|w| {
-                !faces.iter().any(|(font, bold, drawn)| {
-                    (*drawn || *bold == w.bold) && font.rustybuzz().glyph_index(w.ch).is_some()
-                })
+                let script = w.ch.script();
+                let named = families.for_script(script);
+                let drawn_as_the_desktop_does = faces.iter().any(|(font, info, drawn)| {
+                    (*drawn || (info.weight.0 >= 600) == w.bold)
+                        && font.rustybuzz().glyph_index(w.ch).is_some()
+                        && (named.is_empty()
+                            || families.names(script, info)
+                            || info.families.iter().any(|(name, _)| name == BUNDLED_FAMILY))
+                });
+                !drawn_as_the_desktop_does
             })
             .collect()
     }
@@ -271,6 +292,8 @@ impl TextEngine {
     pub fn add_fallback_face(&mut self, bytes: Vec<u8>, drawn: bool) -> Result<usize> {
         let before: HashSet<FontId> = self.fonts.db().faces().map(|face| face.id).collect();
         self.fonts.db_mut().load_font_data(bytes);
+        // At the weight the desktop registered it at, which the route listed.
+        crate::families::settle_weights(self.fonts.db_mut());
         let added: Vec<FontId> = self
             .fonts
             .db()
@@ -298,7 +321,14 @@ impl TextEngine {
     }
 
     /// velmd's half: the faces this engine (the desktop's) draws `wanted` with, apart from the
-    /// bundled family the tab already has, cut down to the fewest that map every character.
+    /// bundled family the tab already has.
+    ///
+    /// Every face the desktop draws a script with is listed, so the tab, which tries the same
+    /// families in the same order, draws each character in the face the desktop does: Japanese
+    /// is its kana's Hiragino Sans and its kanji's Hiragino Sans GB. A face the desktop reached
+    /// only as a last resort (its common list, or any face at all, as Arial Unicode MS can be)
+    /// is listed only for characters no face already listed maps: there the tab draws in a
+    /// listed face rather than hold 23 MB for a symbol.
     ///
     /// Characters that need no glyph are ignored, and at most [`MAX_WANTED_CHARS`] distinct
     /// ones are read. A character the machine has no face for is simply not covered: the list
@@ -319,29 +349,34 @@ impl TextEngine {
         let text = StyledText::from_spans([TextSpan::new(line.clone(), style)]);
         let layout = self.layout(&text, &LayoutParams::default());
 
-        // Which characters each face drew. One paragraph (no character here breaks a line),
-        // so a cluster indexes `line` directly.
-        let mut drew: BTreeMap<FontId, BTreeSet<char>> = BTreeMap::new();
+        // Which characters each face drew, and whether it drew any of them as the family named
+        // for that character's script. One paragraph (no character here breaks a line), so a
+        // cluster indexes `line` directly.
+        let mut drew: BTreeMap<FontId, (BTreeSet<char>, bool)> = BTreeMap::new();
         for glyph in layout.glyphs() {
             if glyph.glyph_id == 0 {
                 continue;
             }
             let Some(cluster) = line.get(glyph.cluster.clone()) else { continue };
-            drew.entry(glyph.font)
-                .or_default()
-                .extend(cluster.chars().filter(|&c| !needs_no_glyph(c)));
+            let Some(info) = self.fonts.db().face(glyph.font) else { continue };
+            let named = cluster.chars().any(|c| self.families.names(c.script(), info));
+            let entry = drew.entry(glyph.font).or_default();
+            entry.0.extend(cluster.chars().filter(|&c| !needs_no_glyph(c)));
+            entry.1 |= named;
         }
-        drew.retain(|&face, chars| !chars.is_empty() && self.servable(face));
+        drew.retain(|&face, (chars, _)| !chars.is_empty() && self.servable(face));
 
-        // The fewest faces: the one that drew most first, then each further face only if it
-        // drew a character the faces before it do not map. A colour face covers only what it
-        // drew, so a text symbol the desktop drew in a text face stays a text symbol.
-        let mut order: Vec<(FontId, BTreeSet<char>)> = drew.into_iter().collect();
-        order.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+        // The script faces first, all of them; then the face that drew most first, each only
+        // if it drew a character the faces before it do not map. A colour face covers only
+        // what it drew, so a text symbol the desktop drew in a text face stays a text symbol.
+        let mut order: Vec<(FontId, (BTreeSet<char>, bool))> = drew.into_iter().collect();
+        order.sort_by(|a, b| {
+            b.1.1.cmp(&a.1.1).then(b.1.0.len().cmp(&a.1.0.len())).then(a.0.cmp(&b.0))
+        });
         let mut covered: BTreeSet<char> = BTreeSet::new();
         let mut kept = Vec::new();
-        for (face, its) in order {
-            if its.is_subset(&covered) {
+        for (face, (its, named)) in order {
+            if !named && its.is_subset(&covered) {
                 continue;
             }
             let colour = self.is_colour_face(face);
@@ -591,6 +626,131 @@ mod tests {
         }
     }
 
+    /// The family of the face each glyph of `text` is drawn with, by cluster.
+    fn drawn_with(engine: &mut TextEngine, text: &str, bold: bool) -> Vec<(String, String)> {
+        let styled = StyledText::from_spans([TextSpan::new(text, SpanStyle { bold, ..SpanStyle::default() })]);
+        let layout = engine.layout(&styled, &LayoutParams::default());
+        layout
+            .glyphs()
+            .filter(|glyph| text.get(glyph.cluster.clone()).is_some_and(|c| !c.trim().is_empty()))
+            .map(|glyph| {
+                let family = engine.fonts.db().face(glyph.font).map_or_else(String::new, |face| face.families[0].0.clone());
+                (text[glyph.cluster.clone()].to_owned(), family)
+            })
+            .collect()
+    }
+
+    /// One round of the exchange: what the tab has noted goes to velmd's engine, and every face
+    /// listed that the tab has not claimed is fetched and loaded. The faces fetched.
+    fn answer(desktop: &mut TextEngine, tab: &mut TextEngine, requests: &mut FallbackRequests) -> Vec<FallbackFace> {
+        let mut fetched = Vec::new();
+        for want in requests.take() {
+            for face in desktop.fallback_faces(&want.chars, want.bold) {
+                if !requests.claim_face(&face.id) {
+                    continue;
+                }
+                let file = desktop.fallback_face_file(&face.id).unwrap();
+                assert_eq!((file.bytes.len(), file.drawn), (face.bytes, face.drawn));
+                tab.add_fallback_face(file.bytes, file.drawn).unwrap();
+                fetched.push(face);
+            }
+        }
+        fetched
+    }
+
+    /// The first family named for Han that this machine has: Hiragino Sans GB on a Mac,
+    /// Microsoft YaHei on Windows.
+    fn han_family(desktop: &TextEngine) -> Option<&'static str> {
+        crate::families::Families::Desktop
+            .for_script(unicode_script::Script::Han)
+            .iter()
+            .copied()
+            .find(|family| desktop.fonts.db().faces().any(|face| face.families.iter().any(|(name, _)| name == family)))
+    }
+
+    /// The Chinese decision: Chinese is drawn in the smallest face that covers it (Hiragino
+    /// Sans GB on a Mac, not the 23.3 MB Arial Unicode MS), regular and bold, on the desktop
+    /// and, from velmd's one face of it, in the tab. Japanese kana and Korean keep their faces.
+    #[test]
+    fn chinese_is_drawn_in_one_small_face_on_the_desktop_and_in_the_tab() {
+        let mut desktop = engine();
+        let Some(han) = han_family(&desktop) else {
+            eprintln!("skipped: no face named for Han on this machine");
+            return;
+        };
+        if cfg!(target_os = "macos") {
+            assert_eq!(han, "Hiragino Sans GB");
+        }
+        if cfg!(target_os = "windows") {
+            assert_eq!(han, "Microsoft YaHei");
+        }
+        let chinese = "中文文本，这是语言";
+        for bold in [false, true] {
+            for (cluster, family) in drawn_with(&mut desktop, chinese, bold) {
+                assert_eq!(family, han, "{cluster} (bold {bold})");
+            }
+            // velmd lists that one face, at the weight asked for.
+            let faces = desktop.fallback_faces(chinese, bold);
+            assert_eq!(faces.len(), 1, "{faces:?}");
+            assert_eq!(faces[0].family, han);
+            assert!(!faces[0].drawn);
+            assert_eq!(faces[0].weight >= 600, bold, "{faces:?}");
+            if cfg!(target_os = "macos") {
+                assert_eq!(faces[0].weight, if bold { 700 } else { 400 });
+                assert!(faces[0].bytes < 12_500_000, "one face, not the collection: {faces:?}");
+            }
+            eprintln!("Chinese (bold {bold}): {} {:.2} MB", faces[0].family, faces[0].bytes as f64 / 1e6);
+        }
+        if cfg!(target_os = "macos") {
+            for (cluster, family) in drawn_with(&mut desktop, "のテキスト", false) {
+                assert_eq!(family, "Hiragino Sans", "{cluster}");
+            }
+            for (cluster, family) in drawn_with(&mut desktop, "한국어", false) {
+                assert_eq!(family, "Apple SD Gothic Neo", "{cluster}");
+            }
+        }
+
+        // The tab: the bundle alone, then velmd's answer.
+        let mut tab = bundle_only();
+        let mut requests = FallbackRequests::default();
+        for bold in [false, true] {
+            let text = StyledText::from_spans([TextSpan::new(chinese, SpanStyle { bold, ..SpanStyle::default() })]);
+            requests.note(&mut tab, &text);
+        }
+        let fetched = answer(&mut desktop, &mut tab, &mut requests);
+        assert_eq!(fetched.len(), 2, "regular and bold: {fetched:?}");
+        for bold in [false, true] {
+            assert_eq!(drawn_with(&mut tab, chinese, bold), drawn_with(&mut desktop, chinese, bold), "bold {bold}");
+            let text = StyledText::from_spans([TextSpan::new(chinese, SpanStyle { bold, ..SpanStyle::default() })]);
+            assert!(tab.uncovered(&text).is_empty());
+        }
+    }
+
+    /// A face the tab holds for one script can map another's characters: Korean's Apple SD
+    /// Gothic Neo maps Chinese. The tab still asks, because the desktop draws Chinese in its
+    /// Chinese face, and then draws it in that face too.
+    #[test]
+    fn a_face_fetched_for_another_script_does_not_stand_in_for_chinese() {
+        let mut desktop = engine();
+        let Some(han) = han_family(&desktop) else {
+            eprintln!("skipped: no face named for Han on this machine");
+            return;
+        };
+        let mut tab = bundle_only();
+        let mut requests = FallbackRequests::default();
+        requests.note(&mut tab, &StyledText::plain("한국어"));
+        let korean = answer(&mut desktop, &mut tab, &mut requests);
+        assert!(!korean.is_empty());
+        let chinese = StyledText::plain("中文");
+        let korean_maps_it = !tab.layout(&chinese, &LayoutParams::default()).misses_glyphs();
+        assert!(requests.note(&mut tab, &chinese), "asked for, whether or not the Korean face maps it");
+        let fetched = answer(&mut desktop, &mut tab, &mut requests);
+        assert_eq!(fetched.iter().map(|face| face.family.as_str()).collect::<Vec<_>>(), [han]);
+        assert_eq!(drawn_with(&mut tab, "中文", false), drawn_with(&mut desktop, "中文", false));
+        assert!(!requests.note(&mut tab, &chinese), "asked once");
+        eprintln!("the Korean face maps Chinese too: {korean_maps_it}");
+    }
+
     /// QA-4, end to end at the engine level: the tab's engine draws NO GLYPH boxes for every
     /// sample; it notes, asks velmd's engine, fetches the faces, loads them, and then every
     /// glyph has a face and draws ink. The emoji's pictures come from the drawer. Prints what
@@ -611,7 +771,7 @@ mod tests {
             }
             if !tab.layout(&text, &LayoutParams::default()).misses_glyphs() {
                 // A face fetched for an earlier script covers this one too (Chinese, once
-                // Japanese brought Hiragino), so nothing more is fetched.
+                // Japanese brought Hiragino Sans GB for its kanji), so nothing more is fetched.
                 assert!(!held.is_empty(), "{script}: the bundle alone cannot draw it");
                 assert!(tab.uncovered(&text).is_empty(), "{script}");
                 assert!(!requests.note(&mut tab, &text), "{script}");
@@ -619,17 +779,7 @@ mod tests {
                 continue;
             }
             requests.note(&mut tab, &text);
-            for want in requests.take() {
-                for face in desktop.fallback_faces(&want.chars, want.bold) {
-                    if !requests.claim_face(&face.id) {
-                        continue;
-                    }
-                    let file = desktop.fallback_face_file(&face.id).unwrap();
-                    assert_eq!((file.bytes.len(), file.drawn), (face.bytes, face.drawn));
-                    tab.add_fallback_face(file.bytes, file.drawn).unwrap();
-                    held.push(face);
-                }
-            }
+            held.extend(answer(&mut desktop, &mut tab, &mut requests));
             let layout = tab.layout(&text, &LayoutParams::default());
             assert!(!layout.misses_glyphs(), "{script} still draws NO GLYPH boxes");
             assert!(tab.uncovered(&text).is_empty(), "{script}");
@@ -655,6 +805,10 @@ mod tests {
                 "{script}: nothing is asked for twice once its face is in"
             );
         }
+        // And the tab draws every sample in the faces the desktop does, glyph by glyph.
+        for (script, sample) in SAMPLES {
+            assert_eq!(drawn_with(&mut tab, sample, false), drawn_with(&mut desktop, sample, false), "{script}");
+        }
         if held.iter().any(|face| face.drawn) {
             let asked = recorder.asked();
             assert!(asked.contains(&"😬".to_owned()) && asked.contains(&"👍".to_owned()), "{asked:?}");
@@ -673,3 +827,4 @@ mod tests {
         }
     }
 }
+

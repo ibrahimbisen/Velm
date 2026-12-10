@@ -614,6 +614,8 @@ pub struct TextEngine {
     pub(crate) drawn: crate::drawn::Drawn,
     /// Faces the fonts route has listed, by id. See [`crate::fallback`].
     pub(crate) served: std::collections::HashMap<String, FontId>,
+    /// Which families draw each script: the desktop's or a tab's. See [`crate::families`].
+    pub(crate) families: crate::families::Families,
 }
 
 impl std::fmt::Debug for TextEngine {
@@ -667,17 +669,20 @@ impl TextEngine {
     /// # Errors
     /// [`TextError::NoFontsAvailable`] when the platform reports no fonts at all.
     pub fn new() -> Result<Self> {
-        let mut fonts = FontSystem::new();
+        // The system scan, taken apart and rebuilt with Velm's per-script families (see
+        // `crate::families`): cosmic-text takes its fallback lists only when it is built.
+        let (locale, mut db) = FontSystem::new().into_locale_and_db();
         for face in BUNDLED_FONTS {
-            fonts.db_mut().load_font_data(face.to_vec());
+            db.load_font_data(face.to_vec());
         }
         // **This line is the fix, not the `load_font_data` above it.** Loading a bold face
         // the alias does not point at changes nothing: `family_has_bold(None)` asks what
         // `sans-serif` resolves to and counts the faces of *that* family, so without this the
         // bundle would sit in the database, unreferenced, and every bold span would still
         // shape at regular weight.
-        fonts.db_mut().set_sans_serif_family(BUNDLED_FAMILY);
-        Self::from_font_system(fonts)
+        db.set_sans_serif_family(BUNDLED_FAMILY);
+        let families = crate::families::Families::Desktop;
+        Self::from_font_system(locale, db, families)
     }
 
     /// Builds an engine over exactly the supplied font files, with no system scan.
@@ -705,10 +710,11 @@ impl TextEngine {
         db.set_sans_serif_family("Open Sans");
         db.set_serif_family("DejaVu Serif");
         // A fixed locale, because the point of this engine is metrics that do not depend on
-        // the machine. cosmic-text reads the locale only to order its per-script fallback
-        // families (which CJK face to try first); none of those are loaded here.
+        // the machine (Velm's per-script families do not read it either), and a tab's
+        // per-script families on every platform, so that a native test of this engine is a
+        // test of the browser's (see `crate::families`).
         let mut engine =
-            Self::from_font_system(FontSystem::new_with_locale_and_db("en-US".to_owned(), db))?;
+            Self::from_font_system("en-US".to_owned(), db, crate::families::Families::Tab)?;
         // ⚠ **The same line [`Self::new`] calls, and for the same reason — it was missing
         // here, and the browser is what found it.**
         //
@@ -733,7 +739,13 @@ impl TextEngine {
         Ok(engine)
     }
 
-    fn from_font_system(fonts: FontSystem) -> Result<Self> {
+    fn from_font_system(
+        locale: String,
+        mut db: fontdb::Database,
+        families: crate::families::Families,
+    ) -> Result<Self> {
+        crate::families::settle_weights(&mut db);
+        let fonts = FontSystem::new_with_locale_and_db_and_fallback(locale, db, families);
         if fonts.db().is_empty() {
             return Err(TextError::NoFontsAvailable);
         }
@@ -751,12 +763,14 @@ impl TextEngine {
             glyphs: SwashCache::new(),
             drawn: crate::drawn::Drawn::default(),
             served: std::collections::HashMap::new(),
+            families,
         })
     }
 
     /// Adds a font from memory to an existing engine.
     pub fn load_font(&mut self, data: Vec<u8>) {
         self.fonts.db_mut().load_font_data(data);
+        crate::families::settle_weights(self.fonts.db_mut());
     }
 
     /// Every family the shaper can actually use, sorted and deduplicated.

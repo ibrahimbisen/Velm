@@ -15,3 +15,6 @@ tl.workspace = true
 # `autofit::cuts_a_word` asks it where a word may break, so auto-fit can tell a wrap between
 # words from a word cut in two. Adds no code: cosmic-text links it already.
 unicode-linebreak = "0.1.5"
+# The script of a character, which cosmic-text's fallback lists are keyed by, at the version it
+# already uses: `families` names the faces for each script. Adds no code: cosmic-text links it.
+unicode-script = "0.5.8"

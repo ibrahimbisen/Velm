@@ -1,9 +1,9 @@
 //! Glyphs the browser draws: colour emoji in a tab.
 //!
-//! The machine's emoji face is the one face the tab cannot be sent. Apple Color Emoji is
-//! 192 MB of pictures; Segoe UI Emoji is colour layers swash draws without colour on Windows'
-//! newer builds; and a tab's memory never returns to the OS. The browser, though, draws emoji
-//! with that very face already, as part of drawing any web page. So the tab is sent the
+//! The machine's emoji face is the one face the tab cannot be sent: Apple Color Emoji is
+//! 192 MB of pictures, and a tab's memory never returns to the OS. The browser, though, draws
+//! emoji with that very face already, as part of drawing any web page (Segoe UI Emoji in
+//! WebView2, Apple Color Emoji in WKWebView). So the tab is sent the
 //! face's **metrics** only (see [`crate::sfnt`]: 0.62 MB for Apple's), shapes with them as the
 //! desktop shapes with the whole face (same glyphs, same advances, the same sequences joined
 //! into one glyph), and hands each glyph's *words* to a [`GlyphDrawer`] the client supplies.

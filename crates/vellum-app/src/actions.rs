@@ -2100,7 +2100,7 @@ impl ActiveState {
                                 .with_confirm("Save a copy")
                                 .with_hint("Board name")
                         },
-                        Ask::RenameBoard(path),
+                        Ask::SaveAs(path),
                     ),
                     None => self.gap("This board has no file yet, so there is nothing to copy"),
                 }
@@ -10339,6 +10339,25 @@ impl ActiveState {
         }
     }
 
+    /// Board ▸ Save as…, answered: what its button says, a copy under the new name, opened in
+    /// the board's place. The board itself is left as it was.
+    ///
+    /// It renamed the open board and made no copy, because the dialog's answer was the
+    /// rename's (VP-ARRANGE, 18:30). The browser's Save as does this same sequence over
+    /// velmd: flush, duplicate, rename the copy, open it.
+    fn save_copy_as(&mut self, path: &Path, title: &str) {
+        self.flush_board(path);
+        let (copy, unnamed) = match copy_named(&mut self.shell.library, path, title) {
+            Ok(copied) => copied,
+            Err(error) => return self.failed("saving a copy of the board", &error),
+        };
+        if let Some(error) = unnamed {
+            self.failed("naming the copy", &error);
+        }
+        self.shell.refresh_cards();
+        self.open_board(&copy);
+    }
+
     /// Board ▸ Delete, on the board in front of you.
     ///
     /// Goes through the **same** `LibraryEvent::Delete` a card's own Delete does, rather
@@ -10382,6 +10401,7 @@ impl ActiveState {
                     Err(error) => self.failed("renaming the board", &error),
                 }
             }
+            (Ask::SaveAs(path), DialogEvent::Renamed(_, title)) => self.save_copy_as(&path, &title),
             (Ask::DeleteBoard(path), DialogEvent::Confirmed(_)) => {
                 self.flush_board(&path);
                 if let Some(texture) = self.shell.drop_thumbnail(&path) {
@@ -11138,9 +11158,49 @@ fn csv_field(value: &str) -> String {
     }
 }
 
+/// Save as…'s writes: a copy of the board at `path`, named `title`. The copy's path, and why
+/// it could not be named, if it could not: the copy is opened whatever happens to its name,
+/// because it exists and holds the board as it was when the user asked.
+fn copy_named(
+    library: &mut crate::library::Library,
+    path: &Path,
+    title: &str,
+) -> anyhow::Result<(PathBuf, Option<anyhow::Error>)> {
+    let copy = library.duplicate(path)?;
+    let unnamed = library.rename(&copy, title).err();
+    Ok((copy, unnamed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Board ▸ Save as… makes a copy under the name given and leaves the board as it was. It
+    /// used to rename the board and copy nothing (VP-ARRANGE, 18:30), under a button that says
+    /// "Save a copy".
+    #[test]
+    fn save_as_copies_the_board_under_the_new_name_and_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = crate::library::Library::open(dir.path().join("boards"));
+        let original = library.create("Wiring").unwrap();
+        let title = |library: &crate::library::Library, path: &Path| {
+            library.cards().iter().find(|card| card.path == path).map(|card| card.title.clone())
+        };
+
+        let (copy, unnamed) = copy_named(&mut library, &original, "Wiring, rev B").unwrap();
+        assert!(unnamed.is_none());
+        assert_ne!(copy, original);
+        assert!(original.exists() && copy.exists());
+        assert_eq!(title(&library, &original).as_deref(), Some("Wiring"), "the board keeps its name");
+        assert_eq!(title(&library, &copy).as_deref(), Some("Wiring, rev B"));
+
+        // A name that cannot be used still leaves the copy, under the duplicate's own name.
+        let (kept, unnamed) = copy_named(&mut library, &original, "   ").unwrap();
+        assert!(unnamed.is_some());
+        assert!(kept.exists());
+        assert_eq!(title(&library, &kept).as_deref(), Some("Wiring copy"));
+        assert_eq!(library.cards().len(), 3);
+    }
 
     fn item(id: &str, x: f64, y: f64) -> vellum_doc::Item {
         vellum_doc::Item {

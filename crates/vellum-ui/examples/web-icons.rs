@@ -85,6 +85,8 @@ const WANTED: &[(&str, Icon)] = &[
     ("minus", Icon::ZoomOut),
     ("plus", Icon::ZoomIn),
     ("fit", Icon::ZoomToFit),
+    // The view island's first button (`chrome.js` `addViewAction`), as on the Mac.
+    ("minimap", Icon::Minimap),
     // Find.
     ("find", Icon::Search),
     ("prev", Icon::ChevronUp),

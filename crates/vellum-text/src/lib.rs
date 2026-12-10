@@ -62,6 +62,7 @@
 
 mod css;
 mod entity;
+mod families;
 
 pub mod autofit;
 pub mod drawn;

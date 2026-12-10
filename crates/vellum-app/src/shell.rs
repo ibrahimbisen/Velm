@@ -107,6 +107,9 @@ pub enum Ask {
     /// earlier — nothing can be added to the trash while a modal is up.
     EmptyTrash,
     RenameBoard(PathBuf),
+    /// Board ▸ Save as…: a copy of this board under the name given, opened in its place. The
+    /// board itself keeps its name (it was renamed, until VP-ARRANGE found it, 18:30).
+    SaveAs(PathBuf),
     NewBoard,
     CreateSpace,
     RenameSpace(String),

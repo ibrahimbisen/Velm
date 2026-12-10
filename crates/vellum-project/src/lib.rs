@@ -33,6 +33,7 @@ pub mod handle;
 /// corrections a move, a resize or a create receives. Pure, and shared so the desktop and the
 /// browser snap with one derivation, the move `handle` and `connector` made before it.
 pub mod snap;
+pub mod arrange;
 pub mod connector;
 pub mod frame;
 pub mod look;
