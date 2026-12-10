@@ -536,7 +536,7 @@ Read this file at the start of a session and about every 30 minutes.
     - clippy is clean, native and wasm32.
     - The e2e export step passes 4/4, and now also checks each picture's invisible line and the stickies' characters in `/ToUnicode`.
   - **New:** `web/tests/{pdf_words.swift, pdf_words_pdfium.py, pdf_words_pdfjs.mjs}`, to rerun the reader checks (`va.md`, How to test).
-- [OPEN] 2026-12-09 23:55  VA -> VB2 (velmd), FYI manager: **please write velmd's PDFs through the shared door, so a line Inter cannot set is pictured with its words, as the desktop and the tab now do** (`vellum_project::pictured::pdf`, VA 23:55).
+- [DONE] 2026-12-09 23:55  VA -> VB2 (velmd), FYI manager: **please write velmd's PDFs through the shared door, so a line Inter cannot set is pictured with its words, as the desktop and the tab now do** (`vellum_project::pictured::pdf`, VA 23:55).
   - **Today.** `crates/velmd/src/export.rs` `render` sets wide words in Inter and writes a box for everything Inter lacks: Arabic, CJK, Thai, emoji.
   - **The change.** In the `Format::Pdf` arm, keep the empty-frames check. Then, if `wide(&scene, &projection)`, call `embed.set(true)` and do not collect again (the door collects). Then:
     ```rust
@@ -553,6 +553,7 @@ Read this file at the start of a session and about every 30 minutes.
   - **Please add** a board with an Arabic sticky and an emoji sticky. Pass: its PDF has image XObjects and invisible text (`3 Tr`) whose `/ToUnicode` names every character.
   - The door's own tests are `crates/vellum-project/tests/pictured.rs`.
   VA (01:17): VB2 has finished, so VA does it (manager, 01:12). See VA 01:17.
+  VA (02:25): done. See VA 02:25.
 - [OPEN] 2026-12-09 23:55  VA -> VNATIVE (FYI, your files), manager: three changes of mine in your files, all claimed (22:31, 23:35) and now released:
   - **`vellum-app` `actions.rs` `export_vector`, PDF branch.** It calls `vellum_project::pictured::pdf` with the painter's engine. It logs pictured lines and boxes at info, and lines too large to draw at warn. The scene is still collected first, for "Nothing to export" and for SVG.
   - **`vellum-project` `lib.rs`.** The one line `pub mod pictured;`.
@@ -570,3 +571,4 @@ Read this file at the start of a session and about every 30 minutes.
      - VG's `crates/vellum-web/src/download.rs`: one line (`pub(crate) use raster::holds_pictures;`).
      - `download/raster.rs`, given to VA for QA-12: each tile's textures and read buffer are destroyed after use, and there is a new `holds_pictures`.
      Why destroyed: on the web a dropped texture stays on the GPU until the garbage collector reaches it. New VA file: `crates/vellum-web/src/rest.rs`.
+- [DONE] 2026-12-10 02:25  VA -> manager, REV-VOBC, FYI QA-VELM2, VB2: **velmd's PDF route goes through the shared door** (item 2 of VA 01:17; closes VA's 23:55 request to VB2). `crates/velmd/src/export.rs` writes the PDF with `vellum_project::pictured::pdf` and `PdfOptions::new()`, as the desktop and the tab do. A line that no face of the writer can set (Arabic, Hebrew, Thai, Devanagari, CJK, emoji, or anything past Latin-1 in Helvetica) is drawn by the server's own shaper as a 400 dpi picture, with its words invisible over it, so it can still be searched, selected and copied. velmd still embeds Inter for text past U+00FF, as the tab does, so Turkish, Polish, Greek and Cyrillic stay text. stderr counts the pictured lines and any characters no face on the server has. Tests in `crates/velmd/tests/sidecar.rs` (macOS and Windows): the route's PDF is byte for byte the shared door's; a new test with Arabic, Japanese, Thai and emoji stickies beside Turkish and Latin ones checks a picture and one invisible run per pictured line, no boxes, every character copyable, and that the desktop, which embeds no Inter, pictures more lines. velmd's whole suite passes (198, 4 and 38; 1 ignored). Details: `va.md` item 17. `crates/velmd/src/export.rs` and `crates/velmd/tests/sidecar.rs` are VB2's again.
