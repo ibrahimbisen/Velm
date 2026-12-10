@@ -881,23 +881,27 @@ impl Editor {
         })
     }
 
+    /// Reverses the last local edit.
+    ///
+    /// **The selection is kept**, less whatever the undo removed — as the web client keeps
+    /// it (`vellum-web` `edit.rs`, `EditState::sync`). An item keeps its id through undo and
+    /// redo even where Loro re-creates its node (`vellum_doc`'s `identity`), and the
+    /// projection keeps one `SceneId` per id, so a kept selection names the same items;
+    /// [`Self::reproject`] drops the ones that are gone. So undoing a move leaves the moved
+    /// items selected, ready for the next nudge, on both clients.
     pub fn undo(&mut self) -> Result<bool> {
         let changed = self.board.undo()?;
         if changed {
-            // Loro's undo re-creates a deleted node under a *new* id, so anything
-            // holding an id across an undo has to re-resolve. The selection is
-            // dropped rather than silently pointing at something else.
-            self.selection.clear();
             self.reproject();
             self.record()?;
         }
         Ok(changed)
     }
 
+    /// Reapplies the last undone edit. The selection is kept as [`Self::undo`] keeps it.
     pub fn redo(&mut self) -> Result<bool> {
         let changed = self.board.redo()?;
         if changed {
-            self.selection.clear();
             self.reproject();
             self.record()?;
         }
@@ -1454,22 +1458,86 @@ mod tests {
         assert_eq!(editor.locked_selected_count(), 1);
     }
 
-    /// Loro's undo replays an inverse diff rather than resurrecting a node, so an
-    /// item id does not survive an undo. Holding a stale selection across one would
-    /// point at nothing, or worse, at something else.
+    /// Undo and redo keep the selection, as the web client does: undoing a move leaves the
+    /// moved items selected, under the same `SceneId`s, so the next nudge moves them again.
     #[test]
-    fn undo_drops_the_selection_rather_than_keeping_stale_ids() {
+    fn undo_and_redo_keep_the_selection_as_the_web_does() {
         let (_home, mut editor) = editor();
-        editor.board.add(sticky(0.0, 0.0)).unwrap();
+        let a = editor.board.add(sticky(0.0, 0.0)).unwrap();
+        let b = editor.board.add(sticky(400.0, 0.0)).unwrap();
+        let c = editor.board.add(sticky(800.0, 0.0)).unwrap();
         editor.reproject();
-        editor.select_all();
-        editor.delete_selection().unwrap();
-        editor.undo().unwrap();
+        editor.select([a, b]);
+        let scenes = editor.selection().to_vec();
+        editor
+            .commit_placements(&[
+                (a, Placement::new(50.0, 0.0, 200.0, 200.0)),
+                (b, Placement::new(450.0, 0.0, 200.0, 200.0)),
+            ])
+            .unwrap();
 
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.board().item(a).unwrap().placement.x, 0.0);
+        assert_eq!(editor.selected_ids(), vec![a, b], "undo dropped the selection");
+        assert_eq!(editor.selection(), scenes.as_slice(), "the selection was renumbered");
+        assert!(editor.redo().unwrap());
+        assert_eq!(editor.board().item(a).unwrap().placement.x, 50.0);
+        assert_eq!(editor.selected_ids(), vec![a, b], "redo dropped the selection");
+        assert!(!editor.selected_ids().contains(&c));
+    }
+
+    /// What an undo or a redo takes off the board leaves the selection; what it brings back
+    /// comes back unselected, under its own id — the web's rule, item for item.
+    #[test]
+    fn undo_keeps_what_is_still_there_and_drops_what_it_took_away() {
+        let (_home, mut editor) = editor();
+        let a = editor.board.add(sticky(0.0, 0.0)).unwrap();
+        editor.reproject();
+        let made = editor.edit(|board| Ok(board.add(sticky(400.0, 0.0))?)).unwrap();
+        editor.select([a, made]);
+
+        // Undoing the creation takes `made` away, and out of the selection; `a` stays.
+        assert!(editor.undo().unwrap());
+        assert!(!editor.board().contains(made));
+        assert_eq!(editor.selected_ids(), vec![a]);
+        // Redoing it brings `made` back under its id, not selected; `a` still is.
+        assert!(editor.redo().unwrap());
+        assert!(editor.board().contains(made));
+        assert_eq!(editor.selected_ids(), vec![a]);
+
+        // A delete undone: the items are back under their ids, and nothing is selected,
+        // because the delete had already emptied the selection.
+        editor.select([a, made]);
+        assert_eq!(editor.delete_selection().unwrap(), 2);
+        assert!(editor.undo().unwrap());
+        assert!(editor.board().contains(a) && editor.board().contains(made));
         assert!(editor.selection().is_empty());
         for (id, _) in editor.projection().iter() {
             assert!(editor.projection().get(*id).is_some());
         }
+    }
+
+    /// The case that used to renumber everything: undoing the first edit after a change
+    /// from another machine, which Loro does by re-creating every node on the board. The
+    /// ids hold, so the selection does too.
+    #[test]
+    fn undo_after_a_remote_change_keeps_the_selection() {
+        let (_home, mut editor) = editor();
+        let mine = editor.board.add(sticky(0.0, 0.0)).unwrap();
+        editor.reproject();
+        let mut other = Board::from_bytes(&editor.board().to_bytes().unwrap()).unwrap();
+        let at = editor.board().version();
+        let theirs = other.add(sticky(400.0, 0.0)).unwrap();
+        editor.apply_remote(&other.export_since(&at).unwrap()).unwrap();
+        editor.select([mine, theirs]);
+        let scenes = editor.selection().to_vec();
+
+        editor.commit_placements(&[(mine, Placement::new(90.0, 0.0, 200.0, 200.0))]).unwrap();
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.board().item(mine).unwrap().placement.x, 0.0);
+        assert_eq!(editor.board().item_ids(), vec![mine, theirs]);
+        assert_eq!(editor.selected_ids(), vec![mine, theirs], "the selection did not hold");
+        assert_eq!(editor.selection(), scenes.as_slice());
     }
 
     /// The drag path, end to end. Every frame moves the projection and nothing else;
