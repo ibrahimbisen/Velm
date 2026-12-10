@@ -304,7 +304,7 @@ not save and takes no restore point.
 | Ask | Answer |
 | --- | --- |
 | `format=svg` | `image/svg+xml`: the desktop's own SVG export of the board, byte for byte |
-| `format=pdf` | `application/pdf`: the desktop's PDF, one page a frame. A board whose words hold a character past U+00FF embeds the bundled Inter (the tab's fix; the desktop prints `?`) |
+| `format=pdf` | `application/pdf`: one page a frame, written through the same door as the desktop's and the tab's PDF (`vellum_project::pictured::pdf`). A line no embedded face can set (Arabic, Hebrew, Thai, Devanagari, CJK, emoji) is a 400 dpi picture with its words invisible over it, so it can still be searched and copied. A board whose words hold a character past U+00FF embeds the bundled Inter, as the tab does, so Turkish, Polish, Greek and Cyrillic stay text; a Latin-1 board gets the desktop's bytes |
 | `format=png[&scale=s]` | `image/png`: that SVG drawn on the CPU by resvg over the board's colour (the light canvas if it has none), `s` pixels a board unit (default 2), within 8192 px a side and 20 MP |
 | `&frame=<item id>` | only that frame and what is in it |
 
@@ -330,4 +330,7 @@ is ever opened, whatever an `href` names.
   stub C compiler and archiver: the C in `ring` and in bundled SQLite was not compiled, and
   nothing was linked. Not run on Windows: the tests, the console-event handler, the process-handle
   parent watch, `LockFileEx`, and the closed-pipe behaviour.
-- **Linux:** the Unix code paths are shared with macOS, but nothing was built or run on Linux.
+- **Linux:** the Unix code paths are shared with macOS. `cargo check --tests` and clippy
+  `--all-targets -D warnings` for `x86_64-unknown-linux-gnu` pass (same stub toolchain, nothing
+  linked). The four tests that compare with the desktop app do not build there (the desktop does
+  not support Linux); nothing was run on Linux.

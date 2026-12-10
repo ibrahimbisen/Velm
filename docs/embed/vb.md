@@ -126,9 +126,29 @@ requests that came through coordination.md).
       clippy `--all-targets -D warnings` for Linux and Windows, and natively clippy and
       `cargo test -p velmd` (198 unit, 4 Rule Zero and 37 sidecar tests, as before).
 
+18. **Resumed 2026-12-10 (new Mac, `$OBC/velm`).** Every open request to VB in
+    `coordination.md` was already built; each was checked at HEAD and marked [DONE] with its
+    commit: the export route (52b9812, PDF door 8677447), the desktop's filing merge
+    (`push.rs` 747aeac, `vellum_store::filing` 4604ed3), `vellum-words` (52b9812), the
+    `vellum-link` addresses and QA-7 (fb0c009, 5e76095), the schema-1 stamp (52b9812), and
+    VNATIVE's `snap.rs` move (3e6793b, no `gpu` gate, no `#[path]` include left).
+    - Fixed: two `accounts` rate-limit tests failed under load. The username is stamped before
+      the password is verified, and a debug verify on a busy machine took over a second, so the
+      "at once" second attempt came after the interval. The tests now move the stamp to "now"
+      after asserting it exists (`stamped_just_now`), so they still fail when nothing is stamped.
+    - `sidecar.md`: the PDF row says the shared door (pictured lines with invisible words, Inter
+      for text past U+00FF); the Linux line says what was checked.
+    - Runs: velmd 198 unit, 38 sidecar (1 ignored), 4 Rule Zero; vellum-store 128; vellum-link
+      37; vellum-words 4; `vellum-app` `push::` 23; `vellum-project` `snap::` 16; clippy
+      `-D warnings` clean for velmd, vellum-store, vellum-link, vellum-words.
+
 ## Next
 
 - Run the velmd tests on a real Windows machine or in CI. Only the compile was checked here.
+- Optional: a `POST /api/v1/library` over a `library.json` that will not parse writes the three
+  filing keys over it, so the desktop-only keys in it are lost (QA-VELM2, "Noted, not bugs").
+  The desktop's `Library::open` does the same, so it is parity; keeping a copy of the unreadable
+  file first would be the fix for both.
 - Optional hardening: refuse `?token=` in sidecar mode. The embed never uses it
   (`protocol.md`), but the standalone pages do on a normal server. Ask VA first.
 
@@ -163,24 +183,23 @@ requests that came through coordination.md).
 ## How to test
 
 ```sh
-. ~/.cargo/env
-cd ~/Developer/velm
-~/Developer/velm-lock.sh cargo test -p velmd -p vellum-store
-~/Developer/velm-lock.sh cargo clippy -p velmd -p vellum-store --all-targets
-~/Developer/velm-lock.sh cargo test --workspace --no-fail-fast    # the whole workspace
+. /Users/ibrahimbisen/OBC-Finish/tools/env.sh
+cd $OBC/velm
+$OBC/tools/heavy.sh cargo test -p velmd -p vellum-store -p vellum-link -p vellum-words --no-fail-fast
+$OBC/tools/heavy.sh cargo clippy -p velmd -p vellum-store -p vellum-link -p vellum-words --all-targets -- -D warnings
+$OBC/tools/heavy.sh cargo test -p vellum-app --lib push::     # the desktop's filing rounds
+$OBC/tools/heavy.sh cargo test --workspace --no-fail-fast       # the whole workspace
 # the tab's feature set, and the docs
-~/Developer/velm-lock.sh cargo test -p vellum-link --no-default-features
-~/Developer/velm-lock.sh cargo clippy -p vellum-project --no-default-features --all-targets
-~/Developer/velm-lock.sh cargo clippy -p vellum-link --no-default-features --all-targets
-~/Developer/velm-lock.sh env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p velmd \
+$OBC/tools/heavy.sh cargo test -p vellum-link --no-default-features
+$OBC/tools/heavy.sh env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p velmd \
   -p vellum-store -p vellum-link -p vellum-words
 ```
 
 Run one by hand. Any temp folder works, but never the native app's folder (velmd refuses it):
 
 ```sh
-VELMD_TOKEN=$(openssl rand -hex 32) ~/Developer/.cargo-target-velm/debug/velmd serve \
-  --sidecar --data-dir /tmp/velm-try --app-origin http://localhost:5173 --no-stdin-watch
+VELMD_TOKEN=$(openssl rand -hex 32) $OBC/target/velm/debug/velmd serve \
+  --sidecar --data-dir $OBC/data/velm-vb/try --app-origin http://localhost:5173 --no-stdin-watch
 # stdout: {"velmd":"ready","port":…}; stop it with Ctrl-C, or POST /api/v1/shutdown with the token
 ```
 

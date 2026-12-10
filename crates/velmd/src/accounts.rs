@@ -4260,6 +4260,20 @@ mod tests {
 
     // ----- rate limiting --------------------------------------------------------------------
 
+    /// Asserts that the last attempt stamped `user`, then moves that stamp to this instant.
+    ///
+    /// ⚠ **The stamp is taken before the password is verified**, and a debug build's verify
+    /// on a loaded machine (many test binaries at once) has taken over a second, so a second
+    /// attempt "at once" arrived after the interval and both tests below failed with nothing
+    /// wrong. Moving the stamp to now makes "inside a second" true by construction; the
+    /// assertion still fails when the attempt stamped nothing.
+    fn stamped_just_now(store: &mut Accounts, user: &str) -> Instant {
+        assert!(store.attempts.contains_key(user), "the attempt on {user} was not stamped");
+        let now = Instant::now();
+        store.attempts.insert(user.to_owned(), now);
+        now
+    }
+
     #[test]
     fn two_attempts_on_one_username_inside_a_second_are_refused_without_a_lockout() {
         let mut store = Accounts::open(&scratch("min-interval"));
@@ -4269,7 +4283,7 @@ mod tests {
             store.sign_in("owner", "wrong-but-long-enough", &client_at(SOMEWHERE), false),
             Outcome::Wrong
         ));
-        let stamped = store.attempts["owner"];
+        let stamped = stamped_just_now(&mut store, "owner");
         assert!(
             matches!(store.sign_in("owner", "a-long-enough-passphrase", &client_at(SOMEWHERE), false), Outcome::Throttled),
             "the one-second interval did not apply"
@@ -4304,6 +4318,7 @@ mod tests {
         let mut store = Accounts::open(&scratch("interval-unknown"));
         found(&mut store, "owner", "a-long-enough-passphrase");
         assert!(matches!(store.sign_in("nobody", "a-long-enough-passphrase", &client_at(SOMEWHERE), false), Outcome::Wrong));
+        stamped_just_now(&mut store, "nobody");
         assert!(
             matches!(store.sign_in("nobody", "a-long-enough-passphrase", &client_at(SOMEWHERE), false), Outcome::Throttled),
             "an unknown username was not stamped, so the limiter tells them apart"
