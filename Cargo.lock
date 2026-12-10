@@ -5786,6 +5786,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tl",
  "unicode-linebreak",
+ "unicode-script",
 ]
 
 [[package]]
