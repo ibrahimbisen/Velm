@@ -113,6 +113,14 @@ thread_local! {
     static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
 }
 
+/// Whether an export is under way with pictures it uploaded for its tiles: a hidden board
+/// keeps its pictures while one is (`rest.rs`), or the tiles still to draw would lose them.
+pub(crate) fn holds_pictures() -> bool {
+    JOB.with(|slot| {
+        slot.try_borrow().map_or(true, |held| held.as_ref().is_some_and(|job| !job.uploaded.is_empty()))
+    })
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Options {
@@ -359,6 +367,11 @@ pub async fn velm_raster_read() -> Result<js_sys::Uint8Array, JsValue> {
 pub fn velm_raster_end() {
     let job = JOB.with(|slot| slot.try_borrow_mut().ok().and_then(|mut held| held.take()));
     let Some(mut job) = job else { return };
+    // A tile drawn and never read (a cancelled export): its buffer goes back to the GPU now,
+    // not when the garbage collector reaches it.
+    if let Some(reading) = job.reading.take() {
+        reading.buffer.destroy();
+    }
     if job.uploaded.is_empty() {
         return;
     }
@@ -651,7 +664,7 @@ fn draw(viewer: &mut crate::Viewer, job: &Job, tile: &tiles::Tile) -> Result<Rea
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let msaa = crate::make_msaa(device, format, tile_width, tile_height);
+    let msaa = crate::Msaa::new(device, format, tile_width, tile_height);
     let clear = if job.ground == Ground::Transparent {
         wgpu::Color::TRANSPARENT
     } else {
@@ -673,7 +686,7 @@ fn draw(viewer: &mut crate::Viewer, job: &Job, tile: &tiles::Tile) -> Result<Rea
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("velm-export-tile"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &msaa,
+                view: &msaa.view,
                 resolve_target: Some(&view),
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -711,6 +724,10 @@ fn draw(viewer: &mut crate::Viewer, job: &Job, tile: &tiles::Tile) -> Result<Rea
         },
     );
     queue.submit(Some(encoder.finish()));
+    // Destroyed once submitted (`destroy` waits for the GPU): dropped, each tile's 4 MB target
+    // and 16 MB of samples stayed on the GPU until the page's garbage collector reached them.
+    target.destroy();
+    msaa.destroy();
 
     let (send, done) = futures_channel::oneshot::channel();
     buffer
@@ -732,46 +749,55 @@ fn draw(viewer: &mut crate::Viewer, job: &Job, tile: &tiles::Tile) -> Result<Rea
 impl Reading {
     /// Waits for the GPU, then repacks the rows as straight RGBA.
     async fn finish(self) -> Result<Vec<u8>, String> {
-        match self.done.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                return Err(format!(
-                    "The GPU declined to hand the picture back: {error}"
-                ));
-            }
-            Err(_) => return Err("The GPU never handed the picture back.".to_owned()),
-        }
-        let mapped = self
-            .buffer
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|error| format!("The picture could not be read: {error:?}"))?;
-        let row = (self.width * 4) as usize;
-        let mut pixels = Vec::with_capacity(row * self.height as usize);
-        for y in 0..self.height as usize {
-            let start = y * self.stride as usize;
-            let Some(source) = mapped.get(start..start + row) else {
-                return Err("The picture came back shorter than it was drawn.".to_owned());
-            };
-            for pixel in source.chunks_exact(4) {
-                let (r, g, b, a) = if self.bgra {
-                    (pixel[2], pixel[1], pixel[0], pixel[3])
-                } else {
-                    (pixel[0], pixel[1], pixel[2], pixel[3])
-                };
-                if self.transparent {
-                    pixels.extend_from_slice(&straighten(r, g, b, a));
-                } else {
-                    // Opaque by construction — cleared opaque and blended over it — so the alpha
-                    // is written as exactly opaque rather than trusted to have stayed at 255.
-                    pixels.extend_from_slice(&[r, g, b, 255]);
-                }
-            }
-        }
-        drop(mapped);
-        self.buffer.unmap();
-        Ok(pixels)
+        let Self { buffer, done, width, height, stride, bgra, transparent } = self;
+        let pixels = match done.await {
+            Ok(Ok(())) => repack(&buffer, width, height, stride, bgra, transparent),
+            Ok(Err(error)) => Err(format!("The GPU declined to hand the picture back: {error}")),
+            Err(_) => Err("The GPU never handed the picture back.".to_owned()),
+        };
+        // ⚠ Destroyed, not dropped: on the web a dropped buffer stays on the GPU until the
+        // page's garbage collector reaches its handle — 4 MB for every tile of an export.
+        buffer.destroy();
+        pixels
     }
+}
+
+/// The mapped rows of `buffer` as straight RGBA, `width` × `height`, `stride` bytes a row.
+fn repack(
+    buffer: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bgra: bool,
+    transparent: bool,
+) -> Result<Vec<u8>, String> {
+    let mapped = buffer
+        .slice(..)
+        .get_mapped_range()
+        .map_err(|error| format!("The picture could not be read: {error:?}"))?;
+    let row = (width * 4) as usize;
+    let mut pixels = Vec::with_capacity(row * height as usize);
+    for y in 0..height as usize {
+        let start = y * stride as usize;
+        let Some(source) = mapped.get(start..start + row) else {
+            return Err("The picture came back shorter than it was drawn.".to_owned());
+        };
+        for pixel in source.chunks_exact(4) {
+            let (r, g, b, a) = if bgra {
+                (pixel[2], pixel[1], pixel[0], pixel[3])
+            } else {
+                (pixel[0], pixel[1], pixel[2], pixel[3])
+            };
+            if transparent {
+                pixels.extend_from_slice(&straighten(r, g, b, a));
+            } else {
+                // Opaque by construction — cleared opaque and blended over it — so the alpha
+                // is written as exactly opaque rather than trusted to have stayed at 255.
+                pixels.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    Ok(pixels)
 }
 
 /// Premultiplied to straight alpha, rounding to nearest. PNG stores straight alpha; the board is

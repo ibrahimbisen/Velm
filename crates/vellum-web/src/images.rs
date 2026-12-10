@@ -138,6 +138,14 @@ impl ImageLayer {
         }
     }
 
+    /// Forgets every picture the GPU held, after `TextureManager::clear` gave them all back (a
+    /// board asleep while hidden, `rest.rs`): each is fetched and decoded again the next time
+    /// it is drawn. One still being fetched or decoded lands as usual; one that could not be
+    /// decoded stays that way.
+    pub fn forget_all(&mut self) {
+        self.states.retain(|_, state| !matches!(state, State::Ready(..)));
+    }
+
     /// Upload what has arrived. Called once per frame, before the draw list is built.
     pub fn drain(
         &mut self,

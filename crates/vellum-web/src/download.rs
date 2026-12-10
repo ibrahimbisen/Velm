@@ -36,6 +36,8 @@ mod raster;
 mod reveal;
 mod vector;
 
+pub(crate) use raster::holds_pictures;
+
 /// One board, in one format, or an empty string.
 ///
 /// `format` is `"svg"` or `"csv"`. The answer is the file's own text. An SVG from here has a

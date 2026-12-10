@@ -102,6 +102,7 @@ mod input;
 mod handles;
 mod shapes;
 mod strokes;
+mod rest;
 mod text;
 /// Public so its hooks (`on_canvas`, `legible`) are API for the sibling layers that adopt them,
 /// rather than dead code until each one does. Pure: `tests/theme_mode.rs` runs it natively.
@@ -130,7 +131,12 @@ struct Viewer {
     /// [`vellum_render::BOARD_SAMPLES`], and WebGPU rejects a pipeline whose sample count
     /// does not match the pass -- which is exactly how this was found: the GPU refused
     /// `vellum-quad` against a single-sampled pass and the board drew nothing at all.
-    msaa: wgpu::TextureView,
+    /// 1×1 while the board rests ([`rest`]).
+    msaa: Msaa,
+    /// How much of its GPU memory the board has given back while hidden ([`rest`]).
+    rest: rest::Rest,
+    /// Whether resting hid the canvas, which the next frame that reaches it shows again.
+    canvas_hidden: bool,
     /// The document itself, kept rather than dropped after the first projection.
     ///
     /// ⚠ It used to be dropped: `boot` parsed the snapshot, built the projection and let the
@@ -500,6 +506,9 @@ pub fn boot_status() -> String {
 #[wasm_bindgen]
 pub fn set_paused(paused: bool) {
     PAUSED.with(|cell| cell.set(paused));
+    // Hidden: the GPU memory goes back after a grace. Shown: a rested board is drawn at once,
+    // which brings it back (`rest`).
+    rest::follow();
     if !paused
         && !LOOPING.with(std::cell::Cell::get)
         && VIEWER.with(|slot| slot.borrow().is_some())
@@ -1078,7 +1087,7 @@ async fn boot(
     surface.configure(&device, &config);
 
     let renderer = Renderer::new(&device, format);
-    let msaa = make_msaa(&device, format, width, height);
+    let msaa = Msaa::new(&device, format, width, height);
     let background = board.background();
     // The theme the page asked for before boot — `set_theme` is safe to call first, and the
     // host does — so the very first frame is already the right colour.
@@ -1108,6 +1117,8 @@ async fn boot(
         config,
         renderer,
         msaa,
+        rest: rest::Rest::Awake,
+        canvas_hidden: false,
         board,
         projection,
         camera,
@@ -1188,6 +1199,9 @@ async fn boot(
     // logic is right, and no edit ever leaves the tab. It also arms the `pagehide` flush,
     // which is the one thing standing between a closed tab and a lost edit.
     push::drive();
+    // A hidden board gives its GPU memory back (`rest`): the page's own hiding is listened
+    // for from here, and a board that booted hidden starts its timers now.
+    rest::attach();
     Ok(())
 }
 
@@ -1196,24 +1210,40 @@ async fn boot(
 /// `RENDER_ATTACHMENT` only, and the pass stores `Discard`: on a tile-based GPU -- every
 /// Apple one, which is what an iPad is -- the samples then never reach memory at all, so 4x
 /// MSAA costs bandwidth it never spends. That reasoning is `vellum-render`'s, not new here.
-fn make_msaa(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    width: u32,
-    height: u32,
-) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
+///
+/// ⚠ The texture is kept beside its view so it can be **destroyed** when it is replaced or done
+/// with. On the web a dropped texture stays on the GPU until the page's garbage collector
+/// reaches its handle — four samples a pixel of the whole canvas, 52 MB at 2x on an 1100×740
+/// one (REV-VOBC 23:10).
+pub(crate) struct Msaa {
+    texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl Msaa {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("velm-msaa"),
-            size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: vellum_render::BOARD_SAMPLES,
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
-        })
-        .create_view(&wgpu::TextureViewDescriptor::default())
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { texture, view, width, height }
+    }
+
+    /// Gives the samples back to the GPU, once the work already submitted with them is done.
+    /// Not to be drawn into after this.
+    pub(crate) fn destroy(&self) {
+        self.texture.destroy();
+    }
 }
 
 /// `?zoom=`, `?cx=`, `?cy=` — a camera, for comparing against the desktop app.
@@ -1243,8 +1273,11 @@ fn size_of(canvas: &web_sys::HtmlCanvasElement, window: &web_sys::Window) -> (u3
     let rect = canvas.get_bounding_client_rect();
     let width = ((rect.width() * ratio).round() as u32).max(1);
     let height = ((rect.height() * ratio).round() as u32).max(1);
-    canvas.set_width(width);
-    canvas.set_height(height);
+    // A resting board keeps its canvas at 1×1 until it wakes (`rest`), which sizes it again.
+    if !rest::resting() {
+        canvas.set_width(width);
+        canvas.set_height(height);
+    }
     (width, height)
 }
 
@@ -1293,6 +1326,15 @@ async fn fetch_board(url: &str) -> Result<Vec<u8>, BootError> {
     Ok(js_sys::Uint8Array::new(&buffer).to_vec())
 }
 
+/// One frame, now: the density followed, then the board drawn. The frame loop's body, and what
+/// draws a hidden board the moment it is shown again (`rest::follow`), which wakes it first.
+fn draw_now(viewer: &RefCell<Viewer>) {
+    follow_density(viewer);
+    if let Ok(mut viewer) = viewer.try_borrow_mut() {
+        viewer.frame();
+    }
+}
+
 fn schedule_frame() {
     LOOPING.with(|cell| cell.set(true));
     let closure = Closure::<dyn FnMut()>::once(move || {
@@ -1305,8 +1347,7 @@ fn schedule_frame() {
         }
         VIEWER.with(|slot| {
             if let Some(viewer) = slot.borrow().as_ref() {
-                follow_density(viewer);
-                viewer.borrow_mut().frame();
+                draw_now(viewer);
             }
         });
         schedule_frame();
@@ -1325,6 +1366,10 @@ fn schedule_frame() {
 struct Readback {
     buffer: wgpu::Buffer,
     done: futures_channel::oneshot::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    /// What the frame was drawn into, destroyed once it is read: on the web a dropped texture
+    /// stays on the GPU until the garbage collector reaches it.
+    target: wgpu::Texture,
+    msaa: Msaa,
 }
 
 impl Readback {
@@ -1337,16 +1382,19 @@ impl Readback {
     async fn count(self) -> Option<u32> {
         // On the web the device is ticked by the browser, so there is nothing to poll; the
         // callback arrives when the queue drains.
-        match self.done.await {
-            Ok(Ok(())) => {}
-            _ => return None,
-        }
-        let Ok(data) = self.buffer.slice(..).get_mapped_range() else { return None };
-        // Cleared to black, so anything not black is something the renderer drew.
-        let painted = data.chunks_exact(4).filter(|p| p[0] > 4 || p[1] > 4 || p[2] > 4).count();
-        drop(data);
-        self.buffer.unmap();
-        Some(painted as u32)
+        let mapped = matches!(self.done.await, Ok(Ok(())));
+        self.target.destroy();
+        self.msaa.destroy();
+        let painted = if mapped {
+            self.buffer.slice(..).get_mapped_range().ok().map(|data| {
+                // Cleared to black, so anything not black is something the renderer drew.
+                data.chunks_exact(4).filter(|p| p[0] > 4 || p[1] > 4 || p[2] > 4).count() as u32
+            })
+        } else {
+            None
+        };
+        self.buffer.destroy();
+        painted
     }
 }
 
@@ -1378,7 +1426,7 @@ impl Viewer {
             view_formats: &[],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let msaa = make_msaa(&self.device, format, SIDE, SIDE);
+        let msaa = Msaa::new(&self.device, format, SIDE, SIDE);
 
         // The same camera the canvas uses, squared to the readback target so the fitted
         // board lands inside it.
@@ -1417,7 +1465,7 @@ impl Viewer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("velm-self-check"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &msaa,
+                    view: &msaa.view,
                     resolve_target: Some(&view),
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -1457,7 +1505,7 @@ impl Viewer {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = send.send(result);
             });
-        Some(Readback { buffer: readback, done: recv })
+        Some(Readback { buffer: readback, done: recv, target, msaa })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -1467,15 +1515,24 @@ impl Viewer {
         }
         self.config.width = width;
         self.config.height = height;
+        self.camera
+            .set_viewport(ScreenSize::new(width as f64, height as f64));
+        // A resting board keeps its 1×1 canvas and samples; waking configures both at this
+        // size (`rest`).
+        if self.rest != rest::Rest::Awake {
+            return;
+        }
         self.surface.configure(&self.device, &self.config);
         // Rebuilt with the surface. An MSAA attachment left at the old size makes every
         // frame after a resize a validation error, and the board silently stops drawing.
-        self.msaa = make_msaa(&self.device, self.config.format, width, height);
-        self.camera
-            .set_viewport(ScreenSize::new(width as f64, height as f64));
+        self.msaa.destroy();
+        self.msaa = Msaa::new(&self.device, self.config.format, width, height);
     }
 
     fn frame(&mut self) {
+        // A board drawn while it rests has just been shown again: its canvas, samples and glyph
+        // pages come back first (`rest`).
+        self.wake();
         // A locale the page changed since the last frame (`velm_set_locale`). When it changes
         // the language Han is read in, the text layer dropped its blocks; tables, mind maps
         // and kanban keep their own shaped words, so theirs go too.
@@ -1909,7 +1966,7 @@ impl Viewer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("board"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.msaa,
+                    view: &self.msaa.view,
                     resolve_target: Some(&view),
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -1928,5 +1985,10 @@ impl Viewer {
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
+        // In the same task as the present, so the canvas comes back with this frame on it.
+        if self.canvas_hidden {
+            rest::show_canvas(true);
+            self.canvas_hidden = false;
+        }
     }
 }
