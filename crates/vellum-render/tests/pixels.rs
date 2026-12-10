@@ -282,6 +282,70 @@ fn a_cropped_texture_samples_the_region_it_names() {
     assert_near(pixel(&pixels, 48, 48), [255, 255, 0, 255], 2, "bottom-right");
 }
 
+/// A board nobody is looking at gives its GPU memory back (`vellum-web`'s `rest.rs`):
+/// [`GlyphAtlas::release`](vellum_render::GlyphAtlas::release) and
+/// [`TextureManager::clear`](vellum_render::TextureManager::clear) destroy every glyph page and
+/// every picture and void what they handed out — and the same renderer draws glyphs and
+/// pictures again once they are prepared and uploaded anew. Twice round, so the second draw is
+/// from pages and textures made after a release.
+#[test]
+fn released_glyph_pages_and_pictures_come_back_and_draw() {
+    use vellum_render::AtlasKind;
+    use vellum_text::{GlyphContent, GlyphImage, LayoutParams, StyledText, TextEngine};
+
+    let Some((device, queue)) = common::gpu() else {
+        return common::skipped("the release check");
+    };
+    let mut renderer = renderer(device);
+    let Ok(mut engine) = TextEngine::new() else {
+        eprintln!("no system fonts; skipping the release check");
+        return;
+    };
+    let layout = engine.layout(&StyledText::plain("H"), &LayoutParams::default());
+    let key = layout.glyphs().next().expect("H shapes to one glyph").physical((0.0, 0.0), 1.0).key;
+    // An 8x8 block of ink above the baseline, and a 16x16 red picture.
+    let glyph = GlyphImage {
+        content: GlyphContent::Coverage,
+        width: 8,
+        height: 8,
+        left: 0,
+        top: 8,
+        data: vec![255; 64],
+    };
+    let red: Vec<u8> = (0..16 * 16).flat_map(|_| [255, 0, 0, 255]).collect();
+
+    for round in 0..2 {
+        renderer
+            .atlas_mut()
+            .prepare(device, queue, &[(key, glyph.clone())])
+            .expect("one 8x8 glyph must fit");
+        let slot = *renderer.atlas().slot(key).expect("the glyph is resident");
+        assert_eq!(renderer.atlas().pages(AtlasKind::Coverage), 1, "round {round}");
+        let picture = renderer
+            .textures_mut()
+            .upload(device, queue, &ImageSource::new(16, 16, &red))
+            .expect("the picture uploads");
+
+        let mut list = DrawList::new();
+        list.view(screen());
+        list.push_image(picture, ImageInstance::new([0.0, 0.0], [32.0, 32.0], UvRect::FULL));
+        // Pen on the baseline at y = 48, so the ink covers rows 40..48 and columns 40..48.
+        list.push_glyph(&slot, (40, 48), GREEN);
+        let pixels = render(device, queue, &mut renderer, &list);
+        assert_near(pixel(&pixels, 16, 16), OPAQUE_RED, 2, &format!("the picture, round {round}"));
+        assert_eq!(pixel(&pixels, 44, 44), OPAQUE_GREEN, "the glyph, round {round}");
+        assert_eq!(pixel(&pixels, 52, 44), CLEAR, "nothing right of the glyph, round {round}");
+
+        renderer.atlas_mut().release();
+        renderer.textures_mut().clear();
+        assert_eq!(renderer.atlas().pages(AtlasKind::Coverage), 0, "every page went, round {round}");
+        assert_eq!(renderer.atlas().pages(AtlasKind::Color), 0);
+        assert!(renderer.atlas().is_empty() && renderer.atlas().slot(key).is_none());
+        assert!(!renderer.textures().contains(picture), "a cleared picture's id is void");
+        assert_eq!((renderer.textures().len(), renderer.textures().resident_bytes()), (0, 0));
+    }
+}
+
 /// Atlas rows are stored top-down and `v` increases downwards, so a glyph must arrive
 /// the way up it was rasterised. The bitmap here has ink in its **top** row only; if
 /// the pairing of quad corner to UV corner were reversed the ink would appear at the

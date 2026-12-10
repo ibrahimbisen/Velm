@@ -328,6 +328,23 @@ impl GlyphAtlas {
         self.frame += 1;
     }
 
+    /// Gives every page back to the GPU and forgets every glyph: for a board nobody is
+    /// looking at (`vellum-web` rests a hidden tab). The next [`Self::prepare`] makes the
+    /// pages it needs again from the bitmaps it is handed, as the first one did.
+    ///
+    /// ⚠ **Destroyed, not just dropped.** On the web a dropped texture is freed only when
+    /// the page's garbage collector reaches its handle, which for a page sitting idle in a
+    /// hidden tab can be never.
+    pub fn release(&mut self) {
+        for surface in [&mut self.coverage, &mut self.color] {
+            for page in surface.pages.drain(..) {
+                page.texture.destroy();
+            }
+        }
+        self.entries.clear();
+        self.blank.clear();
+    }
+
     /// Where `key` lives, if it is resident. Does not mark it as used — that is
     /// [`Self::prepare`]'s job, which happens before any draw is built.
     pub fn slot(&self, key: GlyphKey) -> Option<&AtlasSlot> {

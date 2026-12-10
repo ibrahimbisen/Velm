@@ -529,14 +529,22 @@ impl TextureManager {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("vellum-image-demote"),
             });
+            let mut replaced = Vec::new();
             for (id, levels) in demotions {
-                if self.demote(device, &mut encoder, id, levels) {
+                if let Some(old) = self.demote(device, &mut encoder, id, levels) {
+                    replaced.push(old);
                     demoted += 1;
                 }
             }
             // One submission for the whole frame's demotions: each is a handful of
             // small copies, and a submit per texture would cost more than the copies.
             queue.submit([encoder.finish()]);
+            // The textures copied out of, destroyed once the copies are submitted (`destroy`
+            // waits for them). Dropped, they stayed on the GPU on the web until the page's
+            // garbage collector reached them.
+            for old in replaced {
+                old.destroy();
+            }
         }
 
         self.report(demoted);
@@ -566,16 +574,19 @@ impl TextureManager {
     /// 0 of the new one should hold — so this is a run of `copy_texture_to_texture`
     /// and no decode, no filtering and no round trip through RAM. The [`TextureId`],
     /// and therefore every reference the caller holds, survives.
+    ///
+    /// Answers the texture it replaced, which `encoder` still copies out of: the caller
+    /// destroys it once `encoder` is submitted. `None` when nothing was demoted.
     fn demote(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         id: TextureId,
         levels: u32,
-    ) -> bool {
-        let Some(resident) = self.resident.get_mut(&id) else { return false };
+    ) -> Option<wgpu::Texture> {
+        let resident = self.resident.get_mut(&id)?;
         if levels == 0 || levels >= resident.levels {
-            return false;
+            return None;
         }
 
         let width = (resident.width >> levels).max(1);
@@ -610,12 +621,12 @@ impl TextureManager {
         let bytes = chain_bytes(width, height);
         self.bytes = self.bytes + bytes - resident.bytes;
         resident.bind_group = bind(device, &self.layout, &view, &self.sampler, "vellum-image");
-        resident.texture = texture;
+        let old = std::mem::replace(&mut resident.texture, texture);
         resident.width = width;
         resident.height = height;
         resident.levels = remaining;
         resident.bytes = bytes;
-        true
+        Some(old)
     }
 
     /// Frees textures until residency is within budget, and returns what went.
@@ -655,7 +666,13 @@ impl TextureManager {
             if self.bytes <= self.budget.max_bytes {
                 break;
             }
-            self.resident.remove(&candidate.id);
+            // ⚠ Destroyed, not just dropped: on the web a dropped texture stays on the GPU
+            // until the page's garbage collector reaches its handle, so the budget counted it
+            // gone while it was still there. Nothing drawn this frame is evicted (above), and
+            // earlier frames are already submitted, which `destroy` waits for.
+            if let Some(resident) = self.resident.remove(&candidate.id) {
+                resident.texture.destroy();
+            }
             self.bytes -= candidate.bytes;
             evicted.push(candidate.id);
         }
@@ -678,14 +695,19 @@ impl TextureManager {
         match self.resident.remove(&id) {
             Some(resident) => {
                 self.bytes -= resident.bytes;
+                resident.texture.destroy();
                 true
             }
             None => false,
         }
     }
 
+    /// Gives every texture back to the GPU — for a board nobody is looking at
+    /// (`vellum-web` rests a hidden tab). Every [`TextureId`] handed out so far is void.
     pub fn clear(&mut self) {
-        self.resident.clear();
+        for (_, resident) in self.resident.drain() {
+            resident.texture.destroy();
+        }
         self.pending_refinement.clear();
         self.bytes = 0;
     }
