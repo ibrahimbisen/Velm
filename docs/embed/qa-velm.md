@@ -108,7 +108,7 @@ the SVG's bytes to the host (`velm:save-file`). protocol.md §1's header CSP on 
 | VD could not verify | Answer |
 |---|---|
 | WKWebView origin | `tauri://localhost`, secure, not opaque |
-| File downloads (export) in WKWebView | Broken twice before 18:04: QA-1 (WebKit refused the blob download: frame-src; **fixed by VA 18:04**) and QA-2 (wry cancels it: no `on_download`; **open**). The `files: "host"` path works in WKWebView for all five formats — that is the fix on OBC's side |
+| File downloads (export) in WKWebView | Broken twice before 18:04: QA-1 (WebKit refused the blob download: frame-src; **fixed by VA 18:04**) and QA-2 (wry cancels it: no `on_download`; **fixed** by OBC sending `files: "host"`, confirmed 2026-12-10). The `files: "host"` path works in WKWebView for all five formats — that is the fix on OBC's side |
 | Electron Local Network Access to 127.0.0.1 | Not a problem in Electron 45.3.0 / Chromium 156 with OBC's set-up: no prompt, no block, packaged and dev |
 | The Tauri shim forwarding velm events | By inspection: `RENDERER_EVENTS` holds the three events; main.rs emits them as `codebot://ipc`; the shim forwards every channel; `RENDERER_METHODS` holds the eight methods; the preload's channel names match. Not run (no shell build here). One gap: QA-5 |
 
@@ -140,17 +140,17 @@ same-origin tab draws at the display's rate.
 | ID | Severity | Status | Owner | Test |
 |---|---|---|---|---|
 | QA-1 | High | **fixed 18:04**, confirmed in WKWebView | VA | `web/tests/qa_export_csp.test.mjs` (now a regression test); `qa_wkwebview.mjs` runs `tauri`, `vd` |
-| QA-2 | High | open | REV-VOBC + CORE3 (host save); VG (the sentence) | `qa_wkwebview.mjs` runs `tauri`, `vd`, `export` |
+| QA-2 | High | **fixed**: OBC sends `files: "host"` and saves through its own panel (REV-VOBC, `crates/tauri-shell/src/velm_save.rs`); Velm says "Exported" only after the host saved (VWEB 18:40). Confirmed in WKWebView by VB 2026-12-10 with OBC's own host code (`vd`: one `velm:save-file`, the SVG saved, no WebKit download); the shell's native save panel itself not run here | REV-VOBC + CORE3; VWEB | `qa_wkwebview.mjs` runs `vd`, `tauri`, `export` |
 | QA-3 | High (OBC is dark by default) | **fixed 18:04**, confirmed (13.5:1) | VA (took strokes.rs, shapes.rs 18:02) | `qa_wkwebview.mjs` run `tauri` (pixels) |
 | QA-4 | Medium | **fixed** (VA 19:00); confirmed in Chrome by QA-VELM2 21:10 (`e2e.mjs`: 8 scripts drawn); export follow-up QA-12 fixed (VA 22:00) | VA; VNATIVE; VB2 | `crates/vellum-text/tests/qa_web_glyph_coverage.rs`; `web/tests/e2e.mjs` |
 | QA-5 | Low | **fixed** in OBC (`emit_to_main_window`, the shim listens on its own label); confirmed by QA-VELM2 21:00 | CORE2/CORE3 (tauri-shell) | `web/tests/qa_obc_tauri_events.test.mjs` (now a regression test) |
-| QA-6 | Low | **fixed** (VA 19:00); `qa_ready_order.test.mjs` passes with `QA_STRICT=1` (QA-VELM2 21:00); `qa_wkwebview.mjs` run `ready` not re-run | VA (viewer.js, pictures.js) | `qa_wkwebview.mjs` run `ready`; `web/tests/qa_ready_order.test.mjs` |
+| QA-6 | Low | **fixed** (VA 19:00); `qa_ready_order.test.mjs` passes with `QA_STRICT=1` (QA-VELM2 21:00); `qa_wkwebview.mjs` run `ready` passes in WKWebView (VB 2026-12-10: a paste from the same task as ready to 600 ms after, with tools.js 400 ms late, always lands) | VA (viewer.js, pictures.js) | `qa_wkwebview.mjs` run `ready`; `web/tests/qa_ready_order.test.mjs` |
 | QA-7 | Cosmetic | **fixed** (VB2 18:44); confirmed by QA-VELM2 21:00 against Node's WHATWG `URL` on 62 spellings; the gaps found are QA-8 | VB2 (vellum-link) | `crates/vellum-link/tests/qa_provider_ip_host.rs`, `qa_velm2_provider_whatwg.rs` |
 | QA-8 | Cosmetic | **fixed** by QA-VELM2 21:00 | QA-VELM2 (vellum-link `provider.rs`; VB2 inactive) | `crates/vellum-link/tests/qa_velm2_provider_whatwg.rs` |
 | QA-9 | Low | **fixed** by QA-VELM2 21:00 | QA-VELM2 (`web/board-extras.js`; VP-VIEW inactive) | `web/tests/qa_velm2.e2e.mjs` step "⌥⌘M … B follows" |
 | QA-10 | Medium (a test that measured nothing) | **fixed** by QA-VELM2 20:50 | QA-VELM2 (`vellum-render/tests/glass_budget.rs`, no owner) | `cargo test -p vellum-render --test glass_budget` |
 | QA-11 | Low (harness) | **fixed** by QA-VELM2 20:50 | QA-VELM2 (VWEB's and VG's e2e harnesses; both inactive) | `tools.e2e.mjs`, `structured.e2e.mjs`, `io.e2e.mjs` exit 0 and remove their folders |
-| QA-12 | Medium | **fixed** (VA 2026-12-09 22:00); verified in Chrome by VA's e2e, which fails against the bundle from before the fix; not re-checked by QA | VA (given VG's `download/raster.rs`, `download/vector.rs`, `web/export.js`) | `web/tests/e2e.mjs --only export` (`--dist` an older bundle to see it fail); `crates/vellum-web/tests/export_glyphs.rs`; `web/tests/fonts_settle.test.mjs` |
+| QA-12 | Medium | **fixed** (VA 2026-12-09 22:00); verified in Chrome by VA's e2e, which fails against the bundle from before the fix; re-checked by VB 2026-12-10 in Chromium 158 (`e2e.mjs`, the four export steps ok); pictured PDF lines are selectable and searchable since VA 23:55 (`va.md` item 15) | VA (given VG's `download/raster.rs`, `download/vector.rs`, `web/export.js`) | `web/tests/e2e.mjs --only export` (`--dist` an older bundle to see it fail); `crates/vellum-web/tests/export_glyphs.rs`; `web/tests/fonts_settle.test.mjs` |
 
 ### QA-1 (fixed 18:04): an export from a board tab saved nothing in WKWebView, and said it did
 
@@ -261,8 +261,8 @@ same-origin tab draws at the display's rate.
   GLYPHs in the widgets and 19 in the blocks of the first PNG (25,638 pixels of the second
   differ by more than 40 of 255), 6 PDF lines set as text its fonts cannot draw, and offline no
   wait and a plain "Exported …".
-- **Left**: a pictured PDF line cannot be selected or searched; widgets in SVG and PDF are
-  outlines (as on the desktop); not run in WKWebView or WebView2.
+- **Left**: widgets in SVG and PDF are outlines (as on the desktop); not run in WebView2. (A
+  pictured PDF line can be selected, searched and copied since VA 23:55, `va.md` item 15.)
 
 ## Not bugs, noted
 
@@ -285,7 +285,7 @@ Evidence: **WK** = this QA's WKWebView runs; VF1/VF2/VG = their Chrome e2e runs 
 yes = there and working; partial = there with a stated gap; no = not in the web client;
 n/a = cannot apply to a web page.
 
-**The desktop's 60 commands** (`vellum_ui::Command`): **54 yes, 5 partial, 0 no, 1 n/a.** (VP-ARRANGE closed 17: Save as…, Cut/Copy/Paste between tabs, Bring forward/Send backward, Group/Ungroup, Align ×6, Distribute ×2, Zoom to selection — `vp-arrange.md`. VP-VIEW closed 10 and marked Translucent chrome n/a: Commands…, Minimap, Go to / Set start view, Presentation mode, Settings…, Fetch link previews, Keyboard shortcuts, Documentation, About — `vp-view.md`.)
+**The desktop's 60 commands** (`vellum_ui::Command`): **59 yes, 0 partial, 0 no, 1 n/a** (VB 2026-12-10: the five exports, QA-2 fixed). (VP-ARRANGE closed 17: Save as…, Cut/Copy/Paste between tabs, Bring forward/Send backward, Group/Ungroup, Align ×6, Distribute ×2, Zoom to selection — `vp-arrange.md`. VP-VIEW closed 10 and marked Translucent chrome n/a: Commands…, Minimap, Go to / Set start view, Presentation mode, Settings…, Fetch link previews, Keyboard shortcuts, Documentation, About — `vp-view.md`.)
 
 | Command | Web | Evidence |
 |---|---|---|
@@ -294,7 +294,7 @@ n/a = cannot apply to a web page.
 | Save | yes | live sync, `velm:flush`, pagehide keepalive (WK) |
 | Save as… | yes | VP-ARRANGE: Board ▸ Save as… and ⇧⌘S, the desktop's dialog; flush, duplicate, name the copy, open it, the board keeps its name (`arrange.e2e.mjs`, checked through `GET /api/v1/boards`); **re-checked QA-VELM2 2026-12-09 21:10**: `arrange.e2e.mjs` re-run on the 20:44 bundle, 30/30 |
 | Star this board, Duplicate board, Delete board…, Close board | yes | WK |
-| Export PNG, PDF, SVG, CSV, .velm (5) | partial | all five work through `files: "host"` (WK) and in Chrome (VG); in OBC's Tauri app nothing is saved until QA-2 is fixed |
+| Export PNG, PDF, SVG, CSV, .velm (5) | yes | all five work through `files: "host"` (WK) and in Chrome (VG); OBC sends `files: "host"` and saves them itself (QA-2 fixed; VB 2026-12-10, `qa_wkwebview.mjs` run `vd`) |
 | History… | yes | WK |
 | Undo, Redo | yes | buttons and native ⌘Z / ⇧⌘Z (WK) |
 | Commands… | yes | VP-VIEW: ⌘K, the Board menu, and the library page; all 60 commands from the generated table (held to `Command::availability` in every context), the desktop's word match (plus a fuzzy fallback), runnable rows first, keys, ✓ for toggles, greyed rows with the desktop's reason (`vp_view.e2e.mjs`, real keys, standalone and in a test host against a sidecar velmd; `vp-view.md`); **re-checked QA-VELM2 2026-12-09 21:10**: own run (`qa_velm2.e2e.mjs`): ⌘K, words, Enter in two tabs on one board, light and dark; rows, field, sheet and About ≥ 4.5:1 in both themes; `vp_view.e2e.mjs` re-run 30/30 |
@@ -345,7 +345,7 @@ deliberately leaves to the host (boards.js, `SettingsTab::General`).
 | Pictures in exports, large PNG tiling | yes | WK (`io`), VG |
 | Light and dark from the host | yes | UI, canvas and ink follow live (WK pixels) |
 
-Together: **70 yes, 5 partial, 0 no, 1 n/a** of 76 (QA-VELM2, 21:10).
+Together: **75 yes, 0 partial, 0 no, 1 n/a** of 76 (QA-VELM2, 21:10; the five exports VB, 2026-12-10).
 
 ## QA-VELM2: independent re-check (2026-12-09, 20:40–21:15)
 
@@ -453,5 +453,29 @@ the retries.
   switches) are lost with the corrupt file. Boards are untouched.
 - Purge (here and on the desktop) leaves the board's `start_views` entry; a new board later made
   with the same name would open at the old camera.
-- Not re-run by QA-VELM2: the WKWebView harness (`qa_wkwebview.mjs`), so QA-2's OBC fix
-  (REV-VOBC 18:32/19:04) and QA-6 in WebKit are still to be confirmed there.
+- Not re-run by QA-VELM2: the WKWebView harness (`qa_wkwebview.mjs`). Re-run by VB on
+  2026-12-10 (see the section below): QA-2 and QA-6 confirmed fixed in WebKit.
+
+## VB re-check on the new Mac (2026-12-10)
+
+Run by VB (who now owns this file) at velm-embed `6df3a55` with the `web/dist` of 03:47 and a
+debug velmd of the same commit, each copied to `$OBC/data/velm-vb/` first; throwaway data folders
+only. Chromium is Brave 158 (Chromium 158, a fresh temporary profile per run): this Mac has no
+Google Chrome. WebKit is macOS 27's.
+
+| Suite | Result |
+|---|---|
+| `node --test web/tests/*.test.mjs` | 226 pass, 1 skipped, 1 todo, 0 fail |
+| `e2e.mjs` (hosted, standalone, export: QA-3, QA-4, QA-6, QA-12) | all ok |
+| `tools.e2e.mjs` / `structured.e2e.mjs` / `arrange.e2e.mjs` / `vp_view.e2e.mjs` | 36 / 17 / 31 / 30, all ok |
+| `io.e2e.mjs` / `qa_velm2.e2e.mjs` | all ok (14 steps) / 19 ok |
+| `qa_wkwebview.mjs --obc $OBC/repo --only tauri,vd,ready,export` | 37 steps ok after the harness change below |
+
+**Harness change (QA-2).** The `vd` run's host (`qa_obc_host.ts`) now has a save call, as the
+app ships in Electron and Tauri, so OBC's own `connectVelmFrame` says `files: "host"`; the step
+checks one `velm:save-file`, the SVG in the host, no WebKit download and the toast "Exported
+….svg." The `tauri` run's hand-written host still has no save call: its step now checks that
+nothing is saved and that the board does not say it was. Both failed before this change (the
+`vd` host never offered a save; the old step expected the bug's "Exported" sentence, which
+VWEB's 18:40 fix removed).
+

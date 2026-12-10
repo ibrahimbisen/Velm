@@ -832,17 +832,21 @@ async function tauriRun(driver) {
       await shot('board-pictures');
     });
 
-    await step(R, 'export: Board menu > Export… > SVG, as shipped (Open Bot Code sends no files:"host")', async (note) => {
+    await step(R, 'export: Board menu > Export… > SVG from a host with no save call (no files:"host"): nothing is saved, and the board does not say it was (QA-2)', async (note) => {
       const outcome = await exportSvg(wk, run);
       note(`download requested: ${outcome.asked ? outcome.asked.policy : 'no'}; CSP: ${outcome.csp.map((e) => `${e.directive} ${e.blocked} in ${(e.href || '').replace(/\?.*/, '').replace(/.*\//, '')}`).join(', ') || 'none'}; the board says: "${outcome.said}"`);
       if (!outcome.asked && outcome.csp.some((e) => e.directive === 'frame-src') && /^Exported /.test(outcome.said)) {
         throw new KnownBug('QA-1', `WebKit checks the tab's <a download href=blob:> against boards.html's frame-src ('self', no blob:), blocks it, saves nothing — and the board says "${outcome.said}"`);
       }
       check(outcome.asked, 'no download was asked for');
-      if (String(outcome.asked.policy).startsWith('cancel') && !outcome.saved && /^Exported /.test(outcome.said)) {
-        throw new KnownBug('QA-2', `WebKit asked for the download and wry 0.58.2 cancelled it (no on_download in OBC's tauri-shell): nothing saved, yet the board says "${outcome.said}"`);
+      // wry 0.58.2 without `on_download` cancels it. That is why Open Bot Code sends
+      // files:"host" (the `vd` run); here the board must only not claim a save it cannot see.
+      if (String(outcome.asked.policy).startsWith('cancel')) {
+        check(!outcome.saved, 'a cancelled download was saved');
+        check(!/Exported /.test(outcome.said), `nothing was saved, yet the board says "${outcome.said}"`);
+      } else {
+        check(outcome.saved, 'the download was not saved');
       }
-      check(outcome.saved, 'the download was not saved');
     });
 
     await step(R, 'history: list restore points, save a labelled version, restore an older one, undo the restore', async (note) => {
@@ -1114,15 +1118,15 @@ async function vdRun(driver) {
       note(`frames per second hidden ${hidden}, shown ${shown}`);
       check(hidden === 0 && shown > 30, `${hidden} / ${shown}`);
     });
-    await step(R, 'VD host code: Export… > SVG (VD sends no files:"host")', async (note) => {
+    await step(R, 'VD host code: Export… > SVG goes to the host (files:"host" -> velm:save-file), and only then says Exported (QA-2)', async (note) => {
       const outcome = await exportSvg(wk, run);
-      note(`download requested: ${outcome.asked ? outcome.asked.policy : 'no'}; CSP: ${outcome.csp.map((e) => e.directive).join(', ') || 'none'}; the board says "${outcome.said}"`);
-      if (!outcome.asked && /^Exported /.test(outcome.said)) throw new KnownBug('QA-1', `nothing saved under OBC's own host code, yet the board says "${outcome.said}"`);
-      check(outcome.asked, 'no download');
-      if (String(outcome.asked.policy).startsWith('cancel') && !outcome.saved && /^Exported /.test(outcome.said)) {
-        throw new KnownBug('QA-2', `under OBC's own host code WebKit asked for the download and wry 0.58.2 cancelled it: nothing saved, yet the board says "${outcome.said}"`);
-      }
-      check(outcome.saved, 'the download was not saved');
+      const saved = await run(`return savedFiles.map((f) => ({ name: f.name, mime: f.mime, size: f.size, svg: f.text.includes('<svg') }));`);
+      const asked = await run(`return hostLog.filter((m) => m.type === 'velm:save-file').length;`);
+      note(`velm:save-file ${asked}; the host saved ${JSON.stringify(saved)}; WebKit download requested: ${outcome.asked ? outcome.asked.policy : 'no'}; the board says "${outcome.said}"`);
+      check(!outcome.asked, 'WebKit was asked for a download although the host saves files (wry would cancel it)');
+      check(asked === 1, `${asked} velm:save-file messages`);
+      check(saved.length === 1 && saved[0].mime === 'image/svg+xml' && saved[0].svg && saved[0].size > 100, `saved ${JSON.stringify(saved)}`);
+      check(/^Exported .*\.svg\./.test(outcome.said), `the board says "${outcome.said}"`);
     });
     await step(R, 'VD host code: velmd restarts (new port and token) -> init again -> edits reach the new velmd', async () => {
       await stopVelmd(velmd.child);

@@ -8,7 +8,7 @@ import { connectVelmFrame } from "OBC/src/renderer/src/features/velm/velm-frame"
 import { velmEmbedOrigin, velmFrameUrl } from "OBC/src/renderer/src/features/velm/velm-embed-protocol";
 import { readVelmTheme, watchVelmTheme } from "OBC/src/renderer/src/features/velm/velm-theme";
 
-interface Config { token: string; apiBase: string; scheme?: "dark" | "light"; board?: string | null; debug?: boolean }
+interface Config { token: string; apiBase: string; scheme?: "dark" | "light"; board?: string | null; debug?: boolean; files?: boolean }
 const config = JSON.parse(decodeURIComponent(location.hash.slice(1))) as Config;
 document.documentElement.dataset.codebotColorScheme = config.scheme ?? "dark";
 const origin = velmEmbedOrigin(location);
@@ -17,7 +17,8 @@ frame.id = "velm";
 frame.title = "Velm";
 const hostLog: Record<string, unknown>[] = [];
 const sentLog: Record<string, unknown>[] = [];
-Object.assign(window, { hostLog, sentLog, savedFiles: [] });
+const savedFiles: { name: string; mime: string; size: number; text: string }[] = [];
+Object.assign(window, { hostLog, sentLog, savedFiles });
 
 // A passive observer for the test: records what Velm posts; never answers.
 addEventListener("message", (event) => {
@@ -47,6 +48,19 @@ const bridge = connectVelmFrame(() => frame.contentWindow, origin, {
     if ((error.code === "unauthorized" || error.code === "api-unreachable") && errors++ === 0) bridge.init(connection, readVelmTheme());
   },
   openLink: (url) => hostLog.push({ type: "host:open-link", url }),
+  presentation: (active) => hostLog.push({ type: "host:presentation", active }),
+  // As the app ships (Electron and Tauri both have `window.codebot.velm.saveFile`): with a save
+  // call the frame says `files: "host"` in `velm:init` and answers `velm:save-file` (QA-2). The
+  // test keeps the bytes instead of opening a save panel. `files: false` is a host without one.
+  ...(config.files === false
+    ? {}
+    : {
+        saveFile: async (file: { name: string; mime: string; bytes: ArrayBuffer } | null) => {
+          if (!file) return { saved: false as const };
+          savedFiles.push({ name: file.name, mime: file.mime, size: file.bytes.byteLength, text: new TextDecoder().decode(file.bytes.slice(0, 4096)) });
+          return { saved: true as const };
+        },
+      }),
 });
 watchVelmTheme((theme) => {
   sentLog.push({ type: "velm:set-theme", theme });
