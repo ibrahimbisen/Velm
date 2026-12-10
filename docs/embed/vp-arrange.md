@@ -162,7 +162,7 @@ The latest copy wins.
 - **Concurrent edits merge.** The commands write tree moves and placements and nothing else. So, for example, a group made while another peer moves a member merges cleanly, and undo takes back only this peer's group. This is tested in `vellum_project::arrange`.
 - **A delete can be revived.** Suppose a member is deleted on one peer while another peer groups it. Loro's movable tree resolves the concurrent delete and move by operation order, so the later move can bring the deleted member back inside the group. That is document-layer behaviour (`vellum_doc`) and is the same on the desktop. The test asserts that both peers converge on the same tree, not which of the two wins.
 
-- **An undone Ungroup brings the group back under a new id.** Loro's undo re-creates a deleted tree node instead of reviving it. The box, the members and the place are the same as before; only the id is new. Undoing any delete behaves this way, on both clients. `vellum_project::arrange`'s ungroup test asserts the structure, and the e2e test compares groups by position rather than by id.
+- **An undone Ungroup brings the group back under its own id** (since VP-ARRANGE2, below). Loro's undo still re-creates a deleted tree node instead of reviving it, but the board keeps calling it by the id it had. `vellum_project::arrange`'s ungroup test asserts the ids through undo, redo and undo again, and the e2e test compares every row, ids included.
 - **A locked item cannot be picked by a press**, so a right-click on one opens the canvas's menu. This is the desktop's rule (`pickable`, `begin_drag`). A selection made entirely of locked items reaches *Arrange* through the palette, as it does through the menu bar on the desktop, where the rows are greyed with the desktop's reason.
 
 ## Checks
@@ -201,3 +201,57 @@ The test never writes the computer's pasteboard. In each page, `execCommand('cop
 - **VP-VIEW:** `board-extras.js` also offers BringToFront, BringForward, SendBackward and SendToBack through `transform_selection`. `registerCommand` keeps the last registration. `arrange.js` registers the desktop's rules for these (locked items skipped, the wasm's reasons) once `commands.js` loads, and its import usually resolves after your mount. To make this deterministic, drop those four `offer`s.
 - **A scratch copy of the tree must use its own `CARGO_TARGET_DIR`.** Cargo's path hashing gives a copy and the real tree the same artifact names in a shared target folder, so the two overwrite each other. That produced a false "unresolved import `vellum_project::arrange`".
 - **The desktop does not call `vellum_project::arrange` yet** (VNATIVE, 18:56). That is a separate refactor of working code. The 24 tests keep the two sides in step.
+
+# VP-ARRANGE2: items keep their ids through undo, redo, restore and sync
+
+VP-ARRANGE2 took over VP-ARRANGE's files (coordination.md, 21:00 and 21:40) and claimed `crates/vellum-doc/src/board.rs`, the new `identity.rs` and `board/identity_tests.rs`, and VG's `crates/vellum-io/src/restore.rs` (VG had finished).
+
+## 1. VP-ARRANGE's checks, re-run
+
+All passed with no change needed: `node --test web/tests/arrange.test.mjs` 14/14, `arrange.e2e.mjs` 30/30, `cargo test -p vellum-project arrange` 24/24, native clippy (`vellum-project`, `--all-targets`) and wasm clippy (`vellum-web`) with `-D warnings` clean.
+
+## 2. The problem
+
+An `ItemId` is a Loro `TreeID`, and Loro never revives a deleted tree node: whatever brings one back applies a diff, and a delete's inverse is a *create*, so the node returns under a **new** `TreeID`. That happened on:
+
+- the undo of any delete (Delete, Cut, Ungroup, delete with connectors) and the redo of any creation;
+- a restore (`revert_to`) of anything deleted since the point;
+- **any undo of the first edit made after an import**. Found on the way and pinned by `identity_tests::loro_rebuilds_the_whole_tree_when_undoing_the_first_edit_after_an_import`: Loro 1.13.7 computes that undo by a checkout between versions on two peers, and its tree diff for it deletes and re-creates **every node**, the other peer's included, even for a one-field edit. A tab polling velmd is in that state after every poll that brought a change, so before the fix one ⌘Z there gave every item a new id and left every connector unbound.
+
+Everything that held an old id then pointed at nothing: connector bindings, selections, agent-tool handles, links, the restore's own bookkeeping.
+
+## 3. The fix (`crates/vellum-doc/src/identity.rs`)
+
+**The id travels in the item.** `Board::add` writes the node's own id into its metadata under `"id"` (`counter@peer`, the form a connector binding uses). Loro re-creates a node *with* its metadata, so whatever re-created it, on any peer, the new node still says which item it is. A table (item id → the node holding it now, node → the item id it holds) is fed by a Loro subscription on the item tree, so every path that makes a node is seen: undo, redo, import, restore. `Board` translates at its edges (`item`, `item_ids`, `children`, `parent_of`, `descendants`, `contains`, every edit, connector targets in `item`, `connectors_bound_to`, `rebind_connectors`), so no caller ever sees a re-created node's `TreeID`. No public signature changed.
+
+- **Older boards.** Opening one writes nothing. Before the first edit, undo, redo or restore the board makes, it stamps every item still without an id (one commit, kept out of the undo stack, never inside an open undo group, so a grouped command stays one undo step). Two devices doing it at once write the same values and agree. An item an older build deleted has an id in no version; `Board::revert_to` pairs each node a restore re-creates with the one it replaces by parent and stacking key (exactly where Loro puts it) and stamps it in the restore's own commit.
+- **Two nodes claiming one id** (two peers restoring the same point): the original node wins while it is alive, otherwise the smallest live holder, so every peer agrees; the others show under their own `TreeID`s. Dead holders are dropped from the table as new ones arrive, so it stays one entry per live item however many undos cross imports.
+- **Format.** No schema bump: an older build ignores the key (it only clears its own kind keys), and older boards load unchanged. No migration file; the stamping above is the migration, done lazily.
+- **Cost.** A fixed key per item, nothing that accumulates (no trash, nothing to collect): +18 bytes an item (+13%) on 1000 short stickies, the worst case; +44 bytes (+8%) on a mixed board. Load: the scan reads one key per item; load plus first full read of 10 000 items measured the same with and without it (40–71 ms, noise), the scan itself 1.6 ms once the state is decoded.
+- **Alternatives rejected.** A trash parent (soft delete): Loro's undo of the delete would still create a new node, every reader would have to skip the trash, and it needs garbage collection. An id-remap table in the document: a second structure to merge, and it cannot see the rebuild above. Loro's own hooks: `container_remap` is private; `on_pop` cursors reach it but only for nodes named in that step, so not for the rebuild. (A first version used those cursors for older items; the stamping replaced it, simpler and complete.)
+- **Restore** (`vellum_io::restore`): `revert` calls `Board::revert_to`, so a restored item is back under its own id. `rebind_recreated` stays as the net and finds nothing on a board this build wrote.
+
+## 4. Tests
+
+- `crates/vellum-doc/src/board/identity_tests.rs`, 26 tests: delete / undo / redo cycles; a creation undone and redone; a frame and its contents; **delete with connectors** (bindings live again, `connectors_bound_to` finds them); **cut** (grouped delete); **ungroup**; save and reload; restore; older items through undo, redo, reload, frames, a grouped ungroup that stays one step, and their first-edit stamping outside the undo stack; a raw-Loro board as Velm 1.1.0 wrote it (back-compat: opens unchanged, keeps its ids); an older build's binding to a re-created node's raw id; **concurrent peers** (an undo seen under the same id on the other peer, concurrent edits converging, two peers stamping the same old board, two peers restoring the same point and agreeing); the Loro rebuild pinned, and undo across an import keeping every id for new and older items; the table not growing; the file cost. Three old tests in `board.rs` that pinned "a new id" now pin the opposite.
+- A/B, each mechanism switched off in turn: no stamp at insert → 4 fail; no stamping of older items → 8 fail; no restore pairing → 1 fails.
+- `vellum_project::arrange`'s ungroup test asserts the same group id through redo, ungroup, undo, redo, undo. `vellum_io::restore`'s two "new id" assertions now assert the id is kept.
+- `web/tests/arrange.e2e.mjs`: `comparable()` compares every row with ids (no positional renaming), and a new step, "⌘Z after another tab's edit", opens one board in two tabs, lets the other tab's sticky arrive, moves an item and presses ⌘Z (the rebuild case), then deletes one and presses ⌘Z: every id, the selection and the other tab's board stay the same. Against a bundle built with the fix switched off, that step and the Ungroup step fail.
+
+## 5. Checks (VP-ARRANGE2)
+
+Through `velm-lock.sh`:
+
+- `cargo test`: `vellum-doc` 133, `vellum-io` 42, `vellum-project` 189, `vellum-store` 97 + integration, `velmd` 198 + 37 + 4, `vellum-web` integration all, `vellum-app` 442 + 8 + 7. Two timing tests (`autosave` restore points, `sidecar` token) failed once each under load and passed on rerun; neither touches ids.
+- `cargo clippy -p vellum-doc -p vellum-io -p vellum-project --all-targets -- -D warnings` and `cargo clippy -p vellum-web --target wasm32-unknown-unknown -- -D warnings`: clean.
+- `scripts/build-web.sh`, then `node --test web/tests/arrange.test.mjs` 14/14 and `node web/tests/arrange.e2e.mjs` **31/31** (headless Chrome, temporary velmd servers, everything closed after).
+
+## 6. Task 3: remaining parity rows
+
+Re-checked qa-velm.md (QA-VELM2's, 21:15): 70 yes, 5 partial, 0 no, 1 n/a. The five partial rows are the exports in OBC's Tauri app (QA-2). Velm's half is in (`files: "host"`, `velm:file-saved` with `error`, in shell.js, viewer.js and protocol.md); what is left is the Tauri shell's save panel and raw-bytes IPC (CORE3) and QA's WKWebView re-run (REV-VOBC / QA-VELM2). Nothing unowned and open remained, so VP-ARRANGE2 took no row.
+
+## 7. Notes for others
+
+- **Both clients keep the selection across undo and redo** (manager's decision, 22:30). The desktop's `Editor::undo` / `redo` no longer clear it; `reproject` drops what the undo took away, the web's `EditState::sync` rule. Tests in `vellum-app` `editor.rs`: `undo_and_redo_keep_the_selection_as_the_web_does`, `undo_keeps_what_is_still_there_and_drops_what_it_took_away`, `undo_after_a_remote_change_keeps_the_selection` (all three fail with the old clearing). `vellum-app` 444 tests pass; web unchanged, `arrange.e2e.mjs` 31/31.
+- **Loro upgrade:** if `loro_rebuilds_the_whole_tree_when_undoing_the_first_edit_after_an_import` starts failing, Loro changed that behaviour; the fix does not depend on it either way.
+
