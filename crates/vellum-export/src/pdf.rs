@@ -38,23 +38,37 @@
 //! A line is set in one font, character by character, with no shaping and no bidi,
 //! so a caller draws what that cannot write — Arabic, Thai, Japanese in a face it
 //! cannot embed, colour emoji — as a picture where the line goes, and marks the
-//! line [`PicturedLine`](crate::text::PicturedLine). The writer then sets the
+//! line [`PicturedLine`]. The writer then sets the
 //! line's words over the picture as **invisible text** (rendering mode 3, which
 //! fills and strokes nothing), so the page can still be searched, selected and
 //! copied, as a scanned page with an OCR layer can.
 //!
 //! - **The font is Type 3, and its glyphs draw nothing.** Each code is one
 //!   character at one width: its `/Widths` entry is the width the picture gives that
-//!   character, so a selection covers what the picture shows, and its `/ToUnicode`
-//!   entry is the character. A font holds [`HIDDEN_CODES`] codes; a document with
+//!   character, and its glyph's box (`d1`) that width by the font's ascent and
+//!   descent, so a selection covers what the picture shows; its `/ToUnicode` entry is
+//!   the character. A font holds [`HIDDEN_CODES`] codes; a document with
 //!   more pairs than that gets more fonts. Nothing is embedded or looked up: a
 //!   reader never substitutes a face for it or warns that one is missing.
 //! - **The glyphs go in the order they are drawn, left to right**, one character
 //!   each: a cluster's width is shared equally between its characters. That is what
 //!   a PDF made from a shaped page is, and what every reader reverses back into
-//!   reading order for right-to-left words. A cluster of a right-to-left letter and
-//!   its marks (or a lam-alef ligature) is written with its characters in reverse,
-//!   so reversing the run brings them out in the order they were typed.
+//!   reading order for right-to-left words. A cluster that reads right to left (the
+//!   caller's [`Cluster::right_to_left`](crate::text::Cluster::right_to_left): a
+//!   right-to-left letter and its marks, a lam-alef ligature, and a space or an
+//!   emoji among such letters) is written with its characters in reverse, so
+//!   reversing the run brings them out in the order they were typed — `❤️`'s
+//!   variation selector after its heart, `👋🏽`'s skin tone after its hand.
+//! - **A line whose letters do not settle its direction says it**, in a document
+//!   with right-to-left words: a line with no letter (emoji, symbols, a number) or
+//!   with letters of both directions starts, at its left edge and with no width,
+//!   with U+200E LEFT-TO-RIGHT MARK or U+200F RIGHT-TO-LEFT MARK, for the direction
+//!   it was laid out in ([`PicturedLine::right_to_left`]). PDFKit reads a line with
+//!   no letter the way most of its page reads, so a line of emoji among Arabic ones
+//!   came out backwards; PDFium reads a line with as many left-to-right runs as
+//!   right-to-left ones left to right, so `مرحبا abc` came out as `abc مرحبا`. Both
+//!   copy the mark with the words (pdf.js leaves it out). A document with no
+//!   right-to-left words has no mark, and nor has a line in one direction.
 //! - **Each line is one run**, in the line's own text matrix (the item's rotation
 //!   included), its widths in whole thousandths of an em and the rounding taken back
 //!   with `TJ` adjustments before it reaches half of one, so no glyph lands more
@@ -68,13 +82,20 @@
 //!   exactly as it is without them (`tests/pdf_words.rs` checks so).
 //!
 //! What a reader then makes of a line that mixes directions is its own bidi rule's
-//! doing, as with any PDF of a shaped page: PDFKit reads `Hi مرحبا there` as it is
-//! typed; pdf.js reads a whole line as right to left once a third of it is, and
-//! poppler decides a direction for the whole page. A line in one direction, digits
-//! included, reads back as typed in PDFKit and pdf.js. pdf.js also leaves out the
-//! zero-width joiners of emoji sequences (it skips format characters in every PDF),
-//! and when a right-to-left line's leftmost letter carries a vowel mark, it reads
-//! that mark as a text item of its own (it does not measure a text item from a mark).
+//! doing, as with any PDF of a shaped page; measured with PDFKit (macOS), PDFium
+//! (Chrome, Edge) and pdf.js (Firefox). A line in one direction, digits included,
+//! reads back as typed in all three, and so does `Hi مرحبا there` in PDFKit and
+//! PDFium; pdf.js reads a whole line as right to left once a third of it is, and
+//! poppler decides a direction for the whole page. Two readers break emoji among
+//! right-to-left words, and nothing in the file can stop them: PDFium turns a
+//! right-to-left run round by UTF-16 unit, so an emoji past the BMP there loses its
+//! surrogate pair, and pdf.js takes an emoji for a left-to-right letter, so one of
+//! several characters there comes out with its characters reversed. pdf.js also
+//! leaves out the zero-width joiners of emoji sequences (it skips format characters
+//! in every PDF), and when a right-to-left line's leftmost letter carries a vowel
+//! mark, it reads that mark as a text item of its own (it does not measure a text
+//! item from a mark). `/ActualText` would not help: PDFKit and pdf.js ignore it, and
+//! PDFium garbles the words it gives.
 
 use crate::error::ExportError;
 use crate::font::{Descriptor, Face};
@@ -265,6 +286,9 @@ struct Hidden {
     /// which font, which code.
     codes: BTreeMap<(char, i32), (usize, u8)>,
     fonts: Vec<HiddenFont>,
+    /// Whether the document has right-to-left words, so its lines whose letters do
+    /// not settle their direction say it with a mark (module docs).
+    marks: bool,
 }
 
 struct HiddenFont {
@@ -289,9 +313,10 @@ struct HiddenGlyph {
 }
 
 /// A pictured line's invisible glyphs, left to right: each cluster's characters in
-/// reading order, reversed for a cluster that starts with a right-to-left letter, its
-/// width shared equally between them (module docs).
-fn hidden_glyphs(line: &PicturedLine) -> Vec<HiddenGlyph> {
+/// reading order, reversed for a cluster that reads right to left, its width shared
+/// equally between them; and, with `marks`, a direction mark first for a line whose
+/// letters do not settle its direction (module docs).
+fn hidden_glyphs(line: &PicturedLine, marks: bool) -> Vec<HiddenGlyph> {
     let size = line.size;
     if !(size.is_finite() && size > 0.0) {
         return Vec::new();
@@ -304,8 +329,10 @@ fn hidden_glyphs(line: &PicturedLine) -> Vec<HiddenGlyph> {
         }
         // NUL is the one character a `/ToUnicode` entry must not name.
         let mut chars: Vec<char> = cluster.text.chars().filter(|ch| *ch != '\0').collect();
-        let Some(first) = chars.first() else { continue };
-        if right_to_left(*first) {
+        if chars.is_empty() {
+            continue;
+        }
+        if cluster.right_to_left {
             chars.reverse();
         }
         let each = cluster.width.max(0.0) / chars.len() as f64;
@@ -314,20 +341,29 @@ fn hidden_glyphs(line: &PicturedLine) -> Vec<HiddenGlyph> {
             glyphs.push(HiddenGlyph { ch, width, at: em(cluster.x + each * index as f64) });
         }
     }
+    if marks
+        && unsettled(line)
+        && let Some(first) = glyphs.first()
+    {
+        let ch = if line.right_to_left { RIGHT_TO_LEFT_MARK } else { LEFT_TO_RIGHT_MARK };
+        glyphs.insert(0, HiddenGlyph { ch, width: 0, at: first.at });
+    }
     glyphs
 }
 
-/// Whether `ch` is a right-to-left letter (bidi class R or AL): the blocks PDF
-/// readers test for it (pdf.js's `isRTLRangeFor`, Hebrew to Arabic Extended-A and
-/// both presentation-form blocks), and the right-to-left blocks past the BMP — but
-/// not the Arabic-Indic digits, which are numbers and run left to right.
-fn right_to_left(ch: char) -> bool {
-    let value = u32::from(ch);
-    !matches!(value, 0x0660..=0x0669 | 0x06F0..=0x06F9)
-        && matches!(
-            value,
-            0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF
-        )
+const LEFT_TO_RIGHT_MARK: char = '\u{200E}';
+const RIGHT_TO_LEFT_MARK: char = '\u{200F}';
+
+/// Whether `line`'s letters (of any script; not digits, symbols or emoji) leave its
+/// direction open to a reader: it has none, or some read right to left and some left
+/// to right.
+fn unsettled(line: &PicturedLine) -> bool {
+    let lettered = |right_to_left: bool| {
+        line.clusters.iter().any(|cluster| {
+            cluster.right_to_left == right_to_left && cluster.text.chars().any(char::is_alphabetic)
+        })
+    };
+    lettered(true) == lettered(false)
 }
 
 struct Builder<'a> {
@@ -467,8 +503,11 @@ impl<'a> Builder<'a> {
             .filter_map(|placed| placed.item.text.as_ref())
             .flat_map(|block| &block.lines)
             .filter_map(|line| line.pictured.as_ref());
+        self.hidden.marks = lines
+            .clone()
+            .any(|line| line.clusters.iter().any(|cluster| cluster.right_to_left));
         for line in lines {
-            for glyph in hidden_glyphs(line) {
+            for glyph in hidden_glyphs(line, self.hidden.marks) {
                 let key = (glyph.ch, glyph.width);
                 if self.hidden.codes.contains_key(&key) {
                     continue;
@@ -813,8 +852,13 @@ impl<'a> Builder<'a> {
                 .cap_height(HIDDEN_CAP_HEIGHT);
             self.pdf.stream(to_unicode, &hidden_to_unicode(&font.glyphs));
             for ((_, _, width), proc_id) in font.glyphs.iter().zip(&font.procs) {
+                // `d1`, with the box the character covers, and nothing drawn in it: PDFium
+                // measures a text object by its glyphs' boxes, and with none (`d0`) it took a
+                // line of one character for nothing and left it out of the page's text, and
+                // gave every other character a selection with no height.
+                let width = *width as f32;
                 let mut glyph = Content::new();
-                glyph.start_color_glyph(*width as f32);
+                glyph.start_shape_glyph(width, 0.0, HIDDEN_DESCENT, width, HIDDEN_ASCENT);
                 self.pdf.stream(*proc_id, &glyph.finish());
             }
         }
@@ -983,7 +1027,7 @@ impl<'a> Builder<'a> {
         transform: Affine,
         map: &PageMap,
     ) {
-        let glyphs = hidden_glyphs(line);
+        let glyphs = hidden_glyphs(line, self.hidden.marks);
         if glyphs.is_empty() {
             return;
         }
@@ -1616,57 +1660,131 @@ mod tests {
         assert_eq!((codes[0], codes[30], codes[31], codes[HIDDEN_CODES - 1]), (1, 31, 33, 255));
     }
 
+    fn cluster(text: &str, x: f64, right_to_left: bool) -> crate::text::Cluster {
+        crate::text::Cluster { text: text.into(), x, width: 10.0, right_to_left }
+    }
+
+    /// A pictured line on a 20-unit em, its clusters ten units wide.
+    fn pictured(right_to_left: bool, clusters: Vec<crate::text::Cluster>) -> PicturedLine {
+        PicturedLine { advance: 10.0 * clusters.len() as f64, size: 20.0, right_to_left, clusters }
+    }
+
     #[test]
-    fn a_clusters_characters_share_its_width_a_right_to_left_letters_reversed() {
-        let cluster = |text: &str, x: f64| crate::text::Cluster { text: text.into(), x, width: 10.0 };
-        let line = PicturedLine {
-            advance: 40.0,
-            size: 20.0,
-            clusters: vec![
-                // A lam-alef, drawn as one glyph: reversed, so reading it backwards is لا.
-                cluster("لا", 0.0),
-                // A letter and its accent, left to right: as typed.
-                cluster("e\u{301}", 10.0),
+    fn a_clusters_characters_share_its_width_reversed_when_it_reads_right_to_left() {
+        let line = pictured(
+            true,
+            vec![
+                // A heart and its variation selector among Arabic words: reversed with them, so
+                // reading the run backwards brings the selector after the heart.
+                cluster("❤\u{fe0f}", 0.0, true),
                 // Arabic-Indic digits are a number, which runs left to right.
-                cluster("١٢", 20.0),
+                cluster("١٢", 10.0, false),
+                // A letter and its accent, left to right: as typed.
+                cluster("e\u{301}", 20.0, false),
+                // A lam-alef, drawn as one glyph: reversed, so reading it backwards is لا.
+                cluster("لا", 30.0, true),
                 // A letter and its vowel mark: the mark first on the page.
-                cluster("بَ", 30.0),
+                cluster("بَ", 40.0, true),
             ],
-        };
-        let glyphs = hidden_glyphs(&line);
+        );
+        let glyphs = hidden_glyphs(&line, false);
         let chars: String = glyphs.iter().map(|glyph| glyph.ch).collect();
-        assert_eq!(chars, "ال\u{65}\u{301}١٢\u{64e}ب");
+        assert_eq!(chars, "\u{fe0f}❤١٢\u{65}\u{301}ال\u{64e}ب");
         // Ten units over two characters on a 20-unit em: 250 thousandths each, edge to edge.
         assert!(glyphs.iter().all(|glyph| glyph.width == 250), "{glyphs:?}");
         let at: Vec<f64> = glyphs.iter().map(|glyph| glyph.at).collect();
-        assert_eq!(at, [0.0, 250.0, 500.0, 750.0, 1000.0, 1250.0, 1500.0, 1750.0]);
+        assert_eq!(at, [0.0, 250.0, 500.0, 750.0, 1000.0, 1250.0, 1500.0, 1750.0, 2000.0, 2250.0]);
+    }
+
+    /// A pictured line of `clusters` (each its characters and whether it reads right to
+    /// left), ten units each from `x` on.
+    fn row(right_to_left: bool, x: f64, clusters: &[(&str, bool)]) -> PicturedLine {
+        let clusters = clusters
+            .iter()
+            .enumerate()
+            .map(|(index, (text, reversed))| cluster(text, x + 10.0 * index as f64, *reversed))
+            .collect();
+        pictured(right_to_left, clusters)
+    }
+
+    #[test]
+    fn a_line_whose_letters_leave_its_direction_open_starts_with_a_mark_for_it() {
+        let chars = |line: &PicturedLine, marks: bool| -> String {
+            hidden_glyphs(line, marks).iter().map(|glyph| glyph.ch).collect()
+        };
+        let marked = |text: &str| text.contains(['\u{200e}', '\u{200f}']);
+        // No letter: emoji, laid out left to right from a quarter of an em along. The mark is
+        // where the first character is, and no wider than nothing.
+        let emoji = row(false, 5.0, &[("🍎", false), (" ", false), ("❤\u{fe0f}", false)]);
+        assert_eq!(chars(&emoji, true), "\u{200e}🍎 ❤\u{fe0f}");
+        let glyphs = hidden_glyphs(&emoji, true);
+        assert_eq!((glyphs[0].at, glyphs[0].width), (250.0, 0));
+        assert_eq!((glyphs[1].at, glyphs[1].width), (250.0, 500));
+        // A number and a symbol, laid out right to left.
+        let number = row(true, 0.0, &[("٣", false), (" ", true), ("★", true)]);
+        assert_eq!(chars(&number, true), "\u{200f}٣ ★");
+        // Letters of both directions: a right-to-left line ending in Latin, as it is drawn
+        // (`abc ابحرم`), and a left-to-right line with Arabic in it.
+        let latin = [("a", false), ("b", false), ("c", false)];
+        let arabic = [(" ", true), ("ا", true), ("ب", true), ("ح", true), ("ر", true), ("م", true)];
+        let ending = row(true, 0.0, &[&latin[..], &arabic[..]].concat());
+        assert_eq!(chars(&ending, true), "\u{200f}abc ابحرم");
+        let greeting = row(false, 0.0, &[("H", false), ("i", false), (" ", false), ("ب", true)]);
+        assert_eq!(chars(&greeting, true), "\u{200e}Hi ب");
+        // In a document with no right-to-left words, none of them is marked.
+        for line in [&emoji, &number, &ending, &greeting] {
+            assert!(!marked(&chars(line, false)), "{line:?}");
+        }
+        // Letters of one direction settle it, numbers and emoji among them or not.
+        let year = row(true, 0.0, &[("2", false), ("0", false), (" ", true), ("م", true)]);
+        let thai = row(false, 0.0, &[("ดี", false), (" ", false), ("🍎", false)]);
+        let hebrew = row(true, 0.0, &[("❤\u{fe0f}", true), (" ", true), ("ש", true)]);
+        for line in [&year, &thai, &hebrew] {
+            assert!(!marked(&chars(line, true)), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_document_marks_its_lines_only_when_it_has_right_to_left_words() {
+        let sticky = |id: u64, line: PicturedLine| {
+            let words: String = line.clusters.iter().map(|cluster| cluster.text.as_str()).collect();
+            let font = FontSpec::new("Inter", 20.0);
+            let span = crate::text::Span::new(words, font, Color::BLACK);
+            let mut set = crate::text::TextLine::new(20.0, vec![span]);
+            set.pictured = Some(line);
+            let rect = Rect::new(10.0, 40.0 * id as f64, 200.0, 30.0);
+            Item::new(id, Kind::Sticky, Geometry::rect(rect))
+                .in_frame(ItemId(1))
+                .with_text(TextBlock::new(vec![set]))
+        };
+        let file = |mut items: Vec<Item>| {
+            items.insert(0, frame(1, 0, Rect::new(0.0, 0.0, 400.0, 400.0), "Words"));
+            text_of(&pdf_of(&Scene::collect(&Snapshot::new(items), &Scope::Board).unwrap()))
+        };
+        let emoji = row(false, 0.0, &[("🍎", false), (" ", false), ("❤\u{fe0f}", false)]);
+        let arabic = row(true, 0.0, &[("ب", true), ("ا", true)]);
+        // The emoji alone: no mark, as in any document with no right-to-left words.
+        let alone = file(vec![sticky(2, emoji.clone())]);
+        assert!(alone.contains("<D83CDF4E>") && !alone.contains("<200E>"), "{alone}");
+        // Beside Arabic: a left-to-right mark for the emoji, and none for the Arabic.
+        let beside = file(vec![sticky(2, emoji), sticky(3, arabic)]);
+        assert!(beside.contains("<200E>") && !beside.contains("<200F>"), "{beside}");
     }
 
     #[test]
     fn nothing_invisible_is_set_for_nul_a_bad_size_or_a_bad_place() {
         let line = |size: f64, x: f64, text: &str| PicturedLine {
-            advance: 10.0,
             size,
-            clusters: vec![crate::text::Cluster { text: text.into(), x, width: 10.0 }],
+            ..pictured(false, vec![cluster(text, x, false)])
         };
-        let glyphs = hidden_glyphs(&line(20.0, 0.0, "a\0"));
+        let glyphs = hidden_glyphs(&line(20.0, 0.0, "a\0"), true);
         assert_eq!(glyphs.len(), 1, "NUL is no glyph");
         assert_eq!(glyphs[0].width, 500, "and takes no share of the width: {glyphs:?}");
-        assert!(hidden_glyphs(&line(20.0, 0.0, "\0")).is_empty());
-        assert!(hidden_glyphs(&line(0.0, 0.0, "a")).is_empty());
-        assert!(hidden_glyphs(&line(f64::NAN, 0.0, "a")).is_empty());
-        assert!(hidden_glyphs(&line(20.0, f64::INFINITY, "a")).is_empty());
-    }
-
-    #[test]
-    fn right_to_left_is_those_scripts_letters_and_not_their_digits() {
-        // Hebrew, Arabic, Syriac, Thaana, N'Ko, a presentation form, Phoenician, Adlam.
-        for ch in ['א', 'ب', 'ܐ', 'ހ', 'ߊ', 'ﻻ', '\u{10900}', '\u{1E900}'] {
-            assert!(right_to_left(ch), "{ch:?}");
-        }
-        for ch in ['a', '1', '٣', '۴', '東', 'ก', '🍎', '\u{301}', ' '] {
-            assert!(!right_to_left(ch), "{ch:?}");
-        }
+        // Nor any mark, for a line with nothing to set.
+        assert!(hidden_glyphs(&line(20.0, 0.0, "\0"), true).is_empty());
+        assert!(hidden_glyphs(&line(0.0, 0.0, "a"), true).is_empty());
+        assert!(hidden_glyphs(&line(f64::NAN, 0.0, "a"), true).is_empty());
+        assert!(hidden_glyphs(&line(20.0, f64::INFINITY, "a"), true).is_empty());
     }
 
     #[test]

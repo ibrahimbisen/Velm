@@ -187,6 +187,9 @@ pub struct LaidOutLine {
     pub height: f32,
     /// Advance width of the glyphs on this line, before alignment.
     pub width: f32,
+    /// Whether its paragraph reads right to left — UAX #9's paragraph direction, from the
+    /// paragraph's first letter (cosmic-text's `rtl`). Such a line is laid out from the right.
+    pub right_to_left: bool,
     /// Glyphs in visual order, already bidi-reordered.
     pub glyphs: Vec<PlacedGlyph>,
 }
@@ -223,6 +226,11 @@ pub struct PlacedGlyph {
     /// Byte range of the source cluster within its *paragraph*, which is what
     /// caret placement and hit-testing index by.
     pub cluster: Range<usize>,
+    /// The bidi embedding level it was laid out at (UAX #9, cosmic-text's `level`): odd
+    /// reads right to left — an Arabic or Hebrew letter, and a space, mark or emoji among
+    /// such letters — and even left to right, a number among them included. A cluster's
+    /// glyphs share one.
+    pub level: u8,
     /// Synthetic-italic state. Private because it is cosmic-text's affair: it
     /// belongs to the cache key, not to Vellum's model of a glyph.
     flags: CacheKeyFlags,
@@ -899,6 +907,7 @@ impl TextEngine {
                 baseline: run.line_y,
                 height: run.line_height,
                 width: run.line_w,
+                right_to_left: run.rtl,
                 glyphs: run
                     .glyphs
                     .iter()
@@ -918,6 +927,7 @@ impl TextEngine {
                         color: glyph.color_opt.map(|c| Rgb::new(c.r(), c.g(), c.b())),
                         span: (glyph.metadata != NO_SPAN).then_some(glyph.metadata),
                         cluster: glyph.start..glyph.end,
+                        level: glyph.level.number(),
                         flags: glyph.cache_key_flags,
                     })
                     .collect(),

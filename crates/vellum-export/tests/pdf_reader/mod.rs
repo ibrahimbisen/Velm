@@ -981,12 +981,14 @@ pub fn interpret(content: &[u8], fonts: &BTreeMap<String, Font>) -> Vec<Glyph> {
 
 /// What poppler's `unicodeTypeR` takes for right to left: Hebrew to Arabic Extended-A and both
 /// presentation-form blocks, and the right-to-left blocks past the BMP; not the Arabic-Indic
-/// digits, which are numbers.
+/// digits, which are numbers. And U+200F RIGHT-TO-LEFT MARK, whose bidi class is R (poppler's
+/// table is Unicode's classes; poppler itself is not run here).
 pub fn right_to_left(ch: char) -> bool {
     let value = u32::from(ch);
     let digit = matches!(value, 0x0660..=0x0669 | 0x06F0..=0x06F9);
-    !digit
-        && matches!(value, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF)
+    value == 0x200F
+        || !digit
+            && matches!(value, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF)
 }
 
 /// A number, for reordering: the ASCII and the Arabic-Indic digits.
@@ -994,9 +996,10 @@ fn number(ch: char) -> bool {
     ch.is_ascii_digit() || matches!(u32::from(ch), 0x0660..=0x0669 | 0x06F0..=0x06F9)
 }
 
-/// A left-to-right letter: any other alphabetic character.
+/// A left-to-right letter: any other alphabetic character; and U+200E LEFT-TO-RIGHT MARK,
+/// whose bidi class is L.
 fn left_to_right(ch: char) -> bool {
-    ch.is_alphabetic() && !right_to_left(ch)
+    ch == '\u{200E}' || ch.is_alphabetic() && !right_to_left(ch)
 }
 
 /// One line's characters in the order they are drawn (left to right), put in reading order

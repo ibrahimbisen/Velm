@@ -1,6 +1,7 @@
 //! A pictured line's words in a PDF (`pdf`'s *Words drawn as pictures*). Read back by a PDF
 //! reader's rules (`pdf_reader`), they are the board's words — Arabic, Hebrew, Japanese, Thai,
-//! emoji — in reading order, each character where the picture shows it; and taking them out
+//! emoji, and emoji and Latin among Arabic — in reading order, each character where the picture
+//! shows it, a line whose letters leave its direction open marked with it; and taking them out
 //! leaves every page exactly as it is without them.
 
 mod pdf_reader;
@@ -24,16 +25,17 @@ const SCALE: f64 = 0.5;
 const SIZE: f64 = 20.0;
 
 /// A line as a shaper hands it over: `clusters` already left to right as drawn, each with its
-/// width.
-fn drawn(clusters: &[(&str, f64)], size: f64) -> PicturedLine {
+/// width and whether it reads right to left; and which way the line reads.
+fn drawn(clusters: &[(&str, f64, bool)], size: f64, right_to_left: bool) -> PicturedLine {
     let mut x = 0.0;
     let clusters = clusters
         .iter()
-        .map(|(text, width)| {
+        .map(|(text, width, right_to_left)| {
             let cluster = Cluster {
                 text: (*text).to_owned(),
                 x,
                 width: *width,
+                right_to_left: *right_to_left,
             };
             x += width;
             cluster
@@ -42,18 +44,22 @@ fn drawn(clusters: &[(&str, f64)], size: f64) -> PicturedLine {
     PicturedLine {
         advance: x,
         size,
+        right_to_left,
         clusters,
     }
 }
 
 /// The clusters of words read in `order`, every one `width` wide, laid out left to right — or,
-/// for a right-to-left line, from the right.
+/// for a right-to-left line, from the right, every cluster of it reading right to left.
 fn laid(order: &[&str], width: f64, right_to_left: bool) -> PicturedLine {
-    let mut clusters: Vec<(&str, f64)> = order.iter().map(|text| (*text, width)).collect();
+    let mut clusters: Vec<(&str, f64, bool)> = order
+        .iter()
+        .map(|text| (*text, width, right_to_left))
+        .collect();
     if right_to_left {
         clusters.reverse();
     }
-    drawn(&clusters, SIZE)
+    drawn(&clusters, SIZE, right_to_left)
 }
 
 /// One line of `words` in Inter, as the board has it, drawn as `picture`.
@@ -88,6 +94,32 @@ const JAPANESE: &str = "東京へようこそ";
 const THAI: &str = "สวัสดีครับ";
 const EMOJI: &str = "🍎 👨\u{200d}👩\u{200d}👧 ❤\u{fe0f} 🇯🇵 👋🏽";
 const GREETING: &str = "مرحبا بالعالم";
+/// Emoji among Arabic words, read right to left with them: a heart and its variation selector,
+/// a hand and its skin tone.
+const LOVE: &str = "أحبك ❤\u{fe0f} كثيرا 👋🏽";
+/// A right-to-left line that ends in Latin, which is drawn at its left.
+const ENDING: &str = "مرحبا abc";
+
+/// What a reader copies of a pictured line of `words` on this board, which has right-to-left
+/// words: the words, and for a line whose letters leave its direction open, the mark the writer
+/// starts it with — at the start of a left-to-right line, at the end of a right-to-left one (it
+/// is drawn at the line's left edge).
+fn copied(words: &str) -> String {
+    match words {
+        EMOJI => format!("\u{200e}{words}"),
+        ENDING => format!("{words}\u{200f}"),
+        _ => words.to_owned(),
+    }
+}
+
+/// The mark the writer starts a pictured line of `words` with on this board, if any.
+fn mark_of(words: &str) -> Option<char> {
+    match words {
+        EMOJI => Some('\u{200e}'),
+        ENDING => Some('\u{200f}'),
+        _ => None,
+    }
+}
 
 /// One frame: a left-aligned sticky with a line of each script and a Latin line set as text; a
 /// centred text item turned 30°, with an Arabic line and a Latin one; and a right-aligned,
@@ -128,16 +160,17 @@ fn board() -> (Vec<Item>, Vec<Said>) {
             YEAR,
             drawn(
                 &[
-                    ("2", 11.0),
-                    ("0", 11.0),
-                    ("2", 11.0),
-                    ("4", 11.0),
-                    (" ", 5.0),
-                    ("م", 9.0),
-                    ("ا", 4.0),
-                    ("ع", 10.0),
+                    ("2", 11.0, false),
+                    ("0", 11.0, false),
+                    ("2", 11.0, false),
+                    ("4", 11.0, false),
+                    (" ", 5.0, true),
+                    ("م", 9.0, true),
+                    ("ا", 4.0, true),
+                    ("ع", 10.0, true),
                 ],
                 SIZE,
+                true,
             ),
         ),
         pictured_line(
@@ -167,6 +200,51 @@ fn board() -> (Vec<Item>, Vec<Said>) {
                 ],
                 24.0,
                 false,
+            ),
+        ),
+        // Emoji among Arabic words read right to left with them: every cluster of the line.
+        pictured_line(
+            270.0,
+            LOVE,
+            laid(
+                &[
+                    "أ",
+                    "ح",
+                    "ب",
+                    "ك",
+                    " ",
+                    "❤\u{fe0f}",
+                    " ",
+                    "ك",
+                    "ث",
+                    "ي",
+                    "ر",
+                    "ا",
+                    " ",
+                    "👋🏽",
+                ],
+                11.0,
+                true,
+            ),
+        ),
+        // Latin at the end of a right-to-left line runs left to right, at its left.
+        pictured_line(
+            300.0,
+            ENDING,
+            drawn(
+                &[
+                    ("a", 11.0, false),
+                    ("b", 11.0, false),
+                    ("c", 11.0, false),
+                    (" ", 5.0, true),
+                    ("ا", 4.0, true),
+                    ("ب", 10.0, true),
+                    ("ح", 10.0, true),
+                    ("ر", 8.0, true),
+                    ("م", 9.0, true),
+                ],
+                SIZE,
+                true,
             ),
         ),
     ];
@@ -255,6 +333,16 @@ fn board() -> (Vec<Item>, Vec<Said>) {
             words: EMOJI,
         },
         Said {
+            item: 2,
+            line: 8,
+            words: LOVE,
+        },
+        Said {
+            item: 2,
+            line: 9,
+            words: ENDING,
+        },
+        Said {
             item: 3,
             line: 0,
             words: GREETING,
@@ -294,8 +382,9 @@ fn pdf_of(items: Vec<Item>) -> Vec<u8> {
     vellum_export::pdf::write(&scene, &PdfOptions::new()).expect("a PDF")
 }
 
-/// With `VELM_PDF_WORDS_OUT` set to a folder, keeps `pdf` there as `name`: for a check by a real
-/// reader (`web/tests/pdf_words.swift`, pdf.js), which this crate cannot run.
+/// With `VELM_PDF_WORDS_OUT` set to a folder, keeps `pdf` there as `name`: for a check by the real
+/// readers this crate cannot run (`web/tests/pdf_words.swift` for PDFKit, `pdf_words_pdfium.py`,
+/// `pdf_words_pdfjs.mjs`).
 fn keep(name: &str, pdf: &[u8]) {
     if let Some(folder) = std::env::var_os("VELM_PDF_WORDS_OUT") {
         let folder = std::path::PathBuf::from(folder);
@@ -334,9 +423,11 @@ fn a_readers_text_of_each_pictured_line_is_the_boards_words_in_reading_order() {
         .iter()
         .map(|line| line.text())
         .collect();
+    // Every character of the board's words, once, in order: joiners, variation selectors and
+    // skin tones included, among Arabic words too.
     for expected in &said {
         assert!(
-            read.contains(&expected.words.to_owned()),
+            read.contains(&copied(expected.words)),
             "{:?} not read back; read {read:#?}",
             expected.words
         );
@@ -346,11 +437,6 @@ fn a_readers_text_of_each_pictured_line_is_the_boards_words_in_reading_order() {
         said.len(),
         "one line read for each pictured line: {read:#?}"
     );
-
-    // Every character of the board's words, once: a joiner, a variation selector and a skin
-    // tone included.
-    let emoji = read.iter().find(|line| line.starts_with('🍎')).unwrap();
-    assert_eq!(emoji.chars().count(), EMOJI.chars().count());
 }
 
 #[test]
@@ -360,7 +446,7 @@ fn the_words_are_drawn_left_to_right_and_a_right_to_left_clusters_letters_in_rev
     let read = lines(&invisible(&document));
     let visual = |words: &str| -> String {
         read.iter()
-            .find(|line| line.text() == words)
+            .find(|line| line.text() == copied(words))
             .expect("the line")
             .visual()
             .into_iter()
@@ -376,7 +462,14 @@ fn the_words_are_drawn_left_to_right_and_a_right_to_left_clusters_letters_in_rev
     assert_eq!(visual(YEAR), "2024 ماع");
     // Left-to-right words are drawn in their own order, marks and emoji sequences included.
     assert_eq!(visual(THAI), THAI);
-    assert_eq!(visual(EMOJI), EMOJI);
+    // A line of emoji in a document with right-to-left words: its direction first.
+    assert_eq!(visual(EMOJI), format!("\u{200e}{EMOJI}"));
+    // Emoji among Arabic words are reversed with them, each one's characters too: the
+    // variation selector before its heart on the page, the skin tone before its hand.
+    assert_eq!(visual(LOVE), "🏽👋 اريثك \u{fe0f}❤ كبحأ");
+    assert_eq!(visual(LOVE).chars().rev().collect::<String>(), LOVE);
+    // Latin ending a right-to-left line: left to right at its left, after the line's mark.
+    assert_eq!(visual(ENDING), "\u{200f}abc ابحرم");
 }
 
 #[test]
@@ -411,11 +504,17 @@ fn each_character_is_where_its_picture_shows_it() {
         let baseline = area.y + shift + line.baseline;
         let turn = item.transform();
 
-        // The glyphs this line set: its characters, one each, in drawn order.
+        // The glyphs this line set: its characters, one each, in drawn order, after its mark
+        // (no wider than nothing, where its first character is).
         let mut expected_glyphs = Vec::new();
+        if let Some(mark) = mark_of(expected.words) {
+            let first = &picture.clusters[0];
+            let at = turn.apply(vellum_export::pt(start + first.x, baseline));
+            expected_glyphs.push((mark, page_point(at.x, at.y)));
+        }
         for cluster in &picture.clusters {
             let mut chars: Vec<char> = cluster.text.chars().collect();
-            if pdf_reader::right_to_left(chars[0]) {
+            if cluster.right_to_left {
                 chars.reverse();
             }
             let each = cluster.width / chars.len() as f64;
@@ -581,12 +680,22 @@ fn the_invisible_fonts_paint_nothing_and_name_every_character() {
             !font.to_unicode.contains_key(&0) && !font.to_unicode.contains_key(&32),
             "codes 0 and 32 are never used"
         );
+        let descriptor =
+            document.resolve(font.dictionary.get("FontDescriptor").expect("a descriptor"));
+        let (ascent, descent) = (
+            descriptor.get("Ascent").unwrap().number(),
+            descriptor.get("Descent").unwrap().number(),
+        );
         for (code, name) in &font.names {
-            // A glyph procedure that sets its width and draws nothing.
+            // A glyph procedure that sets its width and its box — that width by the font's
+            // ascent and descent, which PDFium measures a line and a selection by — and draws
+            // nothing.
             let procedure = operations(&font.procs[name]);
             assert_eq!(procedure.len(), 1, "{name}: {procedure:?}");
-            assert_eq!(procedure[0].operator, "d0");
-            assert_eq!(procedure[0].operands[0], Value::Number(font.widths[code]));
+            assert_eq!(procedure[0].operator, "d1");
+            let width = font.widths[code];
+            let numbers: Vec<f64> = procedure[0].operands.iter().map(Value::number).collect();
+            assert_eq!(numbers, [width, 0.0, 0.0, descent, width, ascent], "{name}");
             // Its name is the Adobe Glyph List's for the character it maps to.
             let text = &font.to_unicode[code];
             let ch = text.chars().next().unwrap();
@@ -598,12 +707,7 @@ fn the_invisible_fonts_paint_nothing_and_name_every_character() {
             };
             assert_eq!(name.split('.').next().unwrap(), listed, "code {code}");
         }
-        let descriptor =
-            document.resolve(font.dictionary.get("FontDescriptor").expect("a descriptor"));
-        assert!(
-            descriptor.get("Ascent").unwrap().number() > 0.0
-                && descriptor.get("Descent").unwrap().number() < 0.0
-        );
+        assert!(ascent > 0.0 && descent < 0.0);
     }
 }
 
@@ -716,46 +820,4 @@ fn a_line_with_no_pictured_words_is_written_as_before() {
     );
     assert!(document.glyphs(page).iter().all(|glyph| glyph.mode == 0));
     assert!(!String::from_utf8_lossy(&plain).contains("/Type3"));
-}
-
-#[test]
-#[ignore]
-fn experiment_neutral_lines() {
-    let make = |name: &str, extra_x: f64, lrm: bool| {
-        let mut frame = Item::new(1, Kind::frame(0), Geometry::rect(FRAME));
-        frame.name = Some("Words".into());
-        let mut sticky = Item::new(2, Kind::Sticky, Geometry::rect(Rect::new(100.0, 100.0, 700.0, 600.0)));
-        sticky.frame = Some(ItemId(1));
-        sticky.z = ZOrder::from_index(1);
-        let mut lines = Vec::new();
-        for i in 0..5 {
-            lines.push(pictured_line(30.0 + 30.0 * i as f64, ARABIC, laid(&["ا", "ل", "س", "لا", "م", " ", "ع", "ل", "ي", "ك", "م"], 11.0, true)));
-        }
-        let mut emoji: Vec<(&str, f64)> = vec![("🍎", 24.0), (" ", 6.0), ("👨\u{200d}👩\u{200d}👧", 24.0), (" ", 6.0), ("❤\u{fe0f}", 24.0)];
-        if lrm {
-            emoji.insert(0, ("\u{200e}", 0.0));
-        }
-        lines.push(pictured_line(200.0, "🍎 👨\u{200d}👩\u{200d}👧 ❤\u{fe0f}", drawn(&emoji, SIZE)));
-        let mut block = TextBlock::new(lines);
-        block.align = Align::Left;
-        block.valign = VAlign::Top;
-        sticky.text = Some(block);
-        let mut items = vec![frame, sticky];
-        if extra_x > 0.0 {
-            // the emoji line moved to its own item, far right
-            let mut other = Item::new(3, Kind::Text, Geometry::rect(Rect::new(extra_x, 100.0, 400.0, 300.0)));
-            other.frame = Some(ItemId(1));
-            other.z = ZOrder::from_index(2);
-            let mut lines = vec![];
-            lines.push(pictured_line(200.0, "🍎 👨\u{200d}👩\u{200d}👧 ❤\u{fe0f}", drawn(&emoji, SIZE)));
-            other.text = Some(TextBlock::new(lines));
-            let block = items[1].text.as_mut().unwrap();
-            block.lines.pop();
-            items.push(other);
-        }
-        keep(name, &pdf_of(items));
-    };
-    make("e1-column.pdf", 0.0, false);
-    make("e2-apart.pdf", 1100.0, false);
-    make("e3-lrm.pdf", 0.0, true);
 }

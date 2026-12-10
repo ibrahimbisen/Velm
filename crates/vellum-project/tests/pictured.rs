@@ -33,6 +33,12 @@ const JAPANESE: &str = "東京へようこそ";
 const THAI: &str = "สวัสดีครับ";
 const EMOJI: &str = "🍎 👨\u{200d}👩\u{200d}👧 ❤\u{fe0f} 🇯🇵 👋🏽";
 const SCRIPTS: [&str; 6] = [ARABIC, HEBREW, YEAR, JAPANESE, THAI, EMOJI];
+/// Emoji among Arabic words: a heart and its variation selector, a hand and its skin tone.
+const LOVE: &str = "أحبك ❤\u{fe0f} كثيرا 👋🏽";
+/// A right-to-left line that ends in Latin.
+const ENDING: &str = "مرحبا abc";
+/// A left-to-right line with Arabic in it.
+const MIXED: &str = "Hi مرحبا there";
 
 /// A tab's engine before any face came: the bundle and nothing else.
 fn bundle() -> TextEngine {
@@ -370,10 +376,13 @@ fn a_line_is_placed_where_the_writer_sets_it() {
 /// first words on the right.
 #[test]
 fn a_lines_words_are_its_clusters_left_to_right_each_character_once() {
-    for words in SCRIPTS
-        .into_iter()
-        .chain(["Hi مرحبا 42 there", "a\u{200d}b", "e\u{301}\u{301}"])
-    {
+    for words in SCRIPTS.into_iter().chain([
+        LOVE,
+        ENDING,
+        "Hi مرحبا 42 there",
+        "a\u{200d}b",
+        "e\u{301}\u{301}",
+    ]) {
         for (front, mut engine) in engines_for(words) {
             let layout = lay_line(&mut engine, words, 16.0);
             let said = pictured::words(&layout, words, 16.0);
@@ -411,7 +420,10 @@ fn a_lines_words_are_its_clusters_left_to_right_each_character_once() {
                 "{front} {words:?}: {:?}",
                 said.clusters
             );
-            let first = if words == ARABIC || words == HEBREW || words == YEAR {
+            // The line reads the way of its first letter, and its first cluster is at that end.
+            let right_to_left = [ARABIC, HEBREW, YEAR, LOVE, ENDING].contains(&words);
+            assert_eq!(said.right_to_left, right_to_left, "{front} {words:?}");
+            let first = if right_to_left {
                 said.clusters.last()
             } else {
                 said.clusters.first()
@@ -421,6 +433,31 @@ fn a_lines_words_are_its_clusters_left_to_right_each_character_once() {
                 "{front} {words:?}: {:?}",
                 said.clusters
             );
+            // Each cluster reads as the shaper resolved it: a right-to-left letter and anything
+            // among such letters but a number right to left; any other letter, a number, and
+            // everything in a left-to-right line of no such letter, left to right.
+            for cluster in &said.clusters {
+                let ch = cluster.text.chars().next().unwrap();
+                let expected = if pdf_reader::right_to_left(ch) {
+                    Some(true)
+                } else if ch.is_alphabetic() || ch.is_numeric() {
+                    Some(false)
+                } else if [ARABIC, HEBREW, LOVE].contains(&words) {
+                    // Among right-to-left letters only.
+                    Some(true)
+                } else if !words.chars().any(pdf_reader::right_to_left) {
+                    Some(false)
+                } else {
+                    // A space between two directions takes the line's own (UAX #9, N1 and N2).
+                    None
+                };
+                if let Some(expected) = expected {
+                    assert_eq!(
+                        cluster.right_to_left, expected,
+                        "{front} {words:?}: {cluster:?}"
+                    );
+                }
+            }
         }
     }
     let mut engine = bundle();
@@ -807,8 +844,9 @@ fn a_line_with_no_face_anywhere_is_still_pictured_and_its_words_kept() {
     );
 }
 
-/// With `VELM_PDF_WORDS_OUT` set to a folder, keeps `pdf` there as `name`: for a check by a real
-/// reader (PDFKit, pdf.js), which this crate cannot run.
+/// With `VELM_PDF_WORDS_OUT` set to a folder, keeps `pdf` there as `name`: for a check by the real
+/// readers this crate cannot run (`web/tests/pdf_words.swift` for PDFKit, `pdf_words_pdfium.py`,
+/// `pdf_words_pdfjs.mjs`).
 fn keep(name: &str, pdf: &[u8]) {
     if let Some(folder) = std::env::var_os("VELM_PDF_WORDS_OUT") {
         let folder = std::path::PathBuf::from(folder);
@@ -824,8 +862,7 @@ fn keep(name: &str, pdf: &[u8]) {
 /// modelled here, moves the space beside the Arabic to its other side; PDFKit does not).
 #[test]
 fn a_board_of_every_script_reads_back_line_for_line() {
-    let mixed = "Hi مرحبا there";
-    let all: Vec<&str> = SCRIPTS.into_iter().chain([mixed]).collect();
+    let all: Vec<&str> = SCRIPTS.into_iter().chain([LOVE, ENDING, MIXED]).collect();
     for (front, mut engine) in engines_for(&all.concat()) {
         let font = FontSpec::new("Inter", 14.0);
         let mut frame = Item::new(
@@ -866,11 +903,29 @@ fn a_board_of_every_script_reads_back_line_for_line() {
             .collect();
         let read = lines(&glyphs);
         assert_eq!(read.len(), all.len(), "{front}");
-        for (line, words) in read.iter().zip(SCRIPTS) {
-            assert_eq!(line.text(), words, "{front}");
+        // As a reader copies them: a line whose letters leave its direction open (the emoji, and
+        // the two with letters of both directions) after the mark the writer starts it with on
+        // this page of right-to-left words.
+        let copied = |words: &str| match words {
+            EMOJI => format!("\u{200e}{words}"),
+            ENDING => format!("{words}\u{200f}"),
+            _ => words.to_owned(),
+        };
+        for (line, words) in read.iter().zip(&all[..all.len() - 1]) {
+            assert_eq!(line.text(), copied(words), "{front}");
         }
-        let drawn: String = read[SCRIPTS.len()].visual().into_iter().collect();
-        assert_eq!(drawn, "Hi ابحرم there", "{front}: {mixed:?} as drawn");
+        // Emoji among Arabic words reversed with them, each one's characters too.
+        let love: String = read[SCRIPTS.len()].visual().into_iter().collect();
+        assert_eq!(
+            love.chars().rev().collect::<String>(),
+            LOVE,
+            "{front}: {love:?} as drawn"
+        );
+        let drawn: String = read[all.len() - 1].visual().into_iter().collect();
+        assert_eq!(
+            drawn, "\u{200e}Hi ابحرم there",
+            "{front}: {MIXED:?} as drawn"
+        );
     }
 }
 
@@ -953,13 +1008,26 @@ fn the_desktops_sequence_from_a_board_keeps_every_scripts_words() {
             "{glyph:?} is off the page"
         );
     }
+    // Top to bottom, the board's words, however each sticky's fit broke them into lines; each
+    // line of emoji (no letter, on a page of right-to-left words) after a left-to-right mark,
+    // and no other line marked.
+    let read = read_words(&written.bytes);
+    let marks = ['\u{200e}', '\u{200f}'];
     let bare = |text: &str| {
         text.chars()
-            .filter(|ch| !ch.is_whitespace())
+            .filter(|ch| !ch.is_whitespace() && !marks.contains(ch))
             .collect::<String>()
     };
-    let read = read_words(&written.bytes);
     assert_eq!(bare(&read.concat()), bare(&SCRIPTS.concat()), "{read:#?}");
-    // The frame's title is set as text in Helvetica, and nothing else is.
-    assert_eq!(shown_strings(&written.bytes), vec!["Scripts".to_owned()]);
+    for line in &read {
+        let lettered = line.chars().any(char::is_alphabetic);
+        assert_eq!(line.starts_with('\u{200e}'), !lettered, "{line:?}");
+        assert!(
+            !line.chars().skip(1).any(|ch| marks.contains(&ch)),
+            "{line:?}"
+        );
+    }
+    // Every line is a picture: nothing is set as text (a frame's name titles its page; it is
+    // not drawn on it).
+    assert!(shown_strings(&written.bytes).is_empty());
 }

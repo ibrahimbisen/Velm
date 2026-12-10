@@ -17,7 +17,7 @@
 //!
 //! A picture of words is not words: nobody could find, select or copy them. So a pictured
 //! line keeps them, as a [`PicturedLine`]: each cluster the shaper made, where the picture
-//! shows it, and the characters it shows ([`words`]). The writer sets them over the picture
+//! shows it, the characters it shows and which way it reads ([`words`]). The writer sets them over the picture
 //! as invisible text (`vellum_export::pdf`, *Words drawn as pictures*) and leaves the line's
 //! spans unset, so the block's other lines keep their places.
 //!
@@ -101,7 +101,8 @@ pub fn settable(layout: &Layout, words: &str, embedded: bool, bundled: &HashSet<
 
 /// The words a pictured line shows, as the PDF writer sets them over its picture: `layout`'s
 /// line (of `words`, laid out at `size` by [`lay_line`]) cluster by cluster, left to right as
-/// drawn, each with its place on the line and the characters it stands for.
+/// drawn, each with its place on the line, the characters it stands for and whether it reads
+/// right to left (its bidi level, as the shaper resolved it); and the line's own direction.
 ///
 /// Every character of `words` is in exactly one cluster, in reading order: one the shaper drew
 /// with no glyph of its own goes with the cluster before it, so what a reader copies is what
@@ -111,13 +112,14 @@ pub fn words(layout: &Layout, words: &str, size: f64) -> PicturedLine {
         return PicturedLine {
             advance: 0.0,
             size,
+            right_to_left: false,
             clusters: Vec::new(),
         };
     };
     // The glyphs are in the paragraph's direction: left to right, or right to left in a
     // right-to-left paragraph (`cosmic-text` lays one out from the right). A cluster's glyphs
-    // are next to one another either way.
-    let mut drawn: Vec<(usize, f64, f64)> = Vec::new();
+    // are next to one another either way, and share a level.
+    let mut drawn: Vec<(usize, f64, f64, bool)> = Vec::new();
     let mut last: Option<std::ops::Range<usize>> = None;
     for glyph in &line.glyphs {
         let (left, right) = (
@@ -125,31 +127,29 @@ pub fn words(layout: &Layout, words: &str, size: f64) -> PicturedLine {
             f64::from(glyph.x) + f64::from(glyph.advance),
         );
         match drawn.last_mut() {
-            Some((_, from, to)) if last.as_ref() == Some(&glyph.cluster) => {
+            Some((_, from, to, _)) if last.as_ref() == Some(&glyph.cluster) => {
                 *from = from.min(left);
                 *to = to.max(right);
             }
-            _ => drawn.push((glyph.cluster.start, left, right)),
+            _ => drawn.push((glyph.cluster.start, left, right, glyph.level % 2 == 1)),
         }
         last = Some(glyph.cluster.clone());
     }
     // Left to right as drawn, the order a reader expects a page's glyphs in: a right-to-left
     // paragraph's turned round, then by centre, so a cluster with no width sits between the
     // two it was drawn between.
-    if let (Some(head), Some(tail)) = (line.glyphs.first(), line.glyphs.last())
-        && head.x > tail.x
-    {
+    if line.right_to_left {
         drawn.reverse();
     }
     drawn.sort_by(|a, b| (a.1 + a.2).total_cmp(&(b.1 + b.2)));
     // Where each cluster's characters end: where the next one in reading order starts.
-    let mut starts: Vec<usize> = drawn.iter().map(|(start, _, _)| *start).collect();
+    let mut starts: Vec<usize> = drawn.iter().map(|(start, ..)| *start).collect();
     starts.sort_unstable();
     starts.dedup();
     let mut taken = HashSet::new();
     let clusters = drawn
         .into_iter()
-        .filter_map(|(start, left, right)| {
+        .filter_map(|(start, left, right, right_to_left)| {
             // A start two clusters claim (which a shaper does not make) is read once.
             if !taken.insert(start) {
                 return None;
@@ -162,12 +162,14 @@ pub fn words(layout: &Layout, words: &str, size: f64) -> PicturedLine {
                 text,
                 x: left,
                 width: right - left,
+                right_to_left,
             })
         })
         .collect();
     PicturedLine {
         advance: f64::from(line.width),
         size,
+        right_to_left: line.right_to_left,
         clusters,
     }
 }

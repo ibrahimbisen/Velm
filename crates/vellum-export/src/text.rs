@@ -127,6 +127,9 @@ pub struct PicturedLine {
     /// The size its words were drawn at, in board units: how tall a selection of
     /// them is.
     pub size: f64,
+    /// Whether it reads right to left: the direction of the paragraph it was laid
+    /// out as. The PDF writer says so with a mark where its letters do not.
+    pub right_to_left: bool,
     /// Its clusters, left to right as drawn — visual order, whatever the direction
     /// of the words.
     pub clusters: Vec<Cluster>,
@@ -142,6 +145,11 @@ pub struct Cluster {
     pub x: f64,
     /// Its advance, in board units.
     pub width: f64,
+    /// Whether it reads right to left: laid out at an odd bidi level, as an Arabic
+    /// or Hebrew letter is, and a space, mark or emoji among such letters — not a
+    /// number among them. The PDF writer sets its characters from the right, so a
+    /// reader that turns the run round reads them in order.
+    pub right_to_left: bool,
 }
 
 impl TextLine {
