@@ -87,6 +87,7 @@ import {
   MAX_SPACE_NAME,
 } from './filing.js';
 import { openMenu, askText, confirmAction, chooseOne, ensureActionsStyle } from './library-ui.js';
+import { commandHandler } from './commands.js';
 
 /** How long to wait for the liveness probe before calling a server unreachable. */
 export const HEALTH_TIMEOUT_MS = 8000;
@@ -995,6 +996,8 @@ const ICON = {
   // Two for the filing controls: a card's and a folder's menu, and New folder.
   more: 'M4.4 10h1.2M9.4 10h1.2M14.4 10h1.2',
   plus: 'M10 4.5v11M4.5 10h11',
+  // The header's Settings button: a hub, a rim and eight teeth.
+  gear: 'M10 7.4a2.6 2.6 0 1 1 0 5.2a2.6 2.6 0 0 1 0-5.2M10 4.6a5.4 5.4 0 1 1 0 10.8a5.4 5.4 0 0 1 0-10.8M10 2.2v2.4M10 15.4v2.4M2.2 10h2.4M15.4 10h2.4M4.5 4.5l1.7 1.7M13.8 13.8l1.7 1.7M4.5 15.5l1.7-1.7M13.8 6.2l1.7-1.7',
 };
 
 /**
@@ -1372,7 +1375,6 @@ const IDS = {
   // button is a loud failure rather than a form nobody without a keyboard can send.
   submit: 'velm-connect-go',
   boards: 'velm-boards',
-  importOpen: 'velm-import-open',
   importPanel: 'velm-import',
   importDrop: 'velm-import-drop',
   importName: 'velm-import-name',
@@ -1431,6 +1433,11 @@ const OPTIONAL_IDS = {
   // and this file hides it against a server that has no create route. A button whose only
   // outcome is a 405 is the described-gesture failure with an HTTP status attached.
   newBoard: 'velm-new-board',
+  // The header's gear. *Import from Miro* moved from the header into Settings, so a page that
+  // still carries the old `#velm-import-open` button keeps it hidden, and a page without the
+  // gear still works: Settings is then the sidebar row, or ⌘, in the shell.
+  settingsOpen: 'velm-settings-open',
+  importOpen: 'velm-import-open',
 };
 
 /**
@@ -1572,6 +1579,7 @@ export function mount(options = {}) {
   const storedToken = embed ? null : store.getToken(server.base) || null;
   let token = embed ? null : params.get('token') || storedToken || null;
   wireImport();
+  wireSettings();
   wireNewBoard();
   wireInvites();
   wireShare();
@@ -2081,7 +2089,8 @@ export function mount(options = {}) {
     // The importer is offered only once a server has actually answered — it is the only verb
     // on this page that writes, and offering it beside a failed connection would be a button
     // whose one outcome is an error.
-    if (el.importOpen) el.importOpen.hidden = false;
+    importable = true;
+    if (el.settingsOpen) el.settingsOpen.hidden = false;
     if (el.newBoard) el.newBoard.hidden = false;
 
     if (!embed && !server.local && !remoteChecked) {
@@ -2298,6 +2307,19 @@ export function mount(options = {}) {
         ),
       );
     }
+
+    page.append(caption('Import'));
+    page.append(
+      settingRow(
+        'Import from Miro',
+        '',
+        'Copy a board in Miro and paste it here. It arrives as a new board on this server.',
+      ),
+    );
+    const importActions = doc.createElement('div');
+    importActions.className = 'velm-settings-actions';
+    importActions.append(settingButton('Import from Miro…', () => void openImport()));
+    page.append(importActions);
 
     page.append(
       noteLine(
@@ -3105,6 +3127,7 @@ export function mount(options = {}) {
    * rendered as HTML in the page is megabytes of layout for something nobody looks at.
    */
   let pasted = null;
+  let importable = false;
   /**
    * Making an empty board — the desktop's accent button, and the same verb.
    *
@@ -3214,19 +3237,59 @@ export function mount(options = {}) {
     return Boolean(miroPanel);
   }
 
+  /**
+   * *Import from Miro*: shows the import panel under the boards and puts the caret in it.
+   *
+   * Reached from Settings — the gear's dialog, the sidebar's Settings page, or the host's own
+   * Settings page through the shell's `ImportFromMiro` command — rather than from the header.
+   * `false` before a server has answered: the importer is the one verb on this page that writes,
+   * and offering it beside a failed connection would be a button whose one outcome is an error.
+   */
+  async function openImport() {
+    if (!importable || !el.importPanel) return false;
+    if (state.scope.kind === 'settings') {
+      state.scope = { kind: 'recent' };
+      drawLibrary();
+    }
+    el.importPanel.hidden = false;
+    if (!(await mountMiroPanel()) && el.importDrop) el.importDrop.focus();
+    try {
+      el.importPanel.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    } catch {
+      /* a harness has no layout */
+    }
+    return true;
+  }
+
+  /** The header's gear: Settings, as ⌘, opens them — the host's page, or Velm's own dialog. */
+  function openSettings() {
+    const handler = commandHandler('OpenSettings');
+    if (handler) {
+      void Promise.resolve()
+        .then(() => handler.run())
+        .catch(() => {});
+      return;
+    }
+    if (!embed) {
+      state.scope = { kind: 'settings' };
+      drawLibrary();
+    }
+  }
+
+  function wireSettings() {
+    if (!el.settingsOpen) return;
+    if (!el.settingsOpen.querySelector('svg')) el.settingsOpen.append(icon(doc, 'gear'));
+    el.settingsOpen.addEventListener('click', () => openSettings());
+  }
+
   function wireImport() {
-    if (!el.importOpen || !el.importPanel) return;
+    if (el.importOpen) el.importOpen.hidden = true;
+    if (!el.importPanel) return;
     const said = (message, bad) => {
       if (!el.importSaid) return;
       el.importSaid.textContent = message;
       el.importSaid.dataset.bad = bad ? 'true' : 'false';
     };
-    el.importOpen.addEventListener('click', async () => {
-      el.importPanel.hidden = false;
-      el.importOpen.hidden = true;
-      if (await mountMiroPanel()) return;
-      if (el.importDrop) el.importDrop.focus();
-    });
     if (el.importDrop) {
       el.importDrop.addEventListener('paste', (event) => {
         event.preventDefault();
@@ -4274,6 +4337,7 @@ export function mount(options = {}) {
     refresh,
     createBoard,
     openBoard,
+    openImport,
     get inTabs() { return inTabs(); },
     get server() { return server; },
     /** The token the page holds for its server — `null` inside a host, where it never has one. */

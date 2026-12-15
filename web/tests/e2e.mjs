@@ -1868,7 +1868,7 @@ async function hostedRun(cdp) {
   });
 
   await step('hosted: Import from Miro opens the desktop\'s four-step panel', async () => {
-    check(await run(page, `const b = velmDoc().getElementById('velm-import-open'); if (!b || b.hidden) return false; b.click(); return true;`), 'no Import from Miro button');
+    check(await run(page, `const lib = velmWindow().velmShell.library; return Boolean(lib && await lib.openImport());`), 'Import from Miro did not open');
     await until('the panel', () => run(page, `const p = velmDoc().getElementById('velm-import'); return Boolean(p && !p.hidden && p.querySelector('.velm-import-steps'));`));
     await screenshot(page, 'hosted-import-panel');
   });

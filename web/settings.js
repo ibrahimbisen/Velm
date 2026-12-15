@@ -199,7 +199,7 @@ export function createSettings({ apiBase = '', blobBase = '', token = null, win 
  * `settings` is `createSettings`'s; `onChange(values, key)` runs after a change is stored, to put
  * it on the board. Answers the dialog (`openDialog`'s), or `null` when one is already open.
  */
-export function openSettingsDialog(doc, settings, { onChange = null } = {}) {
+export function openSettingsDialog(doc, settings, { onChange = null, onImport = null } = {}) {
   if (doc.querySelector('dialog.velm-settings-dialog')) return null;
   const dialog = openDialog(doc, {
     title: 'Settings',
@@ -239,6 +239,22 @@ export function openSettingsDialog(doc, settings, { onChange = null } = {}) {
     });
     rows.set(row.key, input);
     dialog.body.append(label);
+  }
+  if (typeof onImport === 'function') {
+    dialog.body.append(el(doc, 'p', 'velm-io-caption', 'Import'));
+    const row = el(doc, 'div', 'velm-io-choice');
+    const go = makeButton(doc, 'Import from Miro…', {
+      onClick: () => {
+        dialog.close();
+        Promise.resolve()
+          .then(() => onImport())
+          .catch(() => {});
+      },
+    });
+    const words = el(doc, 'div', '');
+    words.append(el(doc, 'span', 'velm-io-choice-hint', 'Copy a board in Miro and paste it into Velm. It arrives as a new board.'));
+    row.append(go, words);
+    dialog.body.append(row);
   }
   const note = el(doc, 'p', 'velm-io-meta', 'The accent colour follows the app around this page; panels in a browser are never translucent.');
   dialog.body.append(note);

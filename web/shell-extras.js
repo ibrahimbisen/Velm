@@ -16,7 +16,8 @@
 //   host → shell  velm:end-presentation        → the tab in front
 //                 velm:get-settings            → velm:settings
 //                 velm:set-setting {key, value} → stored; → every tab; → velm:settings
-//                 velm:run-command {id}        → the tab in front, or the library's own
+//                 velm:run-command {id}        → the tab in front, or the library's own;
+//                                                ImportFromMiro always the library's (it shows it)
 
 import { COMMANDS, VERSION, chordMatches, isMacPlatform, labelWith, registerCommand, NOT_HERE } from './commands.js';
 import { openAbout, openDocumentation, openPalette, openShortcuts } from './palette.js';
@@ -50,7 +51,7 @@ function ensureStyle(doc) {
 
 /** The commands the library can run with no board in front; the rest say "Open a board first". */
 export const LIBRARY_COMMANDS = Object.freeze([
-  'NewBoard', 'OpenBoard', 'CommandPalette', 'OpenSettings', 'KeyboardShortcuts',
+  'NewBoard', 'OpenBoard', 'ImportFromMiro', 'CommandPalette', 'OpenSettings', 'KeyboardShortcuts',
   'Documentation', 'About', 'ToggleLinkPreviews', 'ToggleAlignObjects', 'ToggleTranslucency',
 ]);
 
@@ -181,6 +182,12 @@ export async function mountShellExtras(win = window, doc = document) {
       if (/^[\w.+-]{1,64}$/.test(line)) build = line;
     })
     .catch(() => {});
+  const canImport = () => Boolean(shell.library && typeof shell.library.openImport === 'function');
+  const importFromMiro = async () => {
+    if (!canImport()) throw new Error(NOT_HERE);
+    shell.activate(null);
+    if (!(await shell.library.openImport())) throw new Error('The library has not reached its server yet.');
+  };
   const openSettings = () => {
     if (hosted && settingsHost) {
       host.post('velm:open-settings', { section: 'velm' });
@@ -191,7 +198,10 @@ export async function mountShellExtras(win = window, doc = document) {
       toast('The library has not reached its server yet.');
       return;
     }
-    openSettingsDialog(doc, s, { onChange: () => { tellTabs(); tellHost(); } });
+    openSettingsDialog(doc, s, {
+      onChange: () => { tellTabs(); tellHost(); },
+      onImport: canImport() ? () => importFromMiro() : null,
+    });
   };
   const flip = async (key, sentence) => {
     const s = settings();
@@ -222,6 +232,7 @@ export async function mountShellExtras(win = window, doc = document) {
       }
     },
     OpenBoard: () => shell.activate(null),
+    ImportFromMiro: importFromMiro,
     CommandPalette: () => palette(),
     OpenSettings: openSettings,
     KeyboardShortcuts: () => openShortcuts(doc, { label }),
@@ -237,6 +248,7 @@ export async function mountShellExtras(win = window, doc = document) {
   for (const [id, run] of Object.entries(handlers)) {
     const entry = { run };
     if (id === 'NewBoard') entry.available = () => (shell.library ? true : NOT_HERE);
+    if (id === 'ImportFromMiro') entry.available = () => (canImport() ? true : NOT_HERE);
     removers.push(registerCommand(id, entry));
   }
   removers.push(registerCommand('ToggleTranslucency', {
@@ -333,7 +345,7 @@ export async function mountShellExtras(win = window, doc = document) {
     }));
     removers.push(host.on('velm:run-command', (data) => {
       if (typeof data.id !== 'string' || !COMMANDS.some((command) => command.id === data.id)) return;
-      const tab = front();
+      const tab = data.id === 'ImportFromMiro' ? null : front();
       if (tab) shell.postToTab(tab, 'velm:run-command', { id: data.id });
       else void runHere(data.id);
     }));

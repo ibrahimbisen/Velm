@@ -442,6 +442,8 @@
   .btn-accent:active { background: var(--velm-accent-fill-hover); }
   .btn-danger { color: var(--danger); }
   @media (hover: hover) { .btn-danger:hover { background: var(--velm-danger-soft); } }
+  /* The header's gear: a square `.btn`, the height of New board beside it. */
+  .velm-settings-open { width: var(--velm-control); padding: 0; flex: none; }
   /* A square icon button. */
   .velm-icon-btn {
     min-height: var(--velm-control-sm);
@@ -924,7 +926,10 @@
                is a `SameSite=Strict` cookie, so it cannot travel to another origin, and minting
                is refused to a bearer token by the server on purpose. -->
           <button class="btn" id="velm-invites-open" type="button" hidden>Invite someone</button>
-          <button class="btn" id="velm-import-open" type="button" hidden>Import from Miro</button>
+          <!-- *Import from Miro* lives in Settings now (the gear below, or the host's own Settings
+               page inside Open Bot Code), not in this row. `boards.js` builds the gear's icon. -->
+          <button class="btn velm-settings-open" id="velm-settings-open" type="button"
+                  aria-label="Settings" title="Settings" hidden></button>
           <!-- ⚠ Was `hidden` with a comment reading "unhide when a create route is wired". The
                route **was** wired — `POST /api/v1/boards` — and the agent that wrote this could
                not see it. That is this repository's signature defect wearing its politest
