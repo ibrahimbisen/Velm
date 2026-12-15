@@ -18,6 +18,19 @@
 //! rather than a time budget, deliberately: `vellum-app` measured that a 4 ms budget checked
 //! *before* a decode bounds how many decodes a frame starts, not how long one takes, and a
 //! single large upload blew straight through it.
+//!
+//! # Refinement: a picture drawn small and then zoomed into
+//!
+//! `Renderer::prepare` demotes a texture that is drawn smaller than it is stored (a board
+//! opened at a fitted zoom draws every picture a few dozen pixels wide), and then asks for a
+//! finer one with `TextureManager::wants_refinement` when the same picture is drawn large. Only
+//! the caller can answer that, because only the caller can fetch the blob again. This layer did
+//! not answer it, so a picture first seen small stayed at that size for the life of the tab: at
+//! any zoom it was a few dozen texels stretched over the screen — *"pictures are extremely
+//! blurry"* on the large boards, which are the ones that open zoomed far out.
+//! [`ImageLayer::drain`] now fetches the blob again at the size asked for and swaps the texture
+//! in place; the coarse one keeps drawing until then. `vellum-app`'s `Assets::collect` is the
+//! same contract on the desktop.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -34,6 +47,10 @@ const MAX_IN_FLIGHT: usize = 4;
 /// Textures uploaded per frame. An upload is a `write_texture` plus a CPU mip chain; several
 /// large ones in a frame is a visible stall.
 const MAX_UPLOADS_PER_FRAME: usize = 2;
+
+/// Refinement fetches outstanding at once, inside [`MAX_IN_FLIGHT`]. Matches
+/// `DetailPolicy::refinements_per_frame` and the desktop's `MAX_REFINEMENTS_IN_FLIGHT`.
+const MAX_REFINEMENTS_IN_FLIGHT: usize = 4;
 
 /// Decoded pixels waiting for the frame thread.
 struct Decoded {
@@ -56,6 +73,9 @@ enum State {
 pub struct ImageLayer {
     states: HashMap<String, State>,
     in_flight: usize,
+    /// Refinements asked for and not landed yet: hash → the size to upload at. Held here
+    /// because the renderer's request is per frame and the fetch takes several.
+    refining: HashMap<String, (u32, u32)>,
     ready: Rc<RefCell<Vec<Decoded>>>,
     /// A blob's URL is `base` + its hash + `suffix`.
     ///
@@ -73,6 +93,7 @@ impl ImageLayer {
         Self {
             states: HashMap::new(),
             in_flight: 0,
+            refining: HashMap::new(),
             ready: Rc::new(RefCell::new(Vec::new())),
             base: base.into(),
             suffix: suffix.into(),
@@ -134,7 +155,42 @@ impl ImageLayer {
             // The hash entry has to go with the texture, or the layer reports `Ready` for an
             // id the manager has released and every later frame draws nothing where the
             // picture was, for ever, with no way to ask again.
-            self.states.retain(|_, state| !matches!(state, State::Ready(resident, _) if *resident == id));
+            let refining = &mut self.refining;
+            self.states.retain(|hash, state| {
+                let gone = matches!(state, State::Ready(resident, _) if *resident == id);
+                if gone {
+                    refining.remove(hash);
+                }
+                !gone
+            });
+        }
+    }
+
+    /// Starts a finer fetch for each texture the renderer found too coarse last frame.
+    ///
+    /// The texture stays resident and drawing until the finer one lands. A first load always
+    /// goes first: a picture being refined is soft, a picture being loaded is not there.
+    fn request_refinements(&mut self, textures: &TextureManager) {
+        for want in textures.wants_refinement() {
+            let Some(hash) = self.states.iter().find_map(|(hash, state)| {
+                matches!(state, State::Ready(id, _) if *id == want.texture).then(|| hash.clone())
+            }) else {
+                continue;
+            };
+            // The zoom may still be moving: keep the newest target for a fetch in flight.
+            if let Some(target) = self.refining.get_mut(&hash) {
+                *target = want.target;
+                continue;
+            }
+            if self.refining.len() >= MAX_REFINEMENTS_IN_FLIGHT || self.in_flight >= MAX_IN_FLIGHT {
+                continue;
+            }
+            if self.in_flight > self.refining.len() {
+                continue;
+            }
+            self.refining.insert(hash.clone(), want.target);
+            self.in_flight += 1;
+            self.start(hash);
         }
     }
 
@@ -144,6 +200,8 @@ impl ImageLayer {
     /// decoded stays that way.
     pub fn forget_all(&mut self) {
         self.states.retain(|_, state| !matches!(state, State::Ready(..)));
+        // A refinement still in flight lands as a first load: there is no texture to replace.
+        self.refining.clear();
     }
 
     /// Upload what has arrived. Called once per frame, before the draw list is built.
@@ -153,22 +211,39 @@ impl ImageLayer {
         queue: &wgpu::Queue,
         textures: &mut TextureManager,
     ) {
+        self.request_refinements(textures);
         for _ in 0..MAX_UPLOADS_PER_FRAME {
             let Some(decoded) = self.ready.borrow_mut().pop() else { break };
             self.in_flight = self.in_flight.saturating_sub(1);
+            // `Some` when this answers a refinement of a texture that is still drawing.
+            let refine_target = self.refining.remove(&decoded.hash);
             if decoded.rgba.is_empty() {
-                self.states.insert(decoded.hash, State::Undecodable);
+                // A failed refinement keeps the pixels already on screen.
+                if refine_target.is_none() {
+                    self.states.insert(decoded.hash, State::Undecodable);
+                }
                 continue;
             }
             let source = ImageSource::new(decoded.width, decoded.height, &decoded.rgba);
             let dimensions = (decoded.width, decoded.height);
-            match textures.upload(device, queue, &source) {
+            let cap = refine_target.map_or(textures.budget().max_dimension, |(w, h)| w.max(h));
+            match textures.upload_within(device, queue, &source, cap) {
                 Ok(id) => {
-                    self.states.insert(decoded.hash, State::Ready(id, dimensions));
+                    // **The swap.** Safe here: this runs before the frame's list is built, so
+                    // no list still to be drawn names the old texture, and wgpu keeps it alive
+                    // until the submitted work that used it is done.
+                    if let Some(State::Ready(old, _)) =
+                        self.states.insert(decoded.hash, State::Ready(id, dimensions))
+                        && old != id
+                    {
+                        textures.remove(old);
+                    }
                 }
                 Err(error) => {
                     log::warn!("could not upload {}: {error}", decoded.hash);
-                    self.states.insert(decoded.hash, State::Undecodable);
+                    if refine_target.is_none() {
+                        self.states.insert(decoded.hash, State::Undecodable);
+                    }
                 }
             }
         }
